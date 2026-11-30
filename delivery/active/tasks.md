@@ -20,12 +20,18 @@
       1, до его коммита.
 
 ## Slice 1 — переходы, обёртка, создание, описание, чтение (A402, A403 — замок и фиксация, A323, A324, A335, A339)
-- [ ] T1: ревизия `0005_check_set_steps.py` — функция `check_set_frozen()`, откат — функция `0004`;
+- [x] T1: ревизия `0005_check_set_steps.py` — функция `check_set_frozen()`, откат — функция `0004`;
       `tests/dbtools.py` — `HEAD = "0005"`, пробные ревизии — `0006`, `0007`, ожидания и метки
       `test_migration_lock.py`, `test_migrations.py`, литерал головы A320; `sets/writes.py`,
       `sets/validation.py`, `create_set` в `sets/drafts.py`, `set_description` в
       `sets/publication.py`, `sets/describe.py`; `test_sets_steps.py`, `test_sets_create.py`;
       сначала красный. Гейт сложности — до коммита (L200). Точка — после коммита кода: 1175.
+      Сделано: тесты — черновик агента (opus), вычитан, ужат без потери случаев (решение
+      ведущей: мера 1230 → 1173); красный `e9e388b` — сбор `test_sets_create.py` падает
+      (`cannot import name 'describe' from 'ai_geo_audit.sets'`), в `test_sets_steps.py` — 7
+      (переходы на функции `0004` и откат), прочее 2717; код `eb753cc` — мера 1173; пробы 2
+      (повтор), 3, 4 и число мутантов — decisions; доли на срезах 1–2 — по кругу от
+      `describe.py` (заметка второй проверяющей).
 
 ## Slice 2 — черновик, публикация, гонки, обрыв, встроенный (A325–A330, A332, A336, A403 — 55P03, A331 — встроенный и архив)
 - [ ] T2: `save_draft`, `discard_draft`, `publish` двумя шагами; отказы встроенному и набору в
