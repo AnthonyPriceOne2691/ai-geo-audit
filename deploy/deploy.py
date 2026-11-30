@@ -84,6 +84,11 @@ class TimedOutError(RefusedError):
     ответил» (A187, строка 4)."""
 
 
+class LeftoverError(RefusedError):
+    """Шаг оставил след на машине — «стек и файл сервера не тронуты» сказать нельзя (решение
+    ведущей 2026-11-30)."""
+
+
 def utc_stamp() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -1220,11 +1225,17 @@ ONE_OFF, START_TIMEOUT = f"{PROJECT}-up-", 180.0
 RULES_MODULE = ("-m", "ai_geo_audit.ops.stack_rules", "--prod")
 
 
-def one_off(ctx: Context, name: str, argv: Sequence[str], data: bytes | None = None) -> Result:
+def one_off(
+    ctx: Context,
+    name: str,
+    argv: Sequence[str],
+    data: bytes | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Result:
     """Разовый контейнер `up` по имени `name` с нашей приставкой: не уложился в предел или не
     запустился — `docker rm -f` по имени, затем тот же отказ."""
     try:
-        return ctx.runner.run(argv, timeout=START_TIMEOUT, stdin=data)
+        return ctx.runner.run(argv, timeout=START_TIMEOUT, env=env, stdin=data)
     except RefusedError:
         with contextlib.suppress(RefusedError):
             ctx.runner.run(("docker", "rm", "-f", name))
@@ -1245,6 +1256,72 @@ def prod_rules(ctx: Context, image: str, config: str) -> str:
         return lines[-1].removeprefix("итог: ")
     said = {1: "; ".join(lines[:-1]), 2: lines[0]}.get(done.code)
     raise RefusedError(f"правила --prod в образе: {said or f'код {done.code} — запустить руками'}")
+
+
+#: Разовый старт — разбор конфига процесса без старта (6а-2); годный — одна строка stdout.
+CONFIG_CHECK = ("python", "-m", "ai_geo_audit.ops.config_check")
+GOOD_CONFIG = re.compile(r"Конфиг процесса «(\w+)» годен, режим prod: проверено имён: (\d+)")
+
+
+def start_refusal(service: str, done: Result) -> str:
+    """Отказ проверки из stderr — с её строки процесса и строк имён под ней, без шума compose
+    (L184): имена и причины, значений в них нет; строки процесса нет — код."""
+    lines = done.err.splitlines()
+    head = next((i for i, line in enumerate(lines) if line.startswith(f"Процесс «{service}»")), -1)
+    if head < 0:
+        return f"код {done.code} — запустить руками"
+    names = []
+    for line in lines[head + 1 :]:
+        if not line.startswith("  "):
+            break
+        names.append(line.strip())
+    return f"{lines[head]} {'; '.join(names)}"
+
+
+def first_start(ctx: Context, refs: Sequence[str]) -> str:
+    """Разовый старт migrate и api с новыми образами и файлом сервера (A187, строка 5): разбор
+    конфига процесса без старта разовым контейнером compose; образы — окружением процесса compose,
+    файл сервера не тронут; годность — по stdout (L184)."""
+    env = {"BACKEND_IMAGE": refs[0], "WEB_IMAGE": refs[1]}
+    said = []
+    for service in ("migrate", "api"):
+        name = ONE_OFF + service
+        run = ("run", "--rm", "-T", "--no-deps", "--name", name, service, *CONFIG_CHECK, service)
+        done = one_off(ctx, name, (*compose_head(ctx), *run), env=env)
+        good = GOOD_CONFIG.fullmatch(done.out.strip())
+        if done.code or not good or good[1] != service:
+            raise RefusedError(f"разовый старт {service}: {start_refusal(service, done)}")
+        said.append(f"{service} — годен, проверено имён: {good[2]}")
+    return "; ".join(said)
+
+
+def project_networks(ctx: Context) -> set[str]:
+    """Сети докера с меткой нашего проекта — по именам."""
+    return {name for name, project, _subnets in docker_networks(ctx.runner) if project == PROJECT}
+
+
+def start_and_tidy(ctx: Context, rep: Report, refs: Sequence[str]) -> None:
+    """Разовый старт, затем снятие сетей проекта, что он завёл (до этого `up` их не было), — и на
+    отказе, и на успехе: `compose run` флага сети не знает (decisions). Сначала разовые
+    контейнеры, потом сети. Сеть не снялась или не сверена — отказ без «не тронуты»."""
+    before = project_networks(ctx)
+    failure: RefusedError | None = None
+    try:
+        rep.line(f"разовый старт: {first_start(ctx, refs)}")
+    except RefusedError as exc:
+        failure = exc
+    try:
+        new = sorted(project_networks(ctx) - before)
+        left = [name for name in new if ctx.runner.run(("docker", "network", "rm", name)).code]
+    except RefusedError as exc:
+        raise LeftoverError(f"сети проекта не сверены после разового старта: {exc}") from None
+    if left:
+        then = f"; до того — {failure}" if failure else ""
+        fix = "к ним подключено чужое, снять руками"
+        raise LeftoverError(f"сети проекта не снялись: {', '.join(left)} — {fix}{then}")
+    if failure:
+        raise failure
+    rep.line(f"сети разового старта: {'сняты: ' + ', '.join(new) if new else 'новых нет'}")
 
 
 def cmd_up(ctx: Context, args: argparse.Namespace) -> int:
@@ -1268,6 +1345,9 @@ def cmd_up(ctx: Context, args: argparse.Namespace) -> int:
             raw, config = stack_config(ctx)
             rep.line(f"образы db и redis: {base_images(ctx, config)}")
             rep.line(f"правила --prod в образе: {prod_rules(ctx, refs[0], raw)}")
+            start_and_tidy(ctx, rep, refs)
+        except LeftoverError:
+            raise
         except RefusedError:
             rep.line("отказ до изменений: стек и файл сервера не тронуты")
             raise

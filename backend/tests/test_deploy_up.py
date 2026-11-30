@@ -629,6 +629,17 @@ def test_project_networks_that_were_there_stay(ctx: Any) -> None:
         pytest.param(
             "api", (0, "иной вывод (выдуман)\n"), "код 0 — запустить руками", id="no-line"
         ),
+        # Выдуманы: строка годности не того процесса и шум compose после строк проверки.
+        pytest.param(
+            "api", (0, rec.config_good("migrate", 31)), "код 0 — запустить руками", id="other"
+        ),
+        pytest.param(
+            "api",
+            (1, "", rec.CONFIG_PLACEHOLDER + " Container ai-geo-audit-up-api  Removed\n"),
+            "Процесс «api» не стартует в боевом режиме: ALERT_TELEGRAM_BOT_TOKEN — стоит заглушка "
+            "из .env.example — токен бота тревог",
+            id="noise-after",
+        ),
     ],
 )
 def test_first_start_refusal_names_the_variable(
