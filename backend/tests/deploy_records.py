@@ -232,3 +232,30 @@ def compose_config(limits: dict[str, str | None] | None = None) -> str:
     volumes = {"db-data": {"name": "ai-geo-audit_db-data"}}
     config = {"name": "ai-geo-audit", "networks": nets, "services": services, "volumes": volumes}
     return json.dumps(config, indent=2) + "\n"
+
+
+#: `up` (6в-1): ответы `git` копии — проба 2026-11-30 около 08:25Z, git 2.52.0 на машине
+#: исполнителя, временный репозиторий: `rev-parse HEAD` — 40 знаков hex и перевод строки;
+#: `status --porcelain` — «XY путь», имя с пробелом в кавычках; `remote get-url origin` — адрес
+#: и перевод строки, без `origin` — код 2; клон не того владельца — код 128 и «detected dubious
+#: ownership» (`GIT_TEST_ASSUME_DIFFERENT_OWNER=1`). SHA и владелец выдуманы; путь — свой корень.
+SHA = "a1b2c3d4" * 5
+ORIGIN = "https://github.com/Example-Owner/ai-geo-audit"
+DIRTY = ' M deploy/deploy.py\n?? "new file.txt"\n'
+NO_ORIGIN = (2, "", "error: No such remote 'origin'\n")
+DUBIOUS = (
+    128,
+    "",
+    "fatal: detected dubious ownership in repository at '/srv/ai-geo-audit'\n"
+    "To add an exception for this directory, call:\n\n"
+    "\tgit config --global --add safe.directory /srv/ai-geo-audit\n",
+)
+
+
+def git_answers() -> dict[str, tuple[int, str, str]]:
+    """Копия на SHA, чистая, `origin` — адрес GitHub: код, вывод и ошибки по виду команды."""
+    return {
+        "rev-parse": (0, SHA + "\n", ""),
+        "status": (0, "", ""),
+        "remote": (0, ORIGIN + "\n", ""),
+    }

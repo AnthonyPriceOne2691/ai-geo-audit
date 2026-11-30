@@ -47,6 +47,12 @@ PRUNE = {(kind, "prune") for kind in ("system", "volume", "image", "container", 
 
 STOPS = {"stop", "kill", "rm", "restart", "pause"}
 PS_FLAGS = {"--all", "--quiet", "--no-trunc"}
+#: Команды `git` копии, что скрипт вправе звать, — ключ ответа (A187: дерево не переключается).
+GIT_READS = {
+    ("rev-parse", "HEAD"): "rev-parse",
+    ("status", "--porcelain"): "status",
+    ("remote", "get-url", "origin"): "remote",
+}
 
 
 def forbidden(argv: tuple[str, ...], ours: set[str]) -> str | None:
@@ -94,6 +100,7 @@ class FakeRunner:
         self.then: list[str] | None = None
         self.networks = rec.networks()
         self.volumes: list[str] = []
+        self.git = {key: tool.Result(*answer) for key, answer in rec.git_answers().items()}
         self.answers: dict[str, tuple[int, str]] = {
             "ss": (0, rec.listening()),
             "find": (0, rec.compose_lines()),
@@ -116,6 +123,15 @@ class FakeRunner:
         self.calls.append((argv, dict(env or {})))
         if rule := forbidden(argv, self.ours):
             raise AssertionError(f"запрещённая команда ({rule}): {' '.join(argv[:3])}")
+        if argv[:1] == ("git",):
+            key = (
+                GIT_READS.get(argv[4:])
+                if argv[:3] == ("git", "--no-optional-locks", "-C")
+                else None
+            )
+            if key is None:
+                raise AssertionError("git не только читает: " + " ".join(argv))
+            return self.git[key]
         flags = set(argv[2:])
         if argv[:2] == ("docker", "ps") and {"--quiet", "--no-trunc"} <= flags <= PS_FLAGS:
             # Как настоящий docker: без `--all` остановленных в ответе нет.
