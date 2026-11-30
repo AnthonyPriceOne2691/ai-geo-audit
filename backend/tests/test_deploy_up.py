@@ -504,6 +504,13 @@ def test_prod_rules_run_in_the_pulled_image_without_network(ctx: Any) -> None:
         pytest.param((2, rec.RULES_REFUSED), "отказ: ввод не JSON", id="input-refused"),
         pytest.param((125, ""), "код 125 — запустить руками", id="docker"),
         pytest.param((0, ""), "код 0 — запустить руками", id="no-total"),
+        # Несогласные код и итог — выдуманы: модуль так не отвечает, но `up` судит обе приметы.
+        pytest.param(
+            (0, "итог: сервисов 5, правил 31, нарушений 2\n"),
+            "код 0 — запустить руками",
+            id="zero-red",
+        ),
+        pytest.param((1, rec.RULES_OK), "код 1 — запустить руками", id="one-clean"),
     ],
 )
 def test_prod_rules_refusal_names_the_rule(ctx: Any, answer: tuple[int, str], reason: str) -> None:

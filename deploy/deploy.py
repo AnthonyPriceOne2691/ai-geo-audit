@@ -1215,6 +1215,38 @@ def base_images(ctx: Context, config: Mapping[str, Any]) -> str:
     return ", ".join(states)
 
 
+#: Разовые контейнеры `up` — имя с приставкой проекта и свой предел; упёрся — `docker rm -f`.
+ONE_OFF, START_TIMEOUT = f"{PROJECT}-up-", 180.0
+RULES_MODULE = ("-m", "ai_geo_audit.ops.stack_rules", "--prod")
+
+
+def one_off(ctx: Context, name: str, argv: Sequence[str], data: bytes | None = None) -> Result:
+    """Разовый контейнер `up` по имени `name` с нашей приставкой: не уложился в предел или не
+    запустился — `docker rm -f` по имени, затем тот же отказ."""
+    try:
+        return ctx.runner.run(argv, timeout=START_TIMEOUT, stdin=data)
+    except RefusedError:
+        with contextlib.suppress(RefusedError):
+            ctx.runner.run(("docker", "rm", "-f", name))
+        raise
+
+
+def prod_rules(ctx: Context, image: str, config: str) -> str:
+    """Правила `--prod` внутри скачанного образа backend (A187, строка 5; как шаг A89 оракула):
+    конфиг — на stdin контейнера без сети, из чужого каталога, образ — только с машины. Нарушение —
+    отказ строками правил: значений в них нет."""
+    name = ONE_OFF + "rules"
+    inside = "/tmp"  # noqa: S108 — рабочий каталог внутри контейнера правил, на хосте файла нет
+    flags = ("--rm", "-i", "--pull", "never", "--network", "none", "-w", inside, "--name", name)
+    argv = ("docker", "run", *flags, "--entrypoint", "python", image, *RULES_MODULE)
+    done = one_off(ctx, name, argv, config.encode())
+    lines = done.out.strip().splitlines() or [""]
+    if done.code == 0 and re.fullmatch(r"итог: .*, нарушений 0", lines[-1]):
+        return lines[-1].removeprefix("итог: ")
+    said = {1: "; ".join(lines[:-1]), 2: lines[0]}.get(done.code)
+    raise RefusedError(f"правила --prod в образе: {said or f'код {done.code} — запустить руками'}")
+
+
 def cmd_up(ctx: Context, args: argparse.Namespace) -> int:
     """Выкат по полному SHA и дайджестам (A187): вход, дерево и адрес `origin` — до первой
     команды докера; затем `deploy.py check` и образы по метке SHA со сверкой дайджестов. Стек и
@@ -1228,11 +1260,14 @@ def cmd_up(ctx: Context, args: argparse.Namespace) -> int:
             rep.line("вход сверен: SHA, оба дайджеста, дерево на SHA, адрес origin")
             preflight(ctx, rep)
             digests = (args.backend_digest, args.web_digest)
-            for role, path, digest in zip(("backend", "web"), paths, digests, strict=True):
+            refs = [
                 pull_image(ctx, role, path, args.sha, digest)
+                for role, path, digest in zip(("backend", "web"), paths, digests, strict=True)
+            ]
             rep.line("образы backend и web: скачаны по метке SHA, дайджесты сверены")
-            _raw, config = stack_config(ctx)
+            raw, config = stack_config(ctx)
             rep.line(f"образы db и redis: {base_images(ctx, config)}")
+            rep.line(f"правила --prod в образе: {prod_rules(ctx, refs[0], raw)}")
         except RefusedError:
             rep.line("отказ до изменений: стек и файл сервера не тронуты")
             raise
