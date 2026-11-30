@@ -766,7 +766,7 @@ type IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 #: объявленное соседом — порты хоста, подсети и что «сверить»; пределы памяти — по сервису.
 type Line = tuple[str, str, bool]
 type Network = tuple[str, str, list[IPNetwork]]
-type Declared = tuple[set[int], list[IPNetwork], set[str]]
+type Declared = tuple[set[int], list[IPNetwork], dict[str, set[str]]]
 type Limits = dict[str, int | None]
 type Env = Mapping[str, str]
 
@@ -872,20 +872,45 @@ def host_ports(text: str) -> set[int] | None:
     return None if first or last else set()
 
 
-def line_facts(line: str) -> tuple[list[set[int] | None], list[str]]:
-    """Строка файла compose соседа: порты хоста (`None` — «сверить») и записи подсетей.
-    Переменная — умолчание, без умолчания — «?» (значение — в файле окружения соседа); короткая
-    запись `[адрес:]порт:порт[/протокол]` — справа; список не в строку и якорь — «сверить»."""
+#: Знак в начале значения, что строчный разбор не читает: тег и якорь YAML (L211).
+UNREAD_MARKS = {"!": "тег", "*": "якорь", "&": "якорь"}
+
+
+def unread(value: str, bare: bool) -> str:
+    """Почему порт соседа не прочитан — причина строки «сверить» (слово владельца
+    2026-11-27T15:14:41Z, п. 2): переменная без умолчания, тег, якорь, список в несколько строк;
+    иное — «запись не разобрана»."""
+    if bare:
+        return "переменная без умолчания"
+    if mark := UNREAD_MARKS.get(value.lstrip("[ \"'")[:1]):
+        return mark
+    return "список в несколько строк" if value.startswith("[") else "запись не разобрана"
+
+
+def port_or(text: str, why: str) -> set[int] | str:
+    """Порты хоста записи или почему не прочитаны."""
+    found = host_ports(text)
+    return why if found is None else found
+
+
+def line_facts(line: str) -> tuple[list[set[int] | str], list[str]]:
+    """Строка файла compose соседа: порты хоста (не прочитаны — причина «сверить») и записи
+    подсетей. Переменная — умолчание, без умолчания — «?» (значение — в файле окружения соседа);
+    короткая запись `[адрес:]порт:порт[/протокол]` — справа; тег и якорь — «сверить»."""
     item = line.split(" #", 1)[0].strip().removeprefix("-").strip()
+    bare = any(found[2] is None for found in VARIABLE_RE.finditer(item))
     item = VARIABLE_RE.sub(lambda found: "?" if found[2] is None else found[3], item)
     name, value = key.groups() if (key := KEY_RE.fullmatch(item)) else ("", item)
     if name in {"subnet", "ip_range", "gateway"}:
         return [], [value.strip("\"'")]
+    why = unread(value, bare)
     if name == "published" or (name == "ports" and not value.endswith("]")):
-        return [host_ports(value)], []
+        return [port_or(value, why)], []
+    if not name and item[:1] in UNREAD_MARKS:  # пункт списка — псевдоним или тег
+        return [why], []
     specs = value.strip("[] ").split(",") if name == "ports" else [] if name else [item]
     parts = [spec.strip().strip("\"'").partition("/")[0].rsplit(":", 2) for spec in specs]
-    return [host_ports(part[-2] if len(part) > 1 else "") for part in parts if part != [""]], []
+    return [port_or(part[-2] if len(part) > 1 else "", why) for part in parts if part != [""]], []
 
 
 def neighbor_files(ctx: Context) -> Declared:
@@ -896,19 +921,22 @@ def neighbor_files(ctx: Context) -> Declared:
     done = ctx.runner.run((*where, "-exec", "awk", NEIGHBOR_AWK, "{}", "+"))
     if done.code:
         raise RefusedError(f"файлы compose соседа: код {done.code} — запустить руками")
-    ports, subnets, unknown = set[int](), list[IPNetwork](), set[str]()
+    ports, subnets, unknown = set[int](), list[IPNetwork](), dict[str, set[str]]()
     for path, sep, line in (row.partition(": ") for row in done.out.splitlines()):
         if not sep:
             raise RefusedError("ответ разбора файлов compose соседа не разобран — запустить руками")
         own = any(Path(path).is_relative_to(root) for root in ctx.paths.roots)
         found, nets = ([], []) if own else line_facts(line)
-        unknown |= {"порт"} if None in found else set()
-        ports.update(port for each in found if each for port in each)
+        for each in found:
+            if isinstance(each, str):
+                unknown.setdefault("порт", set()).add(each)
+            else:
+                ports.update(each)
         for net in nets:
             try:
                 subnets.append(ipaddress.ip_network(net, strict=False))
             except ValueError:
-                unknown.add("подсеть")
+                unknown.setdefault("подсеть", set())
     return ports, subnets, unknown
 
 
@@ -955,8 +983,8 @@ def port_verdicts(ctx: Context, raw: str, found: list[Container], declared: Decl
     reasons = ["WEB_PORT занят"] if port in foreign or port in live - ours else []
     reasons += ["WEB_PORT объявлен у соседа"] if port in declared[0] else []
     lines = [verdict("порт", reasons)]
-    if "порт" in declared[2]:
-        lines.append(("порт", "у соседа порт задан переменной — сверить", False))
+    if why := ", ".join(sorted(declared[2].get("порт", ()))):
+        lines.append(("порт", f"у соседа порт не прочитан: {why} — сверить", False))
     return lines
 
 
