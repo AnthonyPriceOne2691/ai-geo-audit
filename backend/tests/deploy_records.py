@@ -358,13 +358,13 @@ REVISION_MISSING = (
     "LINE 1: SELECT version_num FROM alembic_version_probe_missing\n"
     "                                ^\n"
 )
-#: Запуск прежнего db `compose start --wait` — форма строк compose — по пробе П5-б (14:28:56Z,
-#: `up --wait` db и redis): строка на событие, пробел в начале и в конце, вывод — в stderr.
-START_DB = (
-    "".join(
-        f" Container ai-geo-audit-db-1 {event} \n" for event in ("Starting", "Started", "Waiting")
-    )
-    + " Container ai-geo-audit-db-1 Healthy \n"
+#: Запуск прежнего db `compose start --wait --wait-timeout 180 db` у остановленного (П5-д,
+#: 14:33:35Z): код 0, четыре строки stderr — пробел в начале и в конце; имя проекта — наше. Без
+#: контейнера — код 1 и «<проект> is missing dependency db» (14:33:29Z), а простой `start db` —
+#: код 0 и пустой вывод (14:32:53Z): поэтому «том есть, контейнера нет» — отказ до запуска.
+START_DB = "".join(
+    f" Container ai-geo-audit-db-1 {event} \n"
+    for event in ("Starting", "Started", "Waiting", "Healthy")
 )
 #: db не стал здоров за предел — код 1 (текст выдуман: скрипт судит только код).
 START_UNHEALTHY = (

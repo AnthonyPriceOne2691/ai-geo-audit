@@ -15,7 +15,16 @@ from typing import Any
 
 import deploy_records as rec
 import pytest
-from deploy_fakes import DUMP_SH, IN_DB, START_DB, make_ctx, server_values, tool, write_env
+from deploy_fakes import (
+    DUMP_SH,
+    IN_DB,
+    START_DB,
+    base_images,
+    make_ctx,
+    server_values,
+    tool,
+    write_env,
+)
 from test_deploy_up import END, GOOD, NO_PREVIOUS, PATH, PINNED, STARTS, TAGGED, refusal, rows, up
 
 #: Образы новых команд compose — окружением процесса, как у разового старта (6в-1).
@@ -127,25 +136,29 @@ def test_a188_copy_not_taken_is_a_refusal_and_the_temp_file_removed(
     ctx: Any, dump: Any, reason: str
 ) -> None:
     """A188, первая строка: копия не снялась — отказ до подъёма; временный файл и каталог копии
-    сняты, старшие копии не тронуты; db был запущен — стек и файл сервера не тронуты."""
-    old = copies(ctx) / f"20261101T000000000000Z-{'0' * 12}"
-    old.mkdir(parents=True)
+    сняты, старшие копии — их шесть — не тронуты: ротация только после удачной новой; db был
+    запущен — стек и файл сервера не тронуты."""
+    old = [f"202611{day:02d}T000000000000Z-{'0' * 12}" for day in range(1, 7)]
+    for name in old:
+        (copies(ctx) / name).mkdir(parents=True)
     ctx.runner.dump = dump
     said = refusal(ctx, *GOOD, machine=True, allow=STARTS)
     assert said == f"копия не снята: {reason}"
-    assert listed(copies(ctx)) == [old.name]
+    assert listed(copies(ctx)) == old
 
 
 def test_a188_more_than_five_copies_the_oldest_removed_only_own(ctx: Any) -> None:
     """A188, первая строка: копий больше пяти — после удачной новой снимаются старшие, только
-    свои по виду имени; чужой каталог и чужой файл в каталоге копий не тронуты."""
+    свои по виду имени — целиком; чужие каталоги, и с началом имени как у своих, и чужой файл в
+    каталоге копий не тронуты."""
     own = [f"202611{day:02d}T000000000000Z-{'0' * 12}" for day in range(1, 7)]
     for name in own:
         (copies(ctx) / name).mkdir(parents=True)
         (copies(ctx) / name / "db.dump").write_bytes(rec.DUMP)
-    foreign = ["manual-2026-11-01", "notes.txt"]
-    (copies(ctx) / foreign[0]).mkdir()
-    (copies(ctx) / foreign[1]).write_text("чужое\n", encoding="utf-8")
+    foreign = ["manual-2026-11-01", f"20261101T000000000000Z-{'0' * 12}-keep", "notes.txt"]
+    for name in foreign[:2]:
+        (copies(ctx) / name).mkdir()
+    (copies(ctx) / foreign[2]).write_text("чужое\n", encoding="utf-8")
     code, log = up(ctx, *GOOD)
     assert code == 0
     left = sorted(listed(copies(ctx)))
@@ -174,6 +187,18 @@ def test_a188_db_volume_from_the_compose_config_not_a_guess(ctx: Any) -> None:
     code, log = up(ctx, *GOOD)
     assert code == 0
     assert FIRST in rows(log)
+
+
+def test_a188_db_volume_name_is_read_from_the_config(ctx: Any) -> None:
+    """A188, первая строка: у тома в конфиге другое имя — копия по нему, а не по имени «проект и
+    ключ тома»."""
+    config = rec.prod_config(**base_images()).replace("ai-geo-audit_db-data", "ai-geo-audit_pg")
+    ctx.runner.answers["compose prod"] = (0, config)
+    ctx.runner.volumes = [rec.volume_line("ai-geo-audit_pg", "ai-geo-audit")]
+    code, log = up(ctx, *GOOD)
+    assert code == 0
+    assert len(listed(copies(ctx))) == 1
+    assert FIRST not in rows(log)
 
 
 @pytest.mark.parametrize(
@@ -236,17 +261,26 @@ def test_a188_copy_dir_name_taken_is_a_refusal(ctx: Any, monkeypatch: pytest.Mon
     assert (copies(ctx) / name / "db.dump").read_bytes() == b"PGDMP prior\n"
 
 
-def test_a188_revision_not_read_is_named_and_the_copy_stays(ctx: Any) -> None:
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param((1, "", rec.REVISION_MISSING), id="no-table"),
+        pytest.param((0, ""), id="empty"),
+    ],
+)
+def test_a188_revision_not_read_is_named_and_the_copy_stays(ctx: Any, answer: Any) -> None:
     """A188, первая строка: ревизия не прочиталась — строка и файл ревизии говорят это, копия
     остаётся, выкат идёт: migrate заведёт таблицу ревизий сам."""
-    ctx.runner.answers["revision"] = (1, "", rec.REVISION_MISSING)
+    ctx.runner.answers["revision"] = answer
     code, log = up(ctx, *GOOD)
     assert code == 0
     names = listed(copies(ctx))
     assert len(names) == 1
     name = names[0]
     assert (copies(ctx) / name / "revision").read_text(encoding="utf-8") == "не прочитана\n"
-    line = f"копия базы: {name}, ревизия не прочитана — psql, код 1; старших копий снято 0"
+    line = (
+        f"копия базы: {name}, ревизия не прочитана — psql, код {answer[0]}; старших копий снято 0"
+    )
     assert line in rows(log)
 
 

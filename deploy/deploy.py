@@ -139,7 +139,8 @@ class Runner:
     (не терминал оператора), своя сессия — по пределу гаснет вся группа; значения — только
     окружением (`env`) или данными stdin, аргументы видны всем. Окружение оператора командам не
     передаётся: HOME — из учётной записи пользователя процесса, иначе docker под root читал бы
-    настройки и плагины из чужого `$HOME/.docker`."""
+    настройки и плагины из чужого `$HOME/.docker`. Вывод — строкой или, двоичный (копия базы),
+    потоком в дескриптор файла от `Files.stream`: строка его перекодировала бы."""
 
     def run(
         self,
@@ -148,6 +149,7 @@ class Runner:
         timeout: float = TIMEOUT,
         env: Mapping[str, str] | None = None,
         stdin: bytes | None = None,
+        stdout: int | None = None,
     ) -> Result:
         what = " ".join(argv[:2])
         home = pwd.getpwuid(os.geteuid()).pw_dir
@@ -156,7 +158,7 @@ class Runner:
             proc = subprocess.Popen(  # noqa: S603 — список без шелла, значения окружением (A183)
                 list(argv),
                 stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
-                stdout=subprocess.PIPE,
+                stdout=subprocess.PIPE if stdout is None else stdout,
                 stderr=subprocess.PIPE,
                 env=child | dict(env or {}),
                 start_new_session=True,
@@ -171,7 +173,8 @@ class Runner:
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.communicate(timeout=5)
             raise TimedOutError(f"{what}: не уложилась в {timeout:g} с — повторить позже") from None
-        return Result(proc.returncode, out.decode(errors="replace"), err.decode(errors="replace"))
+        said = (out or b"").decode(errors="replace")
+        return Result(proc.returncode, said, err.decode(errors="replace"))
 
 
 class Files:
@@ -227,6 +230,38 @@ class Files:
             raise RefusedError(f"{target.name} — не обычный файл")
         os.set_blocking(fd, True)
         return fd
+
+    @contextlib.contextmanager
+    def stream(self, path: Path) -> Iterator[int]:
+        """Новый свой файл, сразу 600, — дескриптор для вывода команды потоком; файл уже есть —
+        отказ ОС; после — fsync и закрытие."""
+        target = self.own(path)
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        self.ops.append(("stream", str(target)))
+        try:
+            yield fd
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def head(self, path: Path, size: int) -> bytes:
+        """Начало своего файла байтами, не по ссылке."""
+        fd = self._open(self.own(path), os.O_RDONLY)
+        try:
+            return os.read(fd, size)
+        finally:
+            os.close(fd)
+
+    def remove_dir(self, path: Path) -> None:
+        """Свой каталог целиком — файлы в нём и он сам, не по ссылке; вложенный каталог — отказ:
+        у своих каталогов копий его нет."""
+        target = self.own(path)
+        for name in self.names(target):
+            if stat.S_ISDIR(os.lstat(target / name).st_mode):
+                raise RefusedError(f"{target.name}: внутри каталог {name} — разобрать руками")
+            os.unlink(target / name)
+        os.rmdir(target)
+        self.ops.append(("remove_dir", str(target)))
 
     def append(self, path: Path, text: str) -> None:
         target = self.own(path)
@@ -1317,7 +1352,7 @@ def first_start(ctx: Context, refs: Sequence[str]) -> str:
     """Разовый старт migrate и api с новыми образами и файлом сервера (A187, строка 5): разбор
     конфига процесса без старта разовым контейнером compose; образы — окружением процесса compose,
     файл сервера не тронут; годность — по stdout (L184)."""
-    env = {"BACKEND_IMAGE": refs[0], "WEB_IMAGE": refs[1]}
+    env = images_env(refs)
     said = []
     for service in ("migrate", "api"):
         name = ONE_OFF + service
@@ -1359,12 +1394,154 @@ def start_and_tidy(ctx: Context, rep: Report, refs: Sequence[str]) -> None:
     rep.line(f"сети разового старта: {'сняты: ' + ', '.join(new) if new else 'новых нет'}")
 
 
+def images_env(refs: Sequence[str]) -> dict[str, str]:
+    """Образы новых команд compose — окружением процесса, до записи строк в файл сервера."""
+    return {"BACKEND_IMAGE": refs[0], "WEB_IMAGE": refs[1]}
+
+
+#: Копия перед подъёмом (A188): каталог `predeploy` корня копий; имя — время UTC до микросекунд и
+#: 12 знаков SHA (L183); своё — по виду имени, пять последних; чужое не трогается.
+PREDEPLOY, KEEP_COPIES = "predeploy", 5
+COPY_RE = re.compile(r"\d{8}T\d{12}Z-[0-9a-f]{12}")
+COPY_TIMEOUT, DB_TIMEOUT = 300.0, 180.0
+DATA_DIR = "/var/lib/postgresql/data"
+#: Суперпользователь образа и база — из окружения контейнера db, через сокет (без `-h`), как
+#: команда README «Роли базы».
+DUMP_SH = 'exec pg_dump -Fc -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+REVISION_SH = (
+    'exec psql -X -At -U "$POSTGRES_USER" -d "$POSTGRES_DB" '
+    '-c "SELECT version_num FROM alembic_version"'
+)
+
+
+def db_volume(config: Mapping[str, Any]) -> str:
+    """Том базы — из итогового конфига compose: том сервиса db на каталоге данных Postgres."""
+    try:
+        mounts = config["services"]["db"].get("volumes") or []
+        source = next(m["source"] for m in mounts if m.get("target") == DATA_DIR)
+        name = config["volumes"][source]["name"]
+    except (KeyError, StopIteration, TypeError, AttributeError):
+        raise RefusedError("том базы в конфиге compose не найден — сверить файл") from None
+    if not isinstance(name, str) or not name:
+        raise RefusedError("том базы в конфиге compose не найден — сверить файл")
+    return name
+
+
+def our_db(ctx: Context) -> Container | None:
+    """Контейнер db нашего проекта — и остановленный; нет — `None`."""
+    pattern = re.compile(f"{PROJECT}-db-[0-9]+")
+    found = [
+        c for c in containers(ctx.runner) if c.project == PROJECT and pattern.fullmatch(c.name)
+    ]
+    return found[0] if found else None
+
+
+def copy_name(sha: str) -> str:
+    return f"{datetime.now(UTC):%Y%m%dT%H%M%S%fZ}-{sha[:12]}"
+
+
+def revision(ctx: Context, env: Mapping[str, str]) -> tuple[str, str]:
+    """Ревизия базы рядом с копией — `psql` через сокет db: (текст файла, слова строки хода)."""
+    done = ctx.runner.run(
+        (*compose_head(ctx), "exec", "-T", "db", "sh", "-c", REVISION_SH), env=env
+    )
+    found = done.out.split()
+    if done.code or not found:
+        return "не прочитана\n", f"ревизия не прочитана — psql, код {done.code}"
+    return "".join(f"{rev}\n" for rev in found), f"ревизия {', '.join(found)}"
+
+
+def version_text(ctx: Context, sha: str) -> str:
+    """К какой версии кода копия (по разведке 2026-11-30): SHA выката, перед которым она снята, и
+    прежние строки образов файла сервера — до записи новых; других значений файла в нём нет."""
+    prior = read_env(ctx.files, ctx.paths.env_file).values
+    rows = [f"UP_SHA={sha}", *(f"{name}={prior.get(name, '')}" for name in IMAGES)]
+    return "# копия перед выкатом UP_SHA; образы — прежние строки файла сервера\n" + "".join(
+        f"{row}\n" for row in rows
+    )
+
+
+def take_copy(ctx: Context, sha: str, env: Mapping[str, str]) -> str:
+    """Копия `pg_dump -Fc` потоком во временный файл 600, код 0 и начало `PGDMP` — переименование;
+    рядом — ревизия и версия; затем старшие свои копии сверх пяти. Не снялась — каталог копии
+    снят."""
+    root = ctx.paths.backups / PREDEPLOY
+    ctx.files.mkdir(ctx.paths.backups)
+    ctx.files.mkdir(root)
+    name = copy_name(sha)
+    where = root / name
+    if ctx.files.exists(where):
+        raise RefusedError(f"каталог копии уже есть: {name} — повторить up")
+    ctx.files.mkdir(where)
+    temp = where / ".db.dump.tmp"
+    try:
+        dump = (*compose_head(ctx), "exec", "-T", "db", "sh", "-c", DUMP_SH)
+        with ctx.files.stream(temp) as fd:
+            done = ctx.runner.run(dump, timeout=COPY_TIMEOUT, env=env, stdout=fd)
+        if done.code:
+            raise RefusedError(f"копия не снята: pg_dump — код {done.code} — запустить руками")
+        if ctx.files.head(temp, 5) != b"PGDMP":
+            raise RefusedError("копия не снята: начало файла — не PGDMP")
+        ctx.files.rename(temp, where / "db.dump")
+        kept, said = revision(ctx, env)
+        ctx.files.write(where / "revision", kept.encode())
+        ctx.files.write(where / "version", version_text(ctx, sha).encode())
+    except BaseException as exc:
+        with contextlib.suppress(OSError, RefusedError):
+            ctx.files.remove_dir(where)
+        if isinstance(exc, RefusedError) and not str(exc).startswith("копия не снята"):
+            raise RefusedError(f"копия не снята: {exc}") from None
+        raise
+    old = sorted(n for n in ctx.files.names(root) if COPY_RE.fullmatch(n))[:-KEEP_COPIES]
+    for stale in old:
+        ctx.files.remove_dir(root / stale)
+    return f"{name}, {said}; старших копий снято {len(old)}"
+
+
+def predeploy_copy(
+    ctx: Context,
+    rep: Report,
+    sha: str,
+    env: Mapping[str, str],
+    config: Mapping[str, Any],
+    done: list[str],
+) -> None:
+    """A188: тома нет — первый выкат; том есть, контейнера db нет — отказ до изменений; db не
+    здоров — `compose start --wait` прежнего контейнера (без `up`: тот пересоздал бы db деревом
+    нового SHA); затем копия."""
+    name = db_volume(config)
+    volumes = ("docker", "volume", "ls", "--filter", f"name={PROJECT}", "--format", VOLUME_FORMAT)
+    if not any(
+        row.get("name") == name for row in docker_json(ctx.runner, volumes, "docker volume ls")
+    ):
+        rep.line("копия базы: базы нет — копии нет: первый выкат")
+        return
+    db = our_db(ctx)
+    if db is None:
+        raise RefusedError(
+            "том базы есть, контейнера db нет — поднять прежний db прежней версией и повторить up"
+        )
+    if not (db.running and db.health == "healthy"):
+        done.append("запуск прежнего db для копии")
+        start = ("start", "--wait", "--wait-timeout", f"{DB_TIMEOUT:g}", "db")
+        try:
+            started = ctx.runner.run((*compose_head(ctx), *start), timeout=DB_TIMEOUT + 30, env=env)
+        except TimedOutError:
+            started = Result(-1, "", "")
+        if started.code:
+            raise RefusedError(
+                "копию снять нельзя: db не поднимается — docker compose logs db; ход — last"
+            )
+        rep.line("db не был здоров — запущен прежний контейнер, здоров")
+    rep.line(f"копия базы: {take_copy(ctx, sha, env)}")
+
+
 def checked_images(
     ctx: Context, rep: Report, args: argparse.Namespace, paths: Sequence[str]
-) -> None:
+) -> tuple[str, Snapshot, list[str], dict[str, Any]]:
     """Порядок A187 до копии: `deploy.py check` → снимок соседа → backend и web по метке SHA со
     сверкой дайджестов → db и redis, только если их нет → правила `--prod` в образе → разовый
-    старт; в конце — снимок соседа после и сверка (A186)."""
+    старт. Снимок соседа после — в конце `up` (A186): адреса, снимок до, ссылки и конфиг."""
     urls = preflight(ctx, rep).values.get("NEIGHBOR_HEALTH_URLS", "")
     before = neighbor_snapshot(ctx, urls)
     digests = (args.backend_digest, args.web_digest)
@@ -1377,29 +1554,35 @@ def checked_images(
     rep.line(f"образы db и redis: {base_images(ctx, config)}")
     rep.line(f"правила --prod в образе: {prod_rules(ctx, refs[0], raw)}")
     start_and_tidy(ctx, rep, refs)
-    after = compare(before, neighbor_snapshot(ctx, urls))
-    line = f"снимок соседа за up: {after.line.removeprefix('снимок соседа: ')}"
-    if after.red:
-        raise RefusedError(line)
-    rep.line(line)
+    return urls, before, refs, config
 
 
 def cmd_up(ctx: Context, args: argparse.Namespace) -> int:
     """Выкат по полному SHA и дайджестам (A187): вход, дерево и адрес `origin` — до первой
-    команды докера; затем `deploy.py check`, образы, правила и разовый старт. Стек и файл сервера
-    скрипт не трогает; подъёма в этой версии нет. Отказ шагов говорит, куда вернуть дерево
-    (истории выкатов до 6в-2 нет), и что до изменений, — блок знает, где стоит, а сбой скрипта не
-    знает (L205); след на машине — без «не тронуты»."""
+    команды докера; затем `deploy.py check`, образы, правила, разовый старт и копия базы (A188).
+    Файл сервера скрипт не трогает, стек — только запуском прежнего db для копии; подъёма в этой
+    версии нет. Отказ шагов говорит, куда вернуть дерево (истории выкатов до 6в-2б нет), и что
+    сделано или что до изменений, — блок знает, где стоит, а сбой скрипта не знает (L205); след
+    на машине — без «не тронуты»."""
     with session(ctx, "up") as rep:
+        done: list[str] = []
         try:
             up_input(args)
             tree_on(ctx, args.sha)
             paths = image_paths(git(ctx, "remote", "get-url", "origin"))  # \n убирает urlsplit
             rep.line("вход сверен: SHA, оба дайджеста, дерево на SHA, адрес origin")
-            checked_images(ctx, rep, args, paths)
+            urls, before, refs, config = checked_images(ctx, rep, args, paths)
+            predeploy_copy(ctx, rep, args.sha, images_env(refs), config, done)
+            after = compare(before, neighbor_snapshot(ctx, urls))
+            line = f"снимок соседа за up: {after.line.removeprefix('снимок соседа: ')}"
+            if after.red:
+                raise RefusedError(line)
+            rep.line(line)
         except RefusedError as exc:
             rep.line("прежнего выката нет")
-            if not isinstance(exc, LeftoverError):
+            if done:
+                rep.line(f"отказ после изменений: сделано — {'; '.join(done)}")
+            elif not isinstance(exc, LeftoverError):
                 rep.line("отказ до изменений: стек и файл сервера не тронуты")
             raise
         rep.line("вход и образы сверены; подъёма в этой версии нет — 6в-2")
