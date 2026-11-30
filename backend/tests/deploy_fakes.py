@@ -13,6 +13,7 @@ import importlib.util
 import io
 import json
 import os
+import stat
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -73,6 +74,15 @@ GIT_READS = {
 
 #: Разовые контейнеры `up` — имя с этой приставкой: их скрипт снимает сам (`docker rm -f`).
 ONE_OFF = "ai-geo-audit-up-"
+#: Команды `up` внутри контейнера db (6в-2а, срез 1): копия и ревизия — суперпользователь образа
+#: и база из его окружения, через сокет.
+DUMP_SH = 'exec pg_dump -Fc -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+REVISION_SH = (
+    'exec psql -X -At -U "$POSTGRES_USER" -d "$POSTGRES_DB" '
+    '-c "SELECT version_num FROM alembic_version"'
+)
+IN_DB = ("exec", "-T", "db", "sh", "-c")
+START_DB = ("start", "--wait", "--wait-timeout", "180", "db")
 
 
 def forbidden(argv: tuple[str, ...], ours: set[str]) -> str | None:
@@ -102,6 +112,11 @@ def answer_key(argv: tuple[str, ...]) -> str | None:
     if argv[:2] == ("find", "/srv") and "awk" in argv and argv[-2:] == ("{}", "+"):
         return "find"
     config = ("config", "--no-interpolate", "--format", "json")
+    ours = argv[:4] == ("docker", "compose", "--project-name", "ai-geo-audit")
+    if ours and argv[-6:-1] == IN_DB:
+        return {DUMP_SH: "pg_dump", REVISION_SH: "revision"}.get(argv[-1])
+    if ours and argv[-5:] == START_DB:
+        return "compose start db"
     if argv[:4] == ("docker", "compose", "--project-name", "ai-geo-audit") and "run" in argv:
         return f"start {argv[-1]}"
     if argv[:4] == ("docker", "compose", "--project-name", "ai-geo-audit") and argv[-4:] == config:
@@ -146,7 +161,13 @@ class FakeRunner:
             "docker rm": (0, ""),
             "start migrate": (0, rec.config_good("migrate", 31)),
             "start api": (0, rec.config_good("api", 35)),
+            "revision": (0, rec.REVISION),
+            "compose start db": (0, "", rec.START_DB),
         }
+        #: Поток `pg_dump -Fc` — (код, байты, stderr) или отказ исполнителя; права файла потока —
+        #: в момент команды.
+        self.dump: tuple[int, bytes, str] | Exception = (0, rec.DUMP, "")
+        self.stream_modes: list[int] = []
         #: Сети, к которым подключено чужое: `docker network rm` их не снимает.
         self.attached: set[str] = set()
         self.stdins: list[bytes | None] = []
@@ -164,7 +185,7 @@ class FakeRunner:
         owned = {key: json.loads(line)["labels"].get(project) for key, line in self.lines.items()}
         self.ours = {key for key, name in owned.items() if name == "ai-geo-audit"}
 
-    def run(self, argv, *, timeout: float = 30.0, env=None, stdin=None):
+    def run(self, argv, *, timeout: float = 30.0, env=None, stdin=None, stdout=None):
         argv = tuple(argv)
         self.calls.append((argv, dict(env or {})))
         self.stdins.append(stdin)
@@ -202,7 +223,20 @@ class FakeRunner:
                 self.become(self.then)
                 self.then = None
             return tool.Result(int(bool(lost)), out, err)
+        if answer_key(argv) == "pg_dump":
+            return self.stream(stdout)
         return self.machine(argv)
+
+    def stream(self, fd: int | None) -> Any:
+        """`pg_dump -Fc` — байты в дескриптор файла: двоичный вывод строкой исполнитель портит."""
+        if fd is None:
+            raise AssertionError("pg_dump без потока в файл: вывод строкой портит двоичную копию")
+        self.stream_modes.append(stat.S_IMODE(os.fstat(fd).st_mode))
+        if isinstance(self.dump, Exception):
+            raise self.dump
+        code, data, err = self.dump
+        os.write(fd, data)
+        return tool.Result(code, "", err)
 
     def machine(self, argv: tuple[str, ...]) -> Any:
         """Команды машины `deploy.py check` и `up`: ответ по ключу, сети и тома — по своим

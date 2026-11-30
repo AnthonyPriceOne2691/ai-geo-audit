@@ -310,17 +310,66 @@ CONFIG_PLACEHOLDER = (
 NETWORK_BUSY = "Error response from daemon: network {} has active endpoints\n"
 
 
+#: Тома db в итоговом конфиге — проба 2026-11-30T14:21:01Z (compose 5.7.1, наши файлы, тот же
+#: вызов): том данных — `source` ключа тома, его имя — в `volumes` верхнего уровня; скрипт ролей —
+#: `bind` без `source` в этом выводе.
+DB_MOUNTS = [
+    {"source": "db-data", "target": "/var/lib/postgresql/data", "type": "volume", "volume": {}},
+    {
+        "bind": {"create_host_path": True},
+        "read_only": True,
+        "target": "/docker-entrypoint-initdb.d/roles.sql",
+        "type": "bind",
+    },
+]
+
+
 def prod_config(db: str, redis: str) -> str:
     """Ответ `docker compose … --env-file /dev/null --profile '*' config --no-interpolate --format
     json` наших файлов — форма пробы 2026-11-30 (compose 5.7.1 на машине исполнителя): JSON с
-    отступом 2; у db и redis — образ по дайджесту из файла, у migrate, api и web — `${…_IMAGE:?…}`.
-    Прочие ключи ответа шагу не нужны и опущены (в настоящем — абсолютные пути машины)."""
+    отступом 2; у db и redis — образ по дайджесту из файла, у migrate, api и web — `${…_IMAGE:?…}`;
+    у db — тома, у тома данных — имя с именем проекта. Прочие ключи ответа шагу не нужны и
+    опущены (в настоящем — абсолютные пути машины)."""
     own = {"backend": "${BACKEND_IMAGE:?образ бэкенда по дайджесту — пишет выкат}"}
     own["web"] = "${WEB_IMAGE:?образ фронта по дайджесту — пишет выкат}"
-    services = {"db": {"image": db}, "redis": {"image": redis}}
+    services = {"db": {"image": db, "volumes": DB_MOUNTS}, "redis": {"image": redis}}
     services |= {name: {"image": own["backend"]} for name in ("migrate", "api")}
     services["web"] = {"image": own["web"]}
-    return json.dumps({"name": "ai-geo-audit", "services": services}, indent=2) + "\n"
+    volumes = {"db-data": {"name": "ai-geo-audit_db-data"}}
+    config = {"name": "ai-geo-audit", "services": services, "volumes": volumes}
+    return json.dumps(config, indent=2) + "\n"
+
+
+#: Копия базы (6в-2а, срез 1) — проба П4 агента 2026-11-30T14:29:50Z (docker 29.9.3, compose 5.7.1,
+#: образ db из файла compose): `exec -T db pg_dump -Fc` потоком в дескриптор файла 600 — код 0,
+#: начало `PGDMP`; тот же вывод строкой с `errors="replace"` — 101 знак U+FFFD, байты не те.
+#: Начало — запись пробы, хвост выдуман: все 256 значений байта, и CR, и не UTF-8.
+DUMP = b"PGDMP" + bytes(range(256))
+#: Отказ `pg_dump` — код 1, одна строка stderr (П4, 14:29:51Z: база, которой нет).
+DUMP_REFUSED = (
+    'pg_dump: error: connection to server on socket "/var/run/postgresql/.s.PGSQL.5432" failed: '
+    'FATAL:  database "nosuchdb" does not exist\n'
+)
+#: Ревизия — `psql -X -At` через сокет db (П2, 14:29:38Z): строка и перевод строки; таблицы
+#: ревизий нет — код 1 и три строки stderr (П2, 14:30:13Z, имя таблицы в пробе выдуманное).
+REVISION = "0003\n"
+REVISION_MISSING = (
+    'ERROR:  relation "alembic_version_probe_missing" does not exist\n'
+    "LINE 1: SELECT version_num FROM alembic_version_probe_missing\n"
+    "                                ^\n"
+)
+#: Запуск прежнего db `compose start --wait` — форма строк compose — по пробе П5-б (14:28:56Z,
+#: `up --wait` db и redis): строка на событие, пробел в начале и в конце, вывод — в stderr.
+START_DB = (
+    "".join(
+        f" Container ai-geo-audit-db-1 {event} \n" for event in ("Starting", "Started", "Waiting")
+    )
+    + " Container ai-geo-audit-db-1 Healthy \n"
+)
+#: db не стал здоров за предел — код 1 (текст выдуман: скрипт судит только код).
+START_UNHEALTHY = (
+    " Container ai-geo-audit-db-1 Waiting \ncontainer ai-geo-audit-db-1 is unhealthy\n"
+)
 
 
 def git_answers() -> dict[str, tuple[int, str, str]]:
