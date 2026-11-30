@@ -8,6 +8,8 @@ README. Машина — подставной исполнитель с запи
 
 from __future__ import annotations
 
+import errno
+import json
 import os
 import re
 import stat
@@ -161,6 +163,7 @@ def test_a188_copy_not_taken_is_a_refusal_and_the_temp_file_removed(
     said = refusal(ctx, *GOOD, machine=True, allow=STARTS)
     assert said == f"копия не снята: {reason}"
     assert listed(copies(ctx)) == old
+    assert [op for op in ctx.files.ops if op[0] == "rename"] == []  # переименование — после кода 0
 
 
 def test_a188_more_than_five_copies_the_oldest_removed_only_own(ctx: Any) -> None:
@@ -467,3 +470,81 @@ def test_first_deploy_writes_the_lines_and_raises_db_and_redis(ctx: Any) -> None
     found = rows(log)
     assert FIRST in found and WRITTEN in found and BASE_UP in found and ROLES_DONE in found
     assert UNTOUCHED not in found
+
+
+def test_a188_copy_dir_removed_on_a_script_failure(
+    ctx: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A188, первая строка (находка третьей 2026-11-30): сбой ОС после переименования — место
+    кончилось на файле ревизии — каталог копии снят целиком: иначе каталог своего вида без
+    ревизии ротация посчитала бы среди пяти; итог — «сбой скрипта» без текста ошибки."""
+    real = ctx.files.write
+
+    def write(path: Path, data: bytes, **kw: Any) -> None:
+        if path.name == "revision":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real(path, data, **kw)
+
+    monkeypatch.setattr(ctx.files, "write", write)
+    code, log = up(ctx, *GOOD)
+    assert code == 1
+    assert listed(copies(ctx)) == []
+    assert rows(log)[-1] == "итог: сбой скрипта — OSError"
+
+
+def test_a188_db_volume_without_the_project_prefix_is_found(ctx: Any) -> None:
+    """A188 (находка третьей 2026-11-30): у тома в конфиге имя без приставки проекта — фильтр
+    `docker volume ls` по этому имени, точное сравнение; иначе «базы нет» и выкат без копии."""
+    config = rec.prod_config(**base_images()).replace('"ai-geo-audit_db-data"', '"pgdata"')
+    ctx.runner.answers["compose prod"] = (0, config)
+    ctx.runner.volumes = [rec.volume_line("pgdata", "ai-geo-audit")]
+    code, log = up(ctx, *GOOD)
+    assert code == 0
+    assert len(listed(copies(ctx))) == 1
+    assert FIRST not in rows(log)
+    asked = [argv[4] for argv, _env in ctx.runner.calls if argv[:3] == ("docker", "volume", "ls")]
+    assert "name=pgdata" in asked
+
+
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        pytest.param(lambda cfg: cfg["services"]["db"].pop("volumes"), id="no-mounts"),
+        pytest.param(lambda cfg: cfg["volumes"]["db-data"].update(name=""), id="empty-name"),
+    ],
+)
+def test_a188_db_volume_not_in_the_config_is_a_refusal(ctx: Any, spoil: Any) -> None:
+    """A188: тома базы в итоговом конфиге нет — отказ до изменений, копия не гадается."""
+    config = json.loads(rec.prod_config(**base_images()))
+    spoil(config)
+    ctx.runner.answers["compose prod"] = (0, json.dumps(config, indent=2) + "\n")
+    said = refusal(ctx, *GOOD, machine=True, allow=STARTS)
+    assert said == "том базы в конфиге compose не найден — сверить файл"
+
+
+def test_a188_db_start_time_limit_is_a_refusal(ctx: Any) -> None:
+    """A188, третья строка: `start --wait` прежнего db упёрся в предел исполнителя — тот же
+    отказ «db не поднимается», запуск назван сделанным."""
+    ctx.runner.become([*rec.server_machine(), db_line(status="exited", health="unhealthy")])
+    ctx.runner.answers["compose start db"] = tool.TimedOutError("docker compose: не уложилась")
+    code, log = up(ctx, *GOOD)
+    assert code == 1
+    assert rows(log)[-2:] == [
+        "отказ после изменений: сделано — запуск прежнего db для копии",
+        f"итог: отказ — {DOWN}",
+    ]
+
+
+def test_a188_new_copy_kept_when_the_clock_went_back(
+    ctx: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A188, первая строка (мелочь третьей 2026-11-30): часы назад — имя новой копии старше
+    прежних; ротация её не снимает: остаются новая и четыре старших по имени."""
+    own = [f"202611{day:02d}T000000000000Z-{'0' * 12}" for day in range(1, 6)]
+    for name in own:
+        (copies(ctx) / name).mkdir(parents=True)
+    early = f"20261001T000000000000Z-{rec.SHA[:12]}"
+    monkeypatch.setattr(tool, "copy_name", lambda sha: early)
+    code, _log = up(ctx, *GOOD)
+    assert code == 0
+    assert listed(copies(ctx)) == sorted([early, *own[1:]])

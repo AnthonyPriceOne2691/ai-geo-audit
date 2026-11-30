@@ -281,9 +281,10 @@ class FakeRunner:
         if key == "docker network inspect" and argv[3:4] == ("--format",):
             by_id = {json.loads(n)["id"]: n for n in self.networks}
             return tool.Result(0, "".join(by_id[i] + "\n" for i in argv[5:]), "")
-        if key == "docker volume ls" and argv[3:5] == ("--filter", "name=ai-geo-audit"):
+        if key == "docker volume ls" and argv[3] == "--filter" and argv[4].startswith("name="):
             # Как фильтр имени docker: часть имени.
-            found = [v for v in self.volumes if "ai-geo-audit" in json.loads(v)["name"]]
+            part = argv[4].removeprefix("name=")
+            found = [v for v in self.volumes if part in json.loads(v)["name"]]
             return tool.Result(0, "".join(f"{v}\n" for v in found), "")
         raise AssertionError("команда без записи: " + " ".join(argv[:3]))
 
