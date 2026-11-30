@@ -12,10 +12,10 @@ import sys
 import envguard
 
 SCRIPTS = envguard.ROOT / "scripts"
-#: Настоящий снимок длины и слово владельца на исключение скрипта выката (показ 6а-3,
-#: 2026-11-27T09:10:29Z): снимок не выше 1100, предел 1150.
+#: Настоящий снимок длины и слово владельца на исключение скрипта выката — одно на всю 6в (показ
+#: 6в-1, 2026-11-27T15:14:41Z): снимок не выше 2100, предел 2150 (было 1100 и 1150, показ 6а-3).
 SNAPSHOT = SCRIPTS / "lint" / "file_length_baseline.txt"
-DEPLOY, DEPLOY_CAP = "deploy/deploy.py", 1100
+DEPLOY, DEPLOY_CAP = "deploy/deploy.py", 2100
 #: Снимок длины с записью в каждом разделе — как `file_length_baseline.txt`.
 LENGTH = """# file_length_baseline.txt — снимок
 [baseline]
@@ -56,7 +56,7 @@ def test_a290_exemption_is_not_debt_and_baseline_is() -> None:
 
 
 def test_a290_deploy_script_snapshot_is_an_exemption_within_the_owner_word() -> None:
-    """Снимок длины `deploy/deploy.py` — в `[exemption]`, а не в `[baseline]`, не выше 1100
+    """Снимок длины `deploy/deploy.py` — в `[exemption]`, а не в `[baseline]`, не выше 2100
     (слово владельца) и равен настоящей длине файла (`wc -l`, как у гейта длины). `--generate`
     кладёт строку в `[exemption]` только по `is_exempt_path`, а там пусто: пересъёмка молча
     уводит её в `[baseline]` — предел снимок+30 вместо +50, запись — долг, который через пять

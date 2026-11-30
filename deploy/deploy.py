@@ -20,6 +20,7 @@ import os
 import pwd
 import re
 import secrets
+import shlex
 import signal
 import stat
 import subprocess
@@ -1038,15 +1039,109 @@ def cmd_check(ctx: Context, _args: argparse.Namespace) -> int:
     return 0
 
 
+#: `up` (A187): полный SHA, дайджест из итога публикации; путь образов — из адреса `origin` копии,
+#: части — по грамматике ссылок docker, строчными (как в джобе публикации 6в-5).
+SHA_RE, DIGEST_RE = re.compile(r"[0-9a-f]{40}"), re.compile(r"sha256:[0-9a-f]{64}")
+PART_RE = re.compile(r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*")
+
+
+def up_input(args: argparse.Namespace) -> None:
+    """Вход `up` (A187, первая строка): полный SHA и оба дайджеста — до любой команды."""
+    problems = [] if SHA_RE.fullmatch(args.sha) else ["SHA — не 40 знаков hex"]
+    for flag, given in (
+        ("--backend-digest", args.backend_digest),
+        ("--web-digest", args.web_digest),
+    ):
+        if given is None:
+            problems.append(f"нет {flag} — дайджест из итога публикации")
+        elif not DIGEST_RE.fullmatch(given):
+            problems.append(f"{flag} — не sha256:<64 знака hex>")
+    if problems:
+        raise RefusedError("вход: " + "; ".join(problems))
+
+
+def git(ctx: Context, *argv: str) -> str:
+    """`git` копии только читает; клон не от root — своя причина, а не «дерево не на SHA»."""
+    done = ctx.runner.run(("git", "--no-optional-locks", "-C", str(ctx.paths.service), *argv))
+    if done.code == 128 and "dubious ownership" in done.err:
+        raise RefusedError("git: клон не от root («dubious ownership») — клон от root, по памятке")
+    if done.code:
+        raise RefusedError(f"git {argv[0]}: код {done.code} — запустить руками")
+    return done.out
+
+
+def tree_on(ctx: Context, sha: str) -> None:
+    """Дерево копии (A187, вторая строка): `HEAD` — этот SHA, правок нет; дерево не трогает."""
+    if git(ctx, "rev-parse", "HEAD").strip() != sha:
+        raise RefusedError(
+            f"дерево не на SHA — сначала {shlex.join(('git', 'checkout', '--detach', sha))}"
+        )
+    if changed := [row[3:] for row in git(ctx, "status", "--porcelain").splitlines()]:
+        raise RefusedError(f"в дереве правки: {', '.join(changed)} — вернуть их и снова up")
+
+
+def origin_problems(url: str) -> list[str]:
+    """Что не так с адресом `origin` — словами, без адреса; пусто — годен. Учётные данные — по
+    `@` в части хоста (L208); разбор, хост и порт — внутри `try` (L209)."""
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname, parts.port)
+    except ValueError:  # текст ошибки разбора несёт значение
+        return ["адрес не разобран"]
+    if parts.scheme == "ssh" or ("://" not in url and ":" in url.partition("/")[0]):
+        return ["адрес ssh"]
+    problems = [] if parts.scheme == "https" else ["схема не https"]
+    problems += ["учётные данные в адресе"] if "@" in parts.netloc else []
+    problems += [] if host == ("github.com", None) else ["хост — не github.com или порт"]
+    problems += ["запрос или якорь"] if "?" in url or "#" in url else []
+    names = parts.path.split("/")[1:]
+    if parts.path.endswith(("/", ".git")):
+        problems.append("в конце .git или /")
+    elif len(names) != 2 or not all(names):
+        problems.append("путь — не /<владелец>/<имя>")
+    elif not all(PART_RE.fullmatch(name.lower()) for name in names):
+        problems.append("владелец или имя — не для пути образа")
+    return problems
+
+
+def image_paths(url: str) -> tuple[str, str]:
+    """Пути образов backend и web — `ghcr.io/<владелец>/<имя>-…` строчными, только из адреса
+    `origin` вида https://github.com/<владелец>/<имя> (A187, третья строка)."""
+    if problems := origin_problems(url):
+        raise RefusedError(
+            f"адрес origin — не https://github.com/<владелец>/<имя>: {'; '.join(problems)}"
+        )
+    owner, name = urlsplit(url).path.lower().split("/")[1:]
+    return f"ghcr.io/{owner}/{name}-backend", f"ghcr.io/{owner}/{name}-web"
+
+
+def cmd_up(ctx: Context, args: argparse.Namespace) -> int:
+    """Выкат по полному SHA и дайджестам (A187): вход, дерево и адрес `origin` — до первой
+    команды докера; дерево, стек и файл сервера скрипт не трогает. Подъёма в этой версии нет."""
+    with session(ctx, "up") as rep:
+        up_input(args)
+        tree_on(ctx, args.sha)
+        image_paths(git(ctx, "remote", "get-url", "origin"))  # перевод строки urlsplit убирает сам
+        rep.line("вход сверен: SHA, оба дайджеста, дерево на SHA, адрес origin")
+        rep.line("образов и подъёма в этой версии нет")
+    return 0
+
+
 COMMANDS: dict[str, tuple[Callable[[Context, argparse.Namespace], int], str]] = {
     "check": (cmd_check, "предполётная проверка: файл сервера, имена, порт, подсеть, ресурсы"),
     "last": (cmd_last, "последний журнал хода и идёт ли выкат"),
     "env-init": (cmd_env_init, "файл окружения сервера, мастер-ключ и каталог входящих"),
     "put-secret": (cmd_put_secret, "секреты владельца из входящего файла в файл сервера"),
+    "up": (cmd_up, "выкат по полному SHA и дайджестам; в этой версии стек не поднимает"),
 }
-#: Позиционные аргументы команд: имя и что это.
+#: Аргументы команд: имя (`--…` — флаг, без него — позиционный) и что это.
 ARGUMENTS: dict[str, tuple[tuple[str, str], ...]] = {
     "put-secret": (("file", "входящий файл из каталога входящих"),),
+    "up": (
+        ("sha", "полный SHA выката — 40 знаков hex"),
+        ("--backend-digest", "дайджест образа backend из итога публикации"),
+        ("--web-digest", "дайджест образа web из итога публикации"),
+    ),
 }
 
 
