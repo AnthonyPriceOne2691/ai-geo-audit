@@ -703,6 +703,18 @@ A114); замок payload `scripts/lint/payload.lock.json` — доктор: «�
   поставки после переноса — или считать доработки от вердикта verify-report, а не от фазы
   активного STATUS.
 
+### 2026-11-30 — сумма долей порч Python подписана `mutation/ts:`
+
+- **Находка:** вторая проверяющая, черновик наблюдения Ч2.1б, 2026-11-30: в журнале джобы суммы
+  `mutation` итог долей Python идёт строкой с подписью `mutation/ts:`. Её печатает
+  `ts_verdict` (`scripts/lint/mutation_shard.sh:40`), а зовёт его сумма долей
+  (`mutation_shard.sh:81`) — подпись TS-половины на итоге Python-половины.
+- **Сделано:** ничего: тело `mutation_shard.sh` — дословный канон, числа и порог подпись не
+  меняет. При чтении журнала: `mutation/ts:` у суммы долей — итог Python-половины.
+- **Для канона:** CQG `cqg@3.30` (`scripts/lint/payload.lock.json`: `cqg`),
+  `scripts/lint/mutation_shard.sh`: у суммы долей — своя подпись (`mutation/py:` или `mutation:`),
+  `ts_verdict` — только у TS-половины.
+
 ### 2026-11-20 — таблица сквозных проверок пуста с bootstrap
 
 - **Находка:** вторая проверяющая, приёмка В1а. `delivery/evals/smoke/README.md` с bootstrap
