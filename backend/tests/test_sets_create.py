@@ -17,13 +17,14 @@ from typing import Any
 import dbtools
 import pytest
 from reference_sample import SAMPLE, SAMPLE2, insert_all
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from test_sets_builtin import HOLDERS, fetch_one, holding
 from test_sets_models import connect
 
 from ai_geo_audit.reference import store
 from ai_geo_audit.sets import describe, drafts, publication, service, writes
+from ai_geo_audit.sets.models import CheckSet, CheckSetVersion
 from ai_geo_audit.storage import locks
 
 MP = pytest.MonkeyPatch
@@ -382,6 +383,36 @@ async def test_a339_the_same_description_again_writes_nothing(committed: AsyncEn
     assert (first, again, await snapshot()) == ((saved, False, 0), (same, False, 0), written)
 
 
+async def hold(session: AsyncSession, set_id: int) -> list[object]:
+    """Набор и его версии в карте сессии после её фиксации: держит вызывающий, а не `work`."""
+    async with session.begin():
+        found: list[object] = [await session.get(CheckSet, set_id)]
+        query = select(CheckSetVersion).where(CheckSetVersion.set_id == set_id)
+        return found + list((await session.scalars(query)).all())
+
+
+async def test_a335_a339_a_held_set_is_read_from_the_base(committed: AsyncEngine) -> None:
+    """A335, A339 (сверх строк, находка приёмки): вызывающий держит набор и версии, другая сессия
+    правит описание и `saves` черновика — `describe` отдаёт их из базы, а `set_description` прежнего
+    описания при чужом в базе его пишет, а не «ничего не меняется»."""
+    await insert_all(R1)
+    set_id = (await a339_sets())["own"]
+    async with AsyncSession(committed, expire_on_commit=False) as session:
+        held = await hold(session, set_id)
+        await fetch("UPDATE check_sets SET description = $1 WHERE id = $2", NEW, set_id)
+        await fetch(
+            "UPDATE check_set_versions SET saves = 2 WHERE set_id = $1 AND number = 2", set_id
+        )
+        seen = await describe.describe(session, set_id)
+        held = await hold(session, set_id)
+        await fetch("UPDATE check_sets SET description = $1 WHERE id = $2", OLD, set_id)
+        done = await publication.set_description(session, set_id, description=NEW)
+    saved = writes.Outcome(set_id, None, None, None, SAVED, True)
+    found = (seen.description, [v.saves for v in seen.versions], done, len(held))
+    assert found == (NEW, [0, 2], saved, 3)
+    assert await fetch("SELECT description FROM check_sets WHERE id = $1", set_id) == [(NEW,)]
+
+
 BUSY = "наборы сейчас пишет другая запись: ждали 1 с — повторите позже"
 AT_COMMIT = "сбой на фиксации: RuntimeError — запись могла пройти; перечитайте набор перед повтором"
 
@@ -475,3 +506,21 @@ async def test_a403_the_write_wrapper_rolls_back_what_the_work_wrote(
         holders = await fetch_one(HOLDERS, key >> 32, key & 0xFFFFFFFF)
         in_transaction = session.in_transaction()
     assert (done, in_transaction, holders, await snapshot()) == (expected, False, 0, before)
+
+
+async def test_the_write_wrapper_refuses_in_a_started_transaction(committed: AsyncEngine) -> None:
+    """Обёртка записи (сверх строк примеров, решение ведущей 2026-11-30): в начатой транзакции —
+    отказ до замка; транзакция вызывающего со своей записью не тронута."""
+    async with AsyncSession(committed, expire_on_commit=False) as session:
+        await session.execute(INSERT)
+        with pytest.raises(service.SetRefusedError) as refused:
+            await writes.write(session, work_then(None))
+        key = locks.CHECK_SETS
+        holders = await fetch_one(HOLDERS, key >> 32, key & 0xFFFFFFFF)
+        own = await session.scalar(
+            text("SELECT count(*) FROM check_sets WHERE name = :n"), {"n": NAME}
+        )
+        state = (str(refused.value), session.in_transaction(), holders, own)
+        await session.rollback()
+    assert state == ("запись набора — с новой транзакции: закройте начатую и повторите", True, 0, 1)
+    assert await fetch(NAMES) == []
