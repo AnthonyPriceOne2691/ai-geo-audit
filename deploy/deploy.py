@@ -766,7 +766,7 @@ type IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 #: объявленное соседом — порты хоста, подсети и что «сверить»; пределы памяти — по сервису.
 type Line = tuple[str, str, bool]
 type Network = tuple[str, str, list[IPNetwork]]
-type Declared = tuple[set[int], list[IPNetwork], dict[str, set[str]]]
+type Declared = tuple[set[int], list[IPNetwork], dict[str, list[str]]]
 type Limits = dict[str, int | None]
 type Env = Mapping[str, str]
 
@@ -896,7 +896,8 @@ def port_or(text: str, why: str) -> set[int] | str:
 def line_facts(line: str) -> tuple[list[set[int] | str], list[str]]:
     """Строка файла compose соседа: порты хоста (не прочитаны — причина «сверить») и записи
     подсетей. Переменная — умолчание, без умолчания — «?» (значение — в файле окружения соседа);
-    короткая запись `[адрес:]порт:порт[/протокол]` — справа; тег и якорь — «сверить»."""
+    короткая запись `[адрес:]порт:порт[/протокол]` — справа; тег и якорь — «сверить», и в пункте
+    списка, и в однострочном списке (L211); `ports: !reset []` — портов нет."""
     item = line.split(" #", 1)[0].strip().removeprefix("-").strip()
     bare = any(found[2] is None for found in VARIABLE_RE.finditer(item))
     item = VARIABLE_RE.sub(lambda found: "?" if found[2] is None else found[3], item)
@@ -906,11 +907,17 @@ def line_facts(line: str) -> tuple[list[set[int] | str], list[str]]:
     why = unread(value, bare)
     if name == "published" or (name == "ports" and not value.endswith("]")):
         return [port_or(value, why)], []
-    if not name and item[:1] in UNREAD_MARKS:  # пункт списка — псевдоним или тег
-        return [why], []
-    specs = value.strip("[] ").split(",") if name == "ports" else [] if name else [item]
-    parts = [spec.strip().strip("\"'").partition("/")[0].rsplit(":", 2) for spec in specs]
-    return [port_or(part[-2] if len(part) > 1 else "", why) for part in parts if part != [""]], []
+    if name == "ports" and value.partition(" ")[0] == "!reset":
+        return [set()], []
+    found: list[set[int] | str] = []
+    for spec in value.strip("[] ").split(",") if name == "ports" else [] if name else [item]:
+        text = spec.strip().strip("\"'").strip()
+        if mark := UNREAD_MARKS.get(text[:1]):  # псевдоним или тег на месте записи порта
+            found.append(mark)
+        elif text:
+            part = text.partition("/")[0].rsplit(":", 2)
+            found.append(port_or(part[-2] if len(part) > 1 else "", why))
+    return found, []
 
 
 def neighbor_files(ctx: Context) -> Declared:
@@ -921,7 +928,7 @@ def neighbor_files(ctx: Context) -> Declared:
     done = ctx.runner.run((*where, "-exec", "awk", NEIGHBOR_AWK, "{}", "+"))
     if done.code:
         raise RefusedError(f"файлы compose соседа: код {done.code} — запустить руками")
-    ports, subnets, unknown = set[int](), list[IPNetwork](), dict[str, set[str]]()
+    ports, subnets, unknown = set[int](), list[IPNetwork](), dict[str, dict[str, None]]()
     for path, sep, line in (row.partition(": ") for row in done.out.splitlines()):
         if not sep:
             raise RefusedError("ответ разбора файлов compose соседа не разобран — запустить руками")
@@ -929,15 +936,15 @@ def neighbor_files(ctx: Context) -> Declared:
         found, nets = ([], []) if own else line_facts(line)
         for each in found:
             if isinstance(each, str):
-                unknown.setdefault("порт", set()).add(each)
+                unknown.setdefault("порт", {})[each] = None  # порядок записей
             else:
                 ports.update(each)
         for net in nets:
             try:
                 subnets.append(ipaddress.ip_network(net, strict=False))
             except ValueError:
-                unknown.setdefault("подсеть", set())
-    return ports, subnets, unknown
+                unknown.setdefault("подсеть", {})
+    return ports, subnets, {topic: sorted(why) for topic, why in unknown.items()}
 
 
 def listening(runner: Runner) -> set[int]:
@@ -983,7 +990,7 @@ def port_verdicts(ctx: Context, raw: str, found: list[Container], declared: Decl
     reasons = ["WEB_PORT занят"] if port in foreign or port in live - ours else []
     reasons += ["WEB_PORT объявлен у соседа"] if port in declared[0] else []
     lines = [verdict("порт", reasons)]
-    if why := ", ".join(sorted(declared[2].get("порт", ()))):
+    if why := ", ".join(declared[2].get("порт", [])):
         lines.append(("порт", f"у соседа порт не прочитан: {why} — сверить", False))
     return lines
 
