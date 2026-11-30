@@ -105,7 +105,9 @@ def answer_key(argv: tuple[str, ...]) -> str | None:
     if argv[:4] == ("docker", "compose", "--project-name", "ai-geo-audit") and "run" in argv:
         return f"start {argv[-1]}"
     if argv[:4] == ("docker", "compose", "--project-name", "ai-geo-audit") and argv[-4:] == config:
-        return "compose prod" if "--env-file" in argv else "docker compose"
+        # Конфиг правил — ровно без файла сервера и со всеми профилями, как шаг A89 оракула.
+        prod = argv[-8:-4] == ("--env-file", os.devnull, "--profile", "*")
+        return "compose prod" if prod else None if "--env-file" in argv else "docker compose"
     if argv[:2] == ("docker", "run") and "ai_geo_audit.ops.stack_rules" in argv:
         return "rules"
     if argv[:3] == ("docker", "rm", "-f"):

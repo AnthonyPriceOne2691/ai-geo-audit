@@ -447,10 +447,18 @@ def test_db_or_redis_not_pulled_is_a_refusal(
             id="tag-only",
         ),
         pytest.param((1, ""), "docker compose config: код 1 — запустить руками", id="config"),
-        pytest.param(
-            (0, "[]\n"),
-            "ответ docker compose config не разобран — сверить с записями тестов",
-            id="shape",
+        *(
+            pytest.param(
+                (0, out),
+                "ответ docker compose config не разобран — сверить с записями тестов",
+                id=name,
+            )
+            # Не той формы — отказ «не разобран», а не сбой скрипта (порчи третьей к срезу 2).
+            for out, name in (
+                ("[]\n", "shape"),
+                ("{}\n", "no-services"),
+                ('{"services": []}\n', "services-list"),
+            )
         ),
     ],
 )
@@ -633,9 +641,16 @@ def test_project_networks_that_were_there_stay(ctx: Any) -> None:
         pytest.param(
             "api", (0, "иной вывод (выдуман)\n"), "код 0 — запустить руками", id="no-line"
         ),
-        # Выдуманы: строка годности не того процесса и шум compose после строк проверки.
+        # Выдуманы: строка годности не того процесса, она же с лишней строкой (порча третьей
+        # `fullmatch` → `search`) и шум compose после строк проверки.
         pytest.param(
             "api", (0, rec.config_good("migrate", 31)), "код 0 — запустить руками", id="other"
+        ),
+        pytest.param(
+            "migrate",
+            (0, rec.config_good("migrate", 31) + "иная строка (выдумана)\n"),
+            "код 0 — запустить руками",
+            id="extra-line",
         ),
         pytest.param(
             "api",
