@@ -254,8 +254,8 @@ def test_origin_not_github_https_refused(ctx: Any, url: str, reason: str) -> Non
 def test_up_checks_entry_and_touches_nothing(ctx: Any) -> None:
     """Вход годен: первыми — три читающие команды `git` в каталоге копии, дальше машину только
     читает, кроме скачивания образов, разовых контейнеров (`--rm`) и снятия сетей, что завёл
-    разовый старт; конец — «вход и образы сверены; подъёма в этой версии нет — 6в-2», код 0; файл
-    сервера как до."""
+    разовый старт; конец — «вход и образы сверены; подъёма в этой версии нет — 6в-2», код 0; в файле
+    сервера — только строки образов по дайджесту (6в-2а, срез 2), прочие строки как до."""
     before = ctx.paths.env_file.read_bytes()
     code, log = up(ctx, *GOOD)
     assert code == 0
@@ -270,7 +270,8 @@ def test_up_checks_entry_and_touches_nothing(ctx: Any) -> None:
     assert [argv for argv, _env in ctx.runner.calls[:3]] == [(*prefix, *verb) for verb in reads]
     allowed = (*PULLS, ("docker", "run"), ("docker", "compose"), ("docker", "network", "rm"))
     assert changes(ctx.runner.calls, allowed) == []
-    assert ctx.paths.env_file.read_bytes() == before
+    lines = {"BACKEND_IMAGE": PINNED["backend"], "WEB_IMAGE": PINNED["web"]}
+    assert ctx.paths.env_file.read_text(encoding="utf-8") == tool.replaced(before.decode(), lines)
 
 
 def test_images_pulled_by_sha_tag_and_digests_checked(ctx: Any) -> None:
@@ -570,9 +571,10 @@ def starts(ctx: Any) -> list[tuple[tuple[str, ...], dict[str, str], float]]:
 def test_first_start_of_migrate_and_api_then_its_networks_dropped(ctx: Any) -> None:
     """A187, строка 5: разовый старт migrate и api — разбор конфига без старта
     (`ops.config_check`) разовым контейнером compose; новые образы — окружением процесса, файл
-    сервера не тронут; годность — по stdout (L184). Сети, что завёл старт, сняты — стек не тронут
-    (решение ведущей 2026-11-30)."""
+    сервера на время старта не тронут; годность — по stdout (L184). Сети, что завёл старт, сняты —
+    стек не тронут (решение ведущей 2026-11-30)."""
     before = ctx.paths.env_file.read_bytes()
+    ctx.runner.watch = ctx.paths.env_file
     code, log = up(ctx, *GOOD)
     assert code == 0
     service = ctx.paths.service
@@ -595,7 +597,11 @@ def test_first_start_of_migrate_and_api_then_its_networks_dropped(ctx: Any) -> N
     assert dropped == OURS
     assert f"сети разового старта: сняты: {', '.join(OURS)}" in found
     assert project_nets(ctx) == []
-    assert ctx.paths.env_file.read_bytes() == before
+    seen = zip(calls, ctx.runner.seen, strict=True)
+    runs = [
+        file for (argv, _env), file in seen if argv[:2] == ("docker", "compose") and "run" in argv
+    ]
+    assert runs == [before, before]
 
 
 def test_project_networks_that_were_there_stay(ctx: Any) -> None:
@@ -756,8 +762,8 @@ def test_neighbor_snapshot_around_the_whole_up(ctx: Any) -> None:
 
 
 def test_neighbor_changed_during_up_is_a_refusal(ctx: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Сосед изменился между снимками `up` — отказ красной строкой снимка; наш стек и файл
-    сервера не тронуты: сети старта уже сняты."""
+    """Сосед изменился между снимками `up` — отказ красной строкой снимка; сети старта уже сняты;
+    снимок после — после подъёма (6в-2а): отказ называет сделанное, без «не тронуты» (L205)."""
     real, seen = tool.neighbor_snapshot, []
 
     def shot(made: Any, urls: str) -> Any:
@@ -767,7 +773,13 @@ def test_neighbor_changed_during_up_is_a_refusal(ctx: Any, monkeypatch: pytest.M
         return real(made, urls)
 
     monkeypatch.setattr(tool, "neighbor_snapshot", shot)
-    said = refusal(ctx, *GOOD, machine=True, allow=STARTS)
+    code, log = up(ctx, *GOOD)
+    assert code == 1
     line = "общих 35, перезапусков 1, коды прежние; пропало 0, новых 0 — красное: RestartCount 1"
-    assert said == f"снимок соседа за up: {line}"
+    done = "строки образов в файле сервера; подъём db и redis; скрипт ролей"
+    assert rows(log)[-3:] == [
+        NO_PREVIOUS,
+        f"отказ после изменений: сделано — {done}",
+        f"итог: отказ — снимок соседа за up: {line}",
+    ]
     assert project_nets(ctx) == []

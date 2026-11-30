@@ -1,9 +1,10 @@
-"""Скрипт выката, копия базы перед подъёмом `deploy.py up` (Ч1.6в-2а, срез 1): A188 — копия
-`pg_dump -Fc` суперпользователем образа через сокет контейнера db, файл 600 с момента создания,
-переименование после кода 0 и начала `PGDMP`, ревизия рядом, пять копий только в своём каталоге;
-первый выкат без тома; остановленный db — прежним контейнером; том без контейнера db — отказ до
-изменений. Машина — подставной исполнитель с записями пробы (`deploy_records`); без Docker и
-без сети."""
+"""Скрипт выката, копия и подъём `deploy.py up` (Ч1.6в-2а). Срез 1, A188 — копия `pg_dump -Fc`
+суперпользователем образа через сокет контейнера db, файл 600 с момента создания, переименование
+после кода 0 и начала `PGDMP`, ревизия рядом, пять копий только в своём каталоге; первый выкат без
+тома; остановленный db — прежним контейнером; том без контейнера db — отказ до изменений. Срез 2
+— строки образов в файле сервера, db и redis по дайджестам файла compose, скрипт ролей командой
+README. Машина — подставной исполнитель с записями пробы (`deploy_records`); без Docker и без
+сети."""
 
 from __future__ import annotations
 
@@ -18,14 +19,29 @@ import pytest
 from deploy_fakes import (
     DUMP_SH,
     IN_DB,
+    ROLES_SH,
+    ROOT,
     START_DB,
+    UP_BASE,
     base_images,
     make_ctx,
     server_values,
     tool,
     write_env,
 )
-from test_deploy_up import END, GOOD, NO_PREVIOUS, PATH, PINNED, STARTS, TAGGED, refusal, rows, up
+from test_deploy_up import (
+    END,
+    GOOD,
+    NO_PREVIOUS,
+    PATH,
+    PINNED,
+    STARTS,
+    TAGGED,
+    UNTOUCHED,
+    refusal,
+    rows,
+    up,
+)
 
 #: Образы новых команд compose — окружением процесса, как у разового старта (6в-1).
 IMAGES = {"BACKEND_IMAGE": PINNED["backend"], "WEB_IMAGE": PINNED["web"]}
@@ -308,3 +324,143 @@ def test_copy_names_the_deploy_sha_and_the_previous_image_lines(ctx: Any) -> Non
     assert stat.S_IMODE(kept.stat().st_mode) == 0o600
     others = [v for k, v in server_values().items() if k not in prior and len(v) > 6]
     assert [value for value in others if value in text] == []
+
+
+#: Срез 2: строки хода и что сделано к отказу на каждом шаге.
+WRITTEN = "файл сервера: строки образов backend и web — по дайджесту"
+BASE_UP = "db и redis: подняты, здоровы"
+ROLES_DONE = "роли базы: сведены скриптом ролей"
+LINES_DONE = "строки образов в файле сервера"
+BASE_DONE = f"{LINES_DONE}; подъём db и redis"
+
+
+def after(ctx: Any, *names: str) -> int:
+    """Номер первой строки хода, что начинается так."""
+    return next(i for i, row in enumerate(rows(last_log(ctx))) if row.startswith(names))
+
+
+def last_log(ctx: Any) -> str:
+    logs = sorted(ctx.paths.deploy_dir.glob("*-up.log"))
+    return logs[-1].read_text(encoding="utf-8") if logs else ""
+
+
+def test_image_lines_by_digest_written_after_the_copy_before_db_and_redis(ctx: Any) -> None:
+    """Срез 2 (план, «пишет выкат»): строки BACKEND_IMAGE и WEB_IMAGE — `<путь>@<дайджест>`
+    флагов, прочие строки файла сервера — побайтно, права 600; запись — после копии и до подъёма
+    db и redis: на копии файл прежний, на подъёме — новый."""
+    before = ctx.paths.env_file.read_text(encoding="utf-8")
+    ctx.runner.watch = ctx.paths.env_file
+    code, _log = up(ctx, *GOOD)
+    assert code == 0
+    want = before.replace("BACKEND_IMAGE=\n", f"BACKEND_IMAGE={PINNED['backend']}\n")
+    want = want.replace("WEB_IMAGE=\n", f"WEB_IMAGE={PINNED['web']}\n")
+    assert ctx.paths.env_file.read_text(encoding="utf-8") == want != before
+    assert stat.S_IMODE(ctx.paths.env_file.stat().st_mode) == 0o600
+    seen = dict(zip((argv for argv, _env in ctx.runner.calls), ctx.runner.seen, strict=False))
+    assert seen.get((*head(ctx), *DUMP)) == before.encode()
+    assert seen.get((*head(ctx), *UP_BASE)) == want.encode()
+    assert after(ctx, "копия базы: 2") < after(ctx, WRITTEN) < after(ctx, BASE_UP)
+
+
+def test_server_file_without_image_names_is_a_refusal_before_changes(ctx: Any) -> None:
+    """Срез 2: в файле сервера нет строк «пишет выкат» — отказ «env-init», файл не тронут; копия
+    уже снята — она не изменение стека и файла сервера."""
+    values = {k: v for k, v in server_values().items() if k not in IMAGES}
+    write_env(ctx, values)
+    said = refusal(ctx, *GOOD, machine=True, allow=STARTS)
+    assert said == "в файле окружения нет имён: BACKEND_IMAGE, WEB_IMAGE — env-init"
+    assert calls_of(ctx, *UP_BASE) == []
+
+
+def test_db_and_redis_by_compose_digests_with_their_limit(ctx: Any) -> None:
+    """Срез 2: `up -d --no-build --wait` только db и redis — по дайджестам файла compose, предел
+    ожидания 180 с, у команды — с запасом; образы — окружением процесса."""
+    code, log = up(ctx, *GOOD)
+    assert code == 0
+    assert calls_of(ctx, *UP_BASE) == [((*head(ctx), *UP_BASE), IMAGES, 210.0)]
+    assert BASE_UP in rows(log)
+
+
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        pytest.param(
+            (1, "", rec.UP_BASE_FAILED),
+            "db и redis не поднялись — код 1: docker compose ps и logs db redis",
+            id="code",
+        ),
+        pytest.param(
+            tool.TimedOutError("docker compose: не уложилась в 210 с — повторить позже"),
+            "db и redis не поднялись за 180 с — docker compose ps и logs db redis",
+            id="time-limit",
+        ),
+    ],
+)
+def test_db_and_redis_not_up_is_a_refusal_naming_what_is_done(
+    ctx: Any, answer: Any, reason: str
+) -> None:
+    """Срез 2: db и redis не поднялись — отказ словами и что смотреть; строки образов и подъём
+    названы сделанным (L205); скрипт ролей не зовётся."""
+    ctx.runner.answers["compose up db redis"] = answer
+    code, log = up(ctx, *GOOD)
+    assert code == 1
+    assert rows(log)[-3:] == [
+        NO_PREVIOUS,
+        f"отказ после изменений: сделано — {BASE_DONE}",
+        f"итог: отказ — {reason}",
+    ]
+    assert calls_of(ctx, *IN_DB, ROLES_SH) == []
+
+
+def test_roles_script_by_the_readme_command_with_its_limit(ctx: Any) -> None:
+    """Срез 2, расхождение 9: скрипт ролей — та же команда, что README «Роли базы» (L146), после
+    подъёма db и redis; предел 60 с."""
+    code, _log = up(ctx, *GOOD)
+    assert code == 0
+    assert calls_of(ctx, *IN_DB, ROLES_SH) == [((*head(ctx), *IN_DB, ROLES_SH), IMAGES, 60.0)]
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    block = readme.split("  docker compose exec -T db sh -c \\\n", 1)[1].split("  ```", 1)[0]
+    script = re.sub(r"\\\n\s*", "", block).strip().strip("'")
+    assert script.split() == ROLES_SH.split()
+    assert after(ctx, BASE_UP) < after(ctx, ROLES_DONE)
+
+
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        pytest.param(
+            (3, "", rec.ROLES_LOCK_TIMEOUT),
+            "скрипт ролей: код 3 — запустить руками командой README «Роли базы»",
+            id="code",
+        ),
+        pytest.param(
+            tool.TimedOutError("docker compose: не уложилась в 60 с — повторить позже"),
+            "скрипт ролей не уложился в 60 с — запустить руками командой README «Роли базы»",
+            id="time-limit",
+        ),
+    ],
+)
+def test_roles_refusal_names_the_code_not_the_output(ctx: Any, answer: Any, reason: str) -> None:
+    """Срез 2: скрипт ролей отказал — код и команда README, без текста ответа базы (в нём может
+    быть команда с паролем); сделано — строки образов и подъём db и redis."""
+    ctx.runner.answers["roles"] = answer
+    code, log = up(ctx, *GOOD)
+    assert code == 1
+    assert rows(log)[-3:] == [
+        NO_PREVIOUS,
+        f"отказ после изменений: сделано — {BASE_DONE}",
+        f"итог: отказ — {reason}",
+    ]
+    assert "canceling statement" not in log
+
+
+def test_first_deploy_writes_the_lines_and_raises_db_and_redis(ctx: Any) -> None:
+    """Срез 2, первый выкат: копии нет, а строки образов, db и redis и скрипт ролей — как у
+    второго; до первого изменения отказа нет — строки «не тронуты» нет."""
+    ctx.runner.become(rec.server_machine())
+    ctx.runner.volumes = []
+    code, log = up(ctx, *GOOD)
+    assert code == 0
+    found = rows(log)
+    assert FIRST in found and WRITTEN in found and BASE_UP in found and ROLES_DONE in found
+    assert UNTOUCHED not in found

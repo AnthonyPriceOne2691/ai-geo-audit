@@ -366,6 +366,33 @@ START_DB = "".join(
     f" Container ai-geo-audit-db-1 {event} \n"
     for event in ("Starting", "Started", "Waiting", "Healthy")
 )
+#: Подъём db и redis `up -d --no-build --wait` — уже запущенные (П1, 14:33:48Z, compose 5.7.1):
+#: код 0, строки «Running», «Waiting», «Healthy» в stderr; имя проекта — наше.
+UP_BASE = "".join(
+    f" Container ai-geo-audit-{service}-1 {event} \n"
+    for event, services in (
+        ("Running", "db redis"),
+        ("Waiting", "db redis"),
+        ("Healthy", "redis db"),
+    )
+    for service in services.split()
+)
+#: db не стал здоров — код 1 (текст выдуман: скрипт судит только код).
+UP_BASE_FAILED = " Container ai-geo-audit-db-1 Waiting \ncontainer ai-geo-audit-db-1 is unhealthy\n"
+#: Скрипт ролей командой README на поднятом томе (П5-в, 14:29:16Z): код 0, 30 строк stdout,
+#: stderr пуст; отказ по `lock_timeout` (П7, 14:32:30Z) — код 3, одна строка stderr без значения.
+ROLES_OK = (
+    'You are now connected to database "audit" as user "audit".\n'
+    "SET\nSET\nSET\nBEGIN\nSET\n pg_advisory_xact_lock \n-----------------------\n \n(1 row)\n\n"
+    "ALTER ROLE\nALTER ROLE\nREASSIGN OWNED\nALTER DATABASE\nALTER SCHEMA\n"
+    + "REVOKE\n" * 4
+    + "ALTER DEFAULT PRIVILEGES\n" * 4
+    + "REVOKE\nALTER DEFAULT PRIVILEGES\nALTER DEFAULT PRIVILEGES\nGRANT\nGRANT\nCOMMIT\n"
+)
+ROLES_LOCK_TIMEOUT = (
+    "psql:/docker-entrypoint-initdb.d/roles.sql:37: ERROR:  "
+    "canceling statement due to lock timeout\n"
+)
 #: db не стал здоров за предел — код 1 (текст выдуман: скрипт судит только код).
 START_UNHEALTHY = (
     " Container ai-geo-audit-db-1 Waiting \ncontainer ai-geo-audit-db-1 is unhealthy\n"

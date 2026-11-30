@@ -83,6 +83,12 @@ REVISION_SH = (
 )
 IN_DB = ("exec", "-T", "db", "sh", "-c")
 START_DB = ("start", "--wait", "--wait-timeout", "180", "db")
+#: Срез 2: db и redis — по дайджестам файла compose; скрипт ролей — команда README «Роли базы».
+UP_BASE = ("up", "-d", "--no-build", "--wait", "--wait-timeout", "180", "db", "redis")
+ROLES_SH = (
+    'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" '
+    "-f /docker-entrypoint-initdb.d/roles.sql"
+)
 
 
 def forbidden(argv: tuple[str, ...], ours: set[str]) -> str | None:
@@ -114,9 +120,11 @@ def answer_key(argv: tuple[str, ...]) -> str | None:
     config = ("config", "--no-interpolate", "--format", "json")
     ours = argv[:4] == ("docker", "compose", "--project-name", "ai-geo-audit")
     if ours and argv[-6:-1] == IN_DB:
-        return {DUMP_SH: "pg_dump", REVISION_SH: "revision"}.get(argv[-1])
+        return {DUMP_SH: "pg_dump", REVISION_SH: "revision", ROLES_SH: "roles"}.get(argv[-1])
     if ours and argv[-5:] == START_DB:
         return "compose start db"
+    if ours and argv[-8:] == UP_BASE:
+        return "compose up db redis"
     if argv[:4] == ("docker", "compose", "--project-name", "ai-geo-audit") and "run" in argv:
         return f"start {argv[-1]}"
     if argv[:4] == ("docker", "compose", "--project-name", "ai-geo-audit") and argv[-4:] == config:
@@ -163,7 +171,13 @@ class FakeRunner:
             "start api": (0, rec.config_good("api", 35)),
             "revision": (0, rec.REVISION),
             "compose start db": (0, "", rec.START_DB),
+            "compose up db redis": (0, "", rec.UP_BASE),
+            "roles": (0, rec.ROLES_OK),
         }
+        #: Файл, чьё содержимое снимается в момент каждой команды (`seen`): порядок записи файла
+        #: сервера против команд.
+        self.watch: Path | None = None
+        self.seen: list[bytes | None] = []
         #: Поток `pg_dump -Fc` — (код, байты, stderr) или отказ исполнителя; права файла потока —
         #: в момент команды.
         self.dump: tuple[int, bytes, str] | Exception = (0, rec.DUMP, "")
@@ -188,6 +202,8 @@ class FakeRunner:
     def run(self, argv, *, timeout: float = 30.0, env=None, stdin=None, stdout=None):
         argv = tuple(argv)
         self.calls.append((argv, dict(env or {})))
+        if self.watch is not None:
+            self.seen.append(self.watch.read_bytes() if self.watch.exists() else None)
         self.stdins.append(stdin)
         self.timeouts.append(timeout)
         if rule := forbidden(argv, self.ours):
