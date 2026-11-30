@@ -1324,32 +1324,48 @@ def start_and_tidy(ctx: Context, rep: Report, refs: Sequence[str]) -> None:
     rep.line(f"сети разового старта: {'сняты: ' + ', '.join(new) if new else 'новых нет'}")
 
 
+def checked_images(
+    ctx: Context, rep: Report, args: argparse.Namespace, paths: Sequence[str]
+) -> None:
+    """Порядок A187 до копии: `deploy.py check` → снимок соседа → backend и web по метке SHA со
+    сверкой дайджестов → db и redis, только если их нет → правила `--prod` в образе → разовый
+    старт; в конце — снимок соседа после и сверка (A186)."""
+    urls = preflight(ctx, rep).values.get("NEIGHBOR_HEALTH_URLS", "")
+    before = neighbor_snapshot(ctx, urls)
+    digests = (args.backend_digest, args.web_digest)
+    refs = [
+        pull_image(ctx, role, path, args.sha, digest)
+        for role, path, digest in zip(("backend", "web"), paths, digests, strict=True)
+    ]
+    rep.line("образы backend и web: скачаны по метке SHA, дайджесты сверены")
+    raw, config = stack_config(ctx)
+    rep.line(f"образы db и redis: {base_images(ctx, config)}")
+    rep.line(f"правила --prod в образе: {prod_rules(ctx, refs[0], raw)}")
+    start_and_tidy(ctx, rep, refs)
+    after = compare(before, neighbor_snapshot(ctx, urls))
+    line = f"снимок соседа за up: {after.line.removeprefix('снимок соседа: ')}"
+    if after.red:
+        raise RefusedError(line)
+    rep.line(line)
+
+
 def cmd_up(ctx: Context, args: argparse.Namespace) -> int:
     """Выкат по полному SHA и дайджестам (A187): вход, дерево и адрес `origin` — до первой
-    команды докера; затем `deploy.py check` и образы по метке SHA со сверкой дайджестов. Стек и
-    файл сервера скрипт не трогает; подъёма в этой версии нет. Отказ шагов до первого изменения
-    говорит это словами — блок знает, где стоит, а сбой скрипта не знает (L205)."""
+    команды докера; затем `deploy.py check`, образы, правила и разовый старт. Стек и файл сервера
+    скрипт не трогает; подъёма в этой версии нет. Отказ шагов говорит, куда вернуть дерево
+    (истории выкатов до 6в-2 нет), и что до изменений, — блок знает, где стоит, а сбой скрипта не
+    знает (L205); след на машине — без «не тронуты»."""
     with session(ctx, "up") as rep:
         try:
             up_input(args)
             tree_on(ctx, args.sha)
             paths = image_paths(git(ctx, "remote", "get-url", "origin"))  # \n убирает urlsplit
             rep.line("вход сверен: SHA, оба дайджеста, дерево на SHA, адрес origin")
-            preflight(ctx, rep)
-            digests = (args.backend_digest, args.web_digest)
-            refs = [
-                pull_image(ctx, role, path, args.sha, digest)
-                for role, path, digest in zip(("backend", "web"), paths, digests, strict=True)
-            ]
-            rep.line("образы backend и web: скачаны по метке SHA, дайджесты сверены")
-            raw, config = stack_config(ctx)
-            rep.line(f"образы db и redis: {base_images(ctx, config)}")
-            rep.line(f"правила --prod в образе: {prod_rules(ctx, refs[0], raw)}")
-            start_and_tidy(ctx, rep, refs)
-        except LeftoverError:
-            raise
-        except RefusedError:
-            rep.line("отказ до изменений: стек и файл сервера не тронуты")
+            checked_images(ctx, rep, args, paths)
+        except RefusedError as exc:
+            rep.line("прежнего выката нет")
+            if not isinstance(exc, LeftoverError):
+                rep.line("отказ до изменений: стек и файл сервера не тронуты")
             raise
         rep.line("вход и образы сверены; подъёма в этой версии нет — 6в-2")
     return 0

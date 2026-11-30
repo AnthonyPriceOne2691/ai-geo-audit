@@ -731,6 +731,11 @@ def test_neighbor_snapshot_around_the_whole_up(ctx: Any) -> None:
     line = "общих 35, перезапусков 0, коды прежние; пропало 0, новых 0"
     assert found[-3:-1] == [f"снимок соседа за up: {line}", END]
     assert first > 0
+    calls = [argv for argv, _env in ctx.runner.calls]
+    shots = [i for i, argv in enumerate(calls) if argv[:2] == ("docker", "ps")]
+    pulls = [i for i, argv in enumerate(calls) if argv[:2] == ("docker", "pull")]
+    tidy = [i for i, argv in enumerate(calls) if argv[:3] == ("docker", "network", "rm")]
+    assert shots[-2] < pulls[0] and shots[-1] > tidy[-1]  # до первого изменения и после уборки
 
 
 def test_neighbor_changed_during_up_is_a_refusal(ctx: Any, monkeypatch: pytest.MonkeyPatch) -> None:
