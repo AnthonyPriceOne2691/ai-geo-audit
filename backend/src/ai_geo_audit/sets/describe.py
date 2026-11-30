@@ -69,14 +69,16 @@ async def describe(session: AsyncSession, set_id: int) -> Description:
 
 
 async def _read(session: AsyncSession, set_id: int) -> Description:
-    owner = await session.get(CheckSet, set_id)
+    # набор и версии — из базы, не из карты сессии: удержанный объект прячет чужую правку
+    owner = await session.get(CheckSet, set_id, populate_existing=True)
     if owner is None:
         raise SetRefusedError(NO_SET.format(set_id))
     revision = await active_revision(session)
     rows = select(ReferenceCheck.code).where(ReferenceCheck.revision_id == revision.id)
     checks = set((await session.scalars(rows)).all())
     query = select(CheckSetVersion).where(CheckSetVersion.set_id == set_id)
-    versions = (await session.scalars(query.order_by(CheckSetVersion.number))).all()
+    query = query.execution_options(populate_existing=True).order_by(CheckSetVersion.number)
+    versions = (await session.scalars(query)).all()
     active = [v for v in versions if v.status == VersionStatus.ACTIVE]
     drafts = [v for v in versions if v.status == VersionStatus.DRAFT]
     archived = [v for v in versions if v.status == VersionStatus.ARCHIVED]

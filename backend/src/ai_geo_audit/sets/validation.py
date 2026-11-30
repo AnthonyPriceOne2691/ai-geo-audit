@@ -80,8 +80,9 @@ async def composition(session: AsyncSession, codes: Sequence[str]) -> list[tuple
 
 
 async def custom_set(session: AsyncSession, set_id: int) -> CheckSet:
-    """Свой набор для записи: нет набора — отказ по id, встроенный — отказ."""
-    found = await session.get(CheckSet, set_id)
+    """Свой набор для записи — из базы, не из карты сессии: нет набора — отказ по id, встроенный —
+    отказ."""
+    found = await session.get(CheckSet, set_id, populate_existing=True)
     if found is None:
         raise SetRefusedError(NO_SET.format(set_id))
     if found.kind == SetKind.ALL_CHECKS:
