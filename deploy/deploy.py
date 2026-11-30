@@ -1021,27 +1021,34 @@ def machine_verdicts(ctx: Context, values: Env) -> list[Line]:
     ]
 
 
+def preflight(ctx: Context, rep: Report) -> EnvFile:
+    """Предполётная проверка в открытом ходе — одна для команд `check` и `up` (A185; A181, третья
+    строка; A189, вторая строка; A187): строка на тему — «ок», отказ с причинами или названное
+    исключение; машину и соседа только читает. Отказ хоть в одной строке — отказ хода."""
+    env = read_env(ctx.files, ctx.paths.env_file)
+    site_name(env.values.get("SITE_DOMAIN", ""))  # A184: до любой команды
+    lines = file_verdicts(ctx, env)
+    for topic, text, _bad in lines:
+        rep.line(f"{topic}: {text}")
+    urls = env.values.get("NEIGHBOR_HEALTH_URLS", "")
+    before, more = neighbor_snapshot(ctx, urls), machine_verdicts(ctx, env.values)
+    after = compare(before, neighbor_snapshot(ctx, urls))
+    more.append(("снимок соседа", after.line.removeprefix("снимок соседа: "), after.red))
+    for topic, text, _bad in more:
+        rep.line(f"{topic}: {text}")
+    lines += more
+    rep.line(f"проверено строк: {len(lines)}, отказов: {sum(bad for *_, bad in lines)}")
+    if refused := list(dict.fromkeys(topic for topic, _text, bad in lines if bad)):
+        fix = "поправить и снова deploy.py check"
+        raise RefusedError(f"отказ в строках: {', '.join(refused)} — {fix}")
+    return env
+
+
 def cmd_check(ctx: Context, _args: argparse.Namespace) -> int:
-    """Предполётная проверка (A185; A181, третья строка; A189, вторая строка): строка на тему —
-    «ок», отказ с причинами или названное исключение; машину и соседа только читает, пишет свои
-    журнал и замок. Код не 0 — отказ хоть в одной строке."""
+    """Предполётная проверка отдельной командой: пишет только свои журнал и замок. Код не 0 —
+    отказ хоть в одной строке."""
     with session(ctx, "check") as rep:
-        env = read_env(ctx.files, ctx.paths.env_file)
-        site_name(env.values.get("SITE_DOMAIN", ""))  # A184: до любой команды
-        lines = file_verdicts(ctx, env)
-        for topic, text, _bad in lines:
-            rep.line(f"{topic}: {text}")
-        urls = env.values.get("NEIGHBOR_HEALTH_URLS", "")
-        before, more = neighbor_snapshot(ctx, urls), machine_verdicts(ctx, env.values)
-        after = compare(before, neighbor_snapshot(ctx, urls))
-        more.append(("снимок соседа", after.line.removeprefix("снимок соседа: "), after.red))
-        for topic, text, _bad in more:
-            rep.line(f"{topic}: {text}")
-        lines += more
-        rep.line(f"проверено строк: {len(lines)}, отказов: {sum(bad for *_, bad in lines)}")
-        if refused := list(dict.fromkeys(topic for topic, _text, bad in lines if bad)):
-            fix = "поправить и снова deploy.py check"
-            raise RefusedError(f"отказ в строках: {', '.join(refused)} — {fix}")
+        preflight(ctx, rep)
     return 0
 
 
@@ -1131,10 +1138,11 @@ def cmd_up(ctx: Context, args: argparse.Namespace) -> int:
             up_input(args)
             tree_on(ctx, args.sha)
             image_paths(git(ctx, "remote", "get-url", "origin"))  # перевод строки убирает urlsplit
+            rep.line("вход сверен: SHA, оба дайджеста, дерево на SHA, адрес origin")
+            preflight(ctx, rep)
         except RefusedError:
             rep.line("отказ до изменений: стек и файл сервера не тронуты")
             raise
-        rep.line("вход сверен: SHA, оба дайджеста, дерево на SHA, адрес origin")
         rep.line("образов и подъёма в этой версии нет")
     return 0
 
