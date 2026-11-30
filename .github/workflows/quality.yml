@@ -488,6 +488,40 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false  # токен не остаётся в .git/config (A100)
+      # ВРЕМЕННО — 6в-1, срез 2 (решение ведущей 2026-11-30): ответы реестра на `docker pull` —
+      # записи для классификации отказов `up` (A187, строка 4). Только на запросе, джобу не
+      # роняет; в вывод — код, первая строка stderr и вид RepoDigests, адреса под маской.
+      # Снимается тем же срезом: на его вершине шага нет.
+      - name: Записи ответов реестра (временно, 6в-1)
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: |
+          python3 -I - <<'PY'
+          import os, re, subprocess
+          own = "ghcr.io/" + os.environ["GITHUB_REPOSITORY"].lower() + "-backend"
+          sha, zero, uv = os.environ["GITHUB_SHA"], "sha256:" + "0" * 64, "ghcr.io/astral-sh/uv"
+          mask = re.compile(r"(?:https?://)?[\w.-]+\.(?:io|invalid)(?:/[\w./-]*)?")
+          cases = [
+              ("нет пакета, метка", f"{own}:{sha}"),
+              ("нет пакета, дайджест", f"{own}@{zero}"),
+              ("публичный, метки нет", f"{uv}:{sha}"),
+              ("публичный, дайджеста нет", f"{uv}@{zero}"),
+              ("хост не разрешается", f"registry.invalid/x/y:{sha}"),
+              ("публичный, метка есть", f"{uv}:0.11.26"),
+          ]
+          for name, ref in cases:
+              try:
+                  done = subprocess.run(["docker", "pull", ref], capture_output=True, text=True, timeout=180)
+                  code, err = done.returncode, done.stderr.strip()
+              except subprocess.TimeoutExpired:
+                  code, err = "предел 180 с", ""
+              print(f"{name}: код {code} — {mask.sub('<адрес>', (err.splitlines() or [''])[0])}")
+          found = subprocess.run(
+              ["docker", "image", "inspect", "--format", "{{json .RepoDigests}}", f"{uv}:0.11.26"],
+              capture_output=True, text=True,
+          )
+          print(f"RepoDigests: код {found.returncode} — {mask.sub('<адрес>', found.stdout.strip())}")
+          PY
       - name: Оракул стека (A60–A67, A69, A73, A77–A84, A86–A89)
         run: python3 scripts/stack_oracle.py
       # Живые env-init, put-secret и last (A182, A183): настоящий `python3 -I deploy.py` от root на
