@@ -1117,11 +1117,17 @@ def image_paths(url: str) -> tuple[str, str]:
 
 def cmd_up(ctx: Context, args: argparse.Namespace) -> int:
     """Выкат по полному SHA и дайджестам (A187): вход, дерево и адрес `origin` — до первой
-    команды докера; дерево, стек и файл сервера скрипт не трогает. Подъёма в этой версии нет."""
+    команды докера; дерево, стек и файл сервера скрипт не трогает. Подъёма в этой версии нет.
+    Отказ шагов до первого изменения говорит это словами — блок знает, где стоит, а сбой скрипта
+    не знает (L205)."""
     with session(ctx, "up") as rep:
-        up_input(args)
-        tree_on(ctx, args.sha)
-        image_paths(git(ctx, "remote", "get-url", "origin"))  # перевод строки urlsplit убирает сам
+        try:
+            up_input(args)
+            tree_on(ctx, args.sha)
+            image_paths(git(ctx, "remote", "get-url", "origin"))  # перевод строки убирает urlsplit
+        except RefusedError:
+            rep.line("отказ до изменений: стек и файл сервера не тронуты")
+            raise
         rep.line("вход сверен: SHA, оба дайджеста, дерево на SHA, адрес origin")
         rep.line("образов и подъёма в этой версии нет")
     return 0
