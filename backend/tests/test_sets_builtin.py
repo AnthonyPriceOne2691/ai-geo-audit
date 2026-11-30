@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -51,6 +52,14 @@ async def ensure_and_look(engine: AsyncEngine) -> tuple[bool, bool, int]:
         key = locks.CHECK_SETS
         holders = await fetch_one(HOLDERS, key >> 32, key & 0xFFFFFFFF)
         return written, session.in_transaction(), holders
+
+
+async def refused_and_look(engine: AsyncEngine) -> tuple[str, bool]:
+    """Отказ `ensure_all_checks` и сразу после него, пока сессия открыта: в транзакции ли она."""
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        with pytest.raises(service.SetRefusedError) as refused:
+            await service.ensure_all_checks(session)
+        return str(refused.value), session.in_transaction()
 
 
 async def fetch_one(query: str, *args: object) -> int:
@@ -112,17 +121,20 @@ async def test_a334_ensure_gives_up_on_a_held_lock_after_the_limit(
     committed: AsyncEngine, monkeypatch: MP
 ) -> None:
     """A334: после очистки замок держит соединение теста; предел ожидания 1 с (подмена константы,
-    в бою — 10 с) — «наборы сейчас пишет другая запись: ждали 1 с — повторите позже», ожидание
-    видно в `pg_locks`, ничего не записано; замок снят — тот же вызов пишет."""
+    в бою — 10 с) — «наборы сейчас пишет другая запись: ждали 1 с — повторите позже» не раньше
+    1 с и не позже 5 с, ожидание видно в `pg_locks`, сессия не в транзакции, ничего не записано;
+    замок снят — тот же вызов пишет."""
     monkeypatch.setattr(service, "LOCK_WAIT_SECONDS", 1)
     busy = "наборы сейчас пишет другая запись: ждали 1 с — повторите позже"
     await raw(CLEAR)
     async with holding():
-        task = asyncio.create_task(ensure(committed))
+        started = time.monotonic()
+        task = asyncio.create_task(refused_and_look(committed))
         waiting = await dbtools.lock_waiters(locks.CHECK_SETS)
-        with pytest.raises(service.SetRefusedError) as refused:
-            await task
-        assert (waiting, str(refused.value), await state()) == (1, busy, [])
+        refused, in_transaction = await task
+        took = time.monotonic() - started
+        assert (waiting, refused, in_transaction, await state()) == (1, busy, False, [])
+        assert 1 <= took < 5, f"отказ через {took:.1f} с"
     assert (await ensure(committed), await state()) == (True, ONE)
 
 

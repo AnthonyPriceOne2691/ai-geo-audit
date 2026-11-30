@@ -250,11 +250,20 @@ ITEM_CASES: list[tuple[str, dict[str, Any], str | None]] = [
     ("check-answer_mention", {"code": "answer_mention"}, CODE),
     ("metric-41", {"kind": "metric", "code": "m" * 41}, CODE),
     ("answer-33", {"kind": "answer", "code": "answer_" + "a" * 33}, CODE),
+    # код проверки — как у справочника (`ck_reference_checks_code`): каждая граница с обеих сторон
+    ("check-100", {"code": "100"}, CODE),
+    ("check-92.155", {"code": "92.155"}, CODE),
+    ("metric-2", {"kind": "metric", "code": "mm"}, CODE),
+    ("answer-1", {"kind": "answer", "code": "answer_a"}, CODE),
     ("kind-extra", {"kind": "extra"}, "ck_check_set_items_kind"),
     ("version-missing", {"version_id": 99}, "fk_check_set_items_version_id_check_set_versions"),
     ("check-92.1", {"code": "92.1"}, None),
+    ("check-9", {"code": "9"}, None),
+    ("check-92.15", {"code": "92.15"}, None),
     ("metric-40", {"kind": "metric", "code": "m" * 40}, None),
+    ("metric-3", {"kind": "metric", "code": "mmm"}, None),
     ("answer-32", {"kind": "answer", "code": "answer_" + "a" * 32}, None),
+    ("answer-2", {"kind": "answer", "code": "answer_aa"}, None),
 ]
 
 
@@ -276,7 +285,7 @@ async def test_a321_raw_item_insert_is_refused_by_its_own_constraint(
     """A321: сырые вставки строк состава черновика: вид `metric` с кодом `91`, `check` с
     `visibility_score`, `metric` с `answer_mention`, `answer` с `visibility_score`, `answer` с `91`,
     `check` с `answer_mention` — `ck_check_set_items_code`; вид `extra` — `ck_check_set_items_kind`;
-    годные соседи и границы длины кода (L53) — тоже здесь."""
+    годные соседи и границы кода с обеих сторон (L53) — тоже здесь."""
     assert await refused_by(*inserts) == constraint
 
 
