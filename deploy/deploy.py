@@ -79,6 +79,11 @@ class RefusedError(Exception):
     reported = False
 
 
+class TimedOutError(RefusedError):
+    """Команда не уложилась в предел времени — свой вид: скачивание образа зовёт это «реестр не
+    ответил» (A187, строка 4)."""
+
+
 def utc_stamp() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -160,7 +165,7 @@ class Runner:
                 os.killpg(proc.pid, signal.SIGKILL)
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.communicate(timeout=5)
-            raise RefusedError(f"{what}: не уложилась в {timeout:g} с — повторить позже") from None
+            raise TimedOutError(f"{what}: не уложилась в {timeout:g} с — повторить позже") from None
         return Result(proc.returncode, out.decode(errors="replace"), err.decode(errors="replace"))
 
 
@@ -1128,22 +1133,67 @@ def image_paths(url: str) -> tuple[str, str]:
     return f"ghcr.io/{owner}/{name}-backend", f"ghcr.io/{owner}/{name}-web"
 
 
+#: Скачивание образа — свой предел (Non-functional 6в-1). Ответ реестра — по записям раннера
+#: (прогон 46388132610): метка в первой строке ошибки → что это; иное — код, «запустить руками».
+PULL_TIMEOUT = 600.0
+PULL_ANSWERS = (
+    ("denied", "нет в реестре или нет доступа — повтор после публикации"),
+    ("manifest unknown", "метки SHA в реестре нет — повтор после публикации"),
+    ("dial tcp", "реестр не ответил — повтор позже, после паузы"),
+)
+
+
+def pull_image(ctx: Context, role: str, path: str, sha: str, digest: str) -> str:
+    """Образ `role` по метке SHA со сверкой дайджеста (A187, строка 4): дайджест — запись ровно
+    `<путь>@<дайджест>` в RepoDigests. `docker pull` качает до сверки: на отказе скачанное остаётся
+    на машине, в стек и файл сервера не попадает. Текста ответа реестра в отказе нет — в нём
+    адрес. Возвращает ссылку по дайджесту."""
+    try:
+        done = ctx.runner.run(("docker", "pull", f"{path}:{sha}"), timeout=PULL_TIMEOUT)
+    except TimedOutError:
+        why = f"реестр не ответил за {PULL_TIMEOUT:g} с — повтор позже, после паузы"
+        raise RefusedError(f"образ {role}: {why}") from None
+    if done.code:
+        first = (done.err.strip().splitlines() or [""])[0]
+        other = f"docker pull — код {done.code}, ответ не разобран — запустить руками"
+        raise RefusedError(
+            f"образ {role}: {next((s for m, s in PULL_ANSWERS if m in first), other)}"
+        )
+    inspect = ("docker", "image", "inspect", "--format", "{{json .RepoDigests}}", f"{path}:{sha}")
+    found = ctx.runner.run(inspect)
+    digests = None if found.code else parsed(found.out)
+    if not isinstance(digests, list):
+        raise RefusedError(
+            f"образ {role}: дайджест не прочитан — docker image inspect, код {found.code}"
+        )
+    if f"{path}@{digest}" not in digests:
+        fix = "сверить итог джобы публикации"
+        raise RefusedError(
+            f"образ {role}: дайджест в реестре не тот, что в итоге публикации — {fix}"
+        )
+    return f"{path}@{digest}"
+
+
 def cmd_up(ctx: Context, args: argparse.Namespace) -> int:
     """Выкат по полному SHA и дайджестам (A187): вход, дерево и адрес `origin` — до первой
-    команды докера; дерево, стек и файл сервера скрипт не трогает. Подъёма в этой версии нет.
-    Отказ шагов до первого изменения говорит это словами — блок знает, где стоит, а сбой скрипта
-    не знает (L205)."""
+    команды докера; затем `deploy.py check` и образы по метке SHA со сверкой дайджестов. Стек и
+    файл сервера скрипт не трогает; подъёма в этой версии нет. Отказ шагов до первого изменения
+    говорит это словами — блок знает, где стоит, а сбой скрипта не знает (L205)."""
     with session(ctx, "up") as rep:
         try:
             up_input(args)
             tree_on(ctx, args.sha)
-            image_paths(git(ctx, "remote", "get-url", "origin"))  # перевод строки убирает urlsplit
+            paths = image_paths(git(ctx, "remote", "get-url", "origin"))  # \n убирает urlsplit
             rep.line("вход сверен: SHA, оба дайджеста, дерево на SHA, адрес origin")
             preflight(ctx, rep)
+            digests = (args.backend_digest, args.web_digest)
+            for role, path, digest in zip(("backend", "web"), paths, digests, strict=True):
+                pull_image(ctx, role, path, args.sha, digest)
+            rep.line("образы backend и web: скачаны по метке SHA, дайджесты сверены")
         except RefusedError:
             rep.line("отказ до изменений: стек и файл сервера не тронуты")
             raise
-        rep.line("образов и подъёма в этой версии нет")
+        rep.line("вход и образы сверены; подъёма в этой версии нет — 6в-2")
     return 0
 
 
