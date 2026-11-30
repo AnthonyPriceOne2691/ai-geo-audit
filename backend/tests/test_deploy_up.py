@@ -248,7 +248,8 @@ def test_origin_not_github_https_refused(ctx: Any, url: str, reason: str) -> Non
 
 def test_up_checks_entry_and_touches_nothing(ctx: Any) -> None:
     """Вход годен: первыми — три читающие команды `git` в каталоге копии, дальше машину только
-    читает, кроме скачивания образов; конец — «вход и образы сверены; подъёма в этой версии нет —
+    читает, кроме скачивания образов и разового контейнера правил (`--rm`); конец — «вход и образы
+    сверены; подъёма в этой версии нет —
     6в-2», код 0; файл сервера как до."""
     before = ctx.paths.env_file.read_bytes()
     code, log = up(ctx, *GOOD)
@@ -262,7 +263,7 @@ def test_up_checks_entry_and_touches_nothing(ctx: Any) -> None:
     reads = [("rev-parse", "HEAD"), ("status", "--porcelain"), ("remote", "get-url", "origin")]
     prefix = ("git", "--no-optional-locks", "-C", str(ctx.paths.service))
     assert [argv for argv, _env in ctx.runner.calls[:3]] == [(*prefix, *verb) for verb in reads]
-    assert changes(ctx.runner.calls, PULLS) == []
+    assert changes(ctx.runner.calls, (*PULLS, ("docker", "run"))) == []
     assert ctx.paths.env_file.read_bytes() == before
 
 
@@ -455,3 +456,69 @@ def test_compose_images_not_by_digest_are_a_refusal(
     ctx.runner.answers["compose prod"] = answer
     assert refusal(ctx, *GOOD, machine=True, allow=PULLS) == reason
     assert pulled(ctx) == [TAGGED["backend"], TAGGED["web"]]
+
+
+#: Правила `--prod` — разовый контейнер с нашей приставкой; на отказе он снимается сам (`--rm`).
+RULES_NAME = "ai-geo-audit-up-rules"
+RUNS = (("docker", "pull"), ("docker", "run"), ("docker", "rm"))
+
+
+def test_prod_rules_run_in_the_pulled_image_without_network(ctx: Any) -> None:
+    """A187, строка 5: правила `--prod` — внутри скачанного образа backend по дайджесту флага,
+    только с машины, без сети, из чужого каталога (модуль — из установленного пакета), со своим
+    пределом; на stdin — конфиг своих файлов без файла сервера (как шаг A89 оракула)."""
+    code, log = up(ctx, *GOOD)
+    assert code == 0
+    found = [
+        (argv, data, limit)
+        for (argv, _env), data, limit in zip(
+            ctx.runner.calls, ctx.runner.stdins, ctx.runner.timeouts, strict=True
+        )
+        if argv[:2] == ("docker", "run")
+    ]
+    flags = (
+        "--rm",
+        "-i",
+        "--pull",
+        "never",
+        "--network",
+        "none",
+        "-w",
+        "/tmp",
+        "--name",
+        RULES_NAME,
+    )
+    module = ("-m", "ai_geo_audit.ops.stack_rules", "--prod")
+    argv = ("docker", "run", *flags, "--entrypoint", "python", PINNED["backend"], *module)
+    config = ctx.runner.answers["compose prod"][1].encode()
+    assert found == [(argv, config, tool.START_TIMEOUT)]
+    assert "правила --prod в образе: сервисов 5, правил 31, нарушений 0" in rows(log)
+
+
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        pytest.param(
+            (1, rec.RULES_BAD), "; ".join(rec.RULES_BAD.splitlines()[:-1]), id="violations"
+        ),
+        pytest.param((2, rec.RULES_REFUSED), "отказ: ввод не JSON", id="input-refused"),
+        pytest.param((125, ""), "код 125 — запустить руками", id="docker"),
+        pytest.param((0, ""), "код 0 — запустить руками", id="no-total"),
+    ],
+)
+def test_prod_rules_refusal_names_the_rule(ctx: Any, answer: tuple[int, str], reason: str) -> None:
+    """A187, строка 5: нарушение правил — отказ кодом правила, сервисом и именем переменной —
+    значений в строках правил нет; отказ модуля — его строкой; иное — код. До изменений стека."""
+    ctx.runner.answers["rules"] = answer
+    said = refusal(ctx, *GOOD, machine=True, allow=RUNS)
+    assert said == f"правила --prod в образе: {reason}"
+
+
+def test_prod_rules_time_limit_removes_the_one_off_container(ctx: Any) -> None:
+    """Разовый контейнер упёрся в предел — `docker rm -f` по его имени с нашей приставкой, затем
+    отказ предела (решение ведущей 2026-11-30); чужое не трогает."""
+    ctx.runner.answers["rules"] = tool.TimedOutError("docker run: не уложилась в 180 с")
+    said = refusal(ctx, *GOOD, machine=True, allow=RUNS)
+    assert said == "docker run: не уложилась в 180 с"
+    removed = [argv for argv, _env in ctx.runner.calls if argv[:2] == ("docker", "rm")]
+    assert removed == [("docker", "rm", "-f", RULES_NAME)]
