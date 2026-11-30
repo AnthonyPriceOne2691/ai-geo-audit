@@ -285,6 +285,19 @@ def repo_digests(*refs: str) -> str:
 NO_IMAGE = "Error response from daemon: No such image: {}\n"
 
 
+def prod_config(db: str, redis: str) -> str:
+    """Ответ `docker compose … --env-file /dev/null --profile '*' config --no-interpolate --format
+    json` наших файлов — форма пробы 2026-11-30 (compose 5.7.1 на машине исполнителя): JSON с
+    отступом 2; у db и redis — образ по дайджесту из файла, у migrate, api и web — `${…_IMAGE:?…}`.
+    Прочие ключи ответа шагу не нужны и опущены (в настоящем — абсолютные пути машины)."""
+    own = {"backend": "${BACKEND_IMAGE:?образ бэкенда по дайджесту — пишет выкат}"}
+    own["web"] = "${WEB_IMAGE:?образ фронта по дайджесту — пишет выкат}"
+    services = {"db": {"image": db}, "redis": {"image": redis}}
+    services |= {name: {"image": own["backend"]} for name in ("migrate", "api")}
+    services["web"] = {"image": own["web"]}
+    return json.dumps({"name": "ai-geo-audit", "services": services}, indent=2) + "\n"
+
+
 def git_answers() -> dict[str, tuple[int, str, str]]:
     """Копия на SHA, чистая, `origin` — адрес GitHub: код, вывод и ошибки по виду команды."""
     return {

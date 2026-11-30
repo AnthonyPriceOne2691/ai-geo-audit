@@ -13,7 +13,7 @@ from typing import Any
 
 import deploy_records as rec
 import pytest
-from deploy_fakes import make_ctx, server_values, tool, write_env
+from deploy_fakes import BASE_IMAGES, make_ctx, server_values, tool, write_env
 
 BACKEND, WEB = "sha256:" + "be" * 32, "sha256:" + "0e" * 32
 GOOD = (rec.SHA, "--backend-digest", BACKEND, "--web-digest", WEB)
@@ -277,7 +277,7 @@ def test_images_pulled_by_sha_tag_and_digests_checked(ctx: Any) -> None:
     pulls = [
         (argv, limit)
         for (argv, _env), limit in zip(ctx.runner.calls, ctx.runner.timeouts, strict=True)
-        if argv[:2] == ("docker", "pull")
+        if argv[:2] == ("docker", "pull") and argv[2].startswith(PATH)
     ]
     want = [(("docker", "pull", TAGGED[role]), tool.PULL_TIMEOUT) for role in ("backend", "web")]
     assert pulls == want
@@ -382,3 +382,73 @@ def test_image_paths_lowercase_from_origin() -> None:
         "ghcr.io/example-owner/ai-geo-audit-backend",
         "ghcr.io/example-owner/ai-geo-audit-web",
     )
+
+
+def pulled(ctx: Any) -> list[str]:
+    """Что `up` качал — ссылками, по порядку."""
+    return [argv[2] for argv, _env in ctx.runner.calls if argv[:2] == ("docker", "pull")]
+
+
+def test_db_and_redis_by_compose_digest_only_if_missing(ctx: Any) -> None:
+    """A187, строка 4: db и redis — по дайджесту из файла compose, только если их нет на машине:
+    предел скачиваний Docker Hub общий с соседом (план, Risks); строка хода — без ссылок."""
+    ctx.runner.images[BASE_IMAGES["redis"]] = (0, f"sha256:{'ab' * 32}\n")
+    code, log = up(ctx, *GOOD)
+    assert code == 0
+    assert pulled(ctx) == [TAGGED["backend"], TAGGED["web"], BASE_IMAGES["db"]]
+    states = "db — скачан по дайджесту из файла compose, redis — был на машине"
+    assert f"образы db и redis: {states}" in rows(log)
+    assert all(image not in log for image in BASE_IMAGES.values())
+
+
+@pytest.mark.parametrize(
+    ("service", "answer", "reason"),
+    [
+        pytest.param(
+            "db",
+            (1, "Error response from daemon: иной ответ (выдуман)\n"),
+            "нет на машине, docker pull — код 1 — запустить руками",
+            id="db-pull",
+        ),
+        pytest.param(
+            "redis",
+            tool.TimedOutError("docker pull: не уложилась в 600 с"),
+            f"реестр не ответил за {tool.PULL_TIMEOUT:g} с — повтор позже, после паузы",
+            id="redis-time-limit",
+        ),
+    ],
+)
+def test_db_or_redis_not_pulled_is_a_refusal(
+    ctx: Any, service: str, answer: Any, reason: str
+) -> None:
+    """Нет db или redis на машине и не скачан — отказ до изменений стека (разведка 2026-11-30,
+    решение ведущей): записей Docker Hub нет — ответ не разбирается, только код; предел — «реестр
+    не ответил»."""
+    ctx.runner.pulls[BASE_IMAGES[service]] = answer
+    assert refusal(ctx, *GOOD, machine=True, allow=PULLS) == f"образ {service}: {reason}"
+
+
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        pytest.param(
+            (0, rec.prod_config("postgres:16-alpine", BASE_IMAGES["redis"])),
+            "образ db: в файле compose не по дайджесту — сверить файл",
+            id="tag-only",
+        ),
+        pytest.param((1, ""), "docker compose config: код 1 — запустить руками", id="config"),
+        pytest.param(
+            (0, "[]\n"),
+            "ответ docker compose config не разобран — сверить с записями тестов",
+            id="shape",
+        ),
+    ],
+)
+def test_compose_images_not_by_digest_are_a_refusal(
+    ctx: Any, answer: tuple[int, str], reason: str
+) -> None:
+    """Образ db или redis в файле compose не по дайджесту, конфиг не прочитан или не той формы —
+    отказ до скачивания db и redis."""
+    ctx.runner.answers["compose prod"] = answer
+    assert refusal(ctx, *GOOD, machine=True, allow=PULLS) == reason
+    assert pulled(ctx) == [TAGGED["backend"], TAGGED["web"]]

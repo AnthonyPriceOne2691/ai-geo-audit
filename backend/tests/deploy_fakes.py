@@ -20,12 +20,16 @@ from typing import Any
 import deploy_records as rec
 import envguard
 import pytest
+import yaml
 
 #: Корень копии — по меткам (`envguard.repo_root`), а не по глубине: под mutmut тесты лежат в
 #: `backend/mutants/tests`, и счёт от этого файла давал `backend/`.
 ROOT = envguard.ROOT
 
 SCRIPT = ROOT / "deploy" / "deploy.py"
+#: Образы db и redis — из настоящего основного файла compose: по дайджесту, их `up` качает сам.
+SERVICES = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))["services"]
+BASE_IMAGES = {service: SERVICES[service]["image"] for service in ("db", "redis")}
 
 
 def load_tool() -> ModuleType:
@@ -119,7 +123,7 @@ class FakeRunner:
             "cat": (0, rec.meminfo()),
             "docker info": (0, rec.DOCKER_ROOT),
             "docker compose": (0, rec.compose_config()),
-            "compose prod": (0, rec.compose_config()),
+            "compose prod": (0, rec.prod_config(**BASE_IMAGES)),
             "rules": (0, rec.RULES_OK),
             "docker rm": (0, ""),
         }
