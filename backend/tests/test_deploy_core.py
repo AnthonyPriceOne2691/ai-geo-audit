@@ -654,6 +654,7 @@ def test_runner_time_limit_kills_the_whole_group(tmp_path: Path) -> None:
     with pytest.raises(Refused, match=r"-I: не уложилась в 2 с") as refused:
         tool.Runner().run([sys.executable, "-I", "-c", code], timeout=2)
     assert time.monotonic() - started < 10 and "sleep" not in str(refused.value)
+    assert isinstance(refused.value, tool.TimedOutError)  # предел — свой вид отказа: скачивание
     deadline, child = time.monotonic() + 5, int(pidfile.read_text())
     while time.monotonic() < deadline and alive(child):
         time.sleep(0.05)

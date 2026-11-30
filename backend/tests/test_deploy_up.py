@@ -25,14 +25,24 @@ ORIGIN = "адрес origin — не https://github.com/<владелец>/<им
 SECRET_PARTS = ("Example-Owner", "example-owner", "gitlab", "8443", "deployer", "tok")
 #: Строка перед итогом каждого отказа шагов `up` — словами показа 6в-1 (заметка ведущей 2026-11-30).
 UNTOUCHED = "отказ до изменений: стек и файл сервера не тронуты"
+#: Путь образов из `origin` записи — строчными; метка — SHA, ссылка правил — по дайджесту флага.
+PATH = "ghcr.io/example-owner/ai-geo-audit"
+TAGGED = {role: f"{PATH}-{role}:{rec.SHA}" for role in ("backend", "web")}
+PINNED = {"backend": f"{PATH}-backend@{BACKEND}", "web": f"{PATH}-web@{WEB}"}
+#: Скачивание — изменение машины, что отказ `up` допускает: образы остаются, в стек не идут.
+PULLS = (("docker", "pull"),)
+END = "вход и образы сверены; подъёма в этой версии нет — 6в-2"
 
 
 @pytest.fixture
 def ctx(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     """Копия на SHA, чистая, `origin` — адрес GitHub; файл сервера после `env-init` и
-    `put-secret`; исполнитель подставной (L38)."""
+    `put-secret`; реестр отдаёт по метке SHA образы с дайджестами из флагов; исполнитель
+    подставной (L38)."""
     made = make_ctx(tmp_path, monkeypatch)
     made.runner.become(rec.server_machine())  # сервер до первого выката: своего стека нет
+    for role, tagged in TAGGED.items():
+        made.runner.images[tagged] = (0, rec.repo_digests(PINNED[role]))
     write_env(made, server_values())
     return made
 
@@ -67,12 +77,14 @@ READS = (
 )
 
 
-def changes(calls: list[tuple[tuple[str, ...], dict[str, str]]]) -> list[str]:
-    """Команды, что не только читают машину, — началом команды."""
+def changes(
+    calls: list[tuple[tuple[str, ...], dict[str, str]]], allow: tuple[tuple[str, ...], ...] = ()
+) -> list[str]:
+    """Команды, что не только читают машину и не из допущенных `allow`, — началом команды."""
     return [
         " ".join(argv[:3])
         for argv, _env in calls
-        if not any(argv[: len(read)] == read for read in READS)
+        if not any(argv[: len(read)] == read for read in (*READS, *allow))
         and not (argv[:2] == ("docker", "compose") and "config" in argv)
     ]
 
@@ -82,15 +94,17 @@ def rows(log: str) -> list[str]:
     return [row.partition(" ")[2] for row in log.splitlines()]
 
 
-def refusal(ctx: Any, *argv: str, machine: bool = False) -> str:
+def refusal(
+    ctx: Any, *argv: str, machine: bool = False, allow: tuple[tuple[str, ...], ...] = ()
+) -> str:
     """Отказ `up`: код 1, файл сервера как до, и вывод говорит это словами строкой перед итогом;
     до `deploy.py check` — ни одной команды, кроме чтения `git`, с ним (`machine`) — машину только
-    читал. Текст — из итога журнала, вывод — тот же."""
+    читал, кроме допущенного `allow`. Текст — из итога журнала, вывод — тот же."""
     before = ctx.paths.env_file.read_bytes()
     code, log = up(ctx, *argv)
     assert code == 1
     if machine:
-        assert changes(ctx.runner.calls) == []
+        assert changes(ctx.runner.calls, allow) == []
     else:
         assert [argv[0] for argv, _env in ctx.runner.calls if argv[0] != "git"] == []
     assert ctx.paths.env_file.read_bytes() == before
@@ -234,7 +248,8 @@ def test_origin_not_github_https_refused(ctx: Any, url: str, reason: str) -> Non
 
 def test_up_checks_entry_and_touches_nothing(ctx: Any) -> None:
     """Вход годен: первыми — три читающие команды `git` в каталоге копии, дальше машину только
-    читает; строка «образов и подъёма в этой версии нет», код 0; файл сервера как до."""
+    читает, кроме скачивания образов; конец — «вход и образы сверены; подъёма в этой версии нет —
+    6в-2», код 0; файл сервера как до."""
     before = ctx.paths.env_file.read_bytes()
     code, log = up(ctx, *GOOD)
     assert code == 0
@@ -243,12 +258,101 @@ def test_up_checks_entry_and_touches_nothing(ctx: Any) -> None:
         "up: начало",
         "вход сверен: SHA, оба дайджеста, дерево на SHA, адрес origin",
     ]
-    assert found[-2:] == ["образов и подъёма в этой версии нет", "итог: ок"]
+    assert found[-2:] == [END, "итог: ок"]
     reads = [("rev-parse", "HEAD"), ("status", "--porcelain"), ("remote", "get-url", "origin")]
     prefix = ("git", "--no-optional-locks", "-C", str(ctx.paths.service))
     assert [argv for argv, _env in ctx.runner.calls[:3]] == [(*prefix, *verb) for verb in reads]
-    assert changes(ctx.runner.calls) == []
+    assert changes(ctx.runner.calls, PULLS) == []
     assert ctx.paths.env_file.read_bytes() == before
+
+
+def test_images_pulled_by_sha_tag_and_digests_checked(ctx: Any) -> None:
+    """A187, строка 4: backend и web — `docker pull` по метке SHA со своим пределом времени, затем
+    дайджест — запись ровно `<путь>@<дайджест флага>` в RepoDigests, где бы она ни стояла в списке;
+    строка хода — без адресов."""
+    other = f"{PATH}-web@sha256:{'11' * 32}"
+    ctx.runner.images[TAGGED["web"]] = (0, rec.repo_digests(other, PINNED["web"]))
+    code, log = up(ctx, *GOOD)
+    assert code == 0
+    pulls = [
+        (argv, limit)
+        for (argv, _env), limit in zip(ctx.runner.calls, ctx.runner.timeouts, strict=True)
+        if argv[:2] == ("docker", "pull")
+    ]
+    want = [(("docker", "pull", TAGGED[role]), tool.PULL_TIMEOUT) for role in ("backend", "web")]
+    assert pulls == want
+    assert tool.PULL_TIMEOUT > tool.TIMEOUT
+    assert "образы backend и web: скачаны по метке SHA, дайджесты сверены" in rows(log)
+    assert PATH not in log
+
+
+@pytest.mark.parametrize(
+    ("role", "answer", "reason"),
+    [
+        pytest.param(
+            "backend",
+            (1, rec.PULL_DENIED),
+            "нет в реестре или нет доступа — повтор после публикации",
+            id="denied",
+        ),
+        pytest.param(
+            "web",
+            (1, rec.PULL_UNKNOWN),
+            "метки SHA в реестре нет — повтор после публикации",
+            id="manifest-unknown",
+        ),
+        pytest.param(
+            "backend",
+            (1, rec.PULL_NO_HOST),
+            "реестр не ответил — повтор позже, после паузы",
+            id="no-host",
+        ),
+        pytest.param(
+            "web",
+            (1, "Error response from daemon: иной ответ (выдуман)\n"),
+            "docker pull — код 1, ответ не разобран — запустить руками",
+            id="other",
+        ),
+    ],
+)
+def test_registry_answer_is_a_refusal_in_words(
+    ctx: Any, role: str, answer: tuple[int, str], reason: str
+) -> None:
+    """A187, строка 4: ответ реестра — по записям раннера (прогон 46388132610): нет пакета или
+    доступа, нет метки, реестр не ответил; иной — код без текста ответа (в нём адрес). Отказ — до
+    любого изменения стека и файла сервера: скачанное остаётся на машине, не снимается."""
+    ctx.runner.pulls[TAGGED[role]] = answer
+    assert refusal(ctx, *GOOD, machine=True, allow=PULLS) == f"образ {role}: {reason}"
+    pulled = [argv[2] for argv, _env in ctx.runner.calls if argv[:2] == ("docker", "pull")]
+    assert pulled == [TAGGED["backend"], TAGGED["web"]][: 1 + (role == "web")]
+
+
+def test_pull_time_limit_is_a_registry_silence(ctx: Any) -> None:
+    """Предел времени скачивания — «реестр не ответил» с пределом; повтор — человеком."""
+    ctx.runner.pulls[TAGGED["backend"]] = tool.TimedOutError("docker pull: не уложилась в 600 с")
+    said = refusal(ctx, *GOOD, machine=True, allow=PULLS)
+    limit = f"{tool.PULL_TIMEOUT:g}"
+    assert said == f"образ backend: реестр не ответил за {limit} с — повтор позже, после паузы"
+
+
+MISMATCH = "дайджест в реестре не тот, что в итоге публикации — сверить итог джобы публикации"
+
+
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        pytest.param(
+            (0, rec.repo_digests(f"{PATH}-backend@sha256:{'11' * 32}")), MISMATCH, id="other"
+        ),
+        pytest.param((0, rec.repo_digests(f"{PATH}-web@{BACKEND}")), MISMATCH, id="other-path"),
+        pytest.param((1, ""), "дайджест не прочитан — docker image inspect, код 1", id="unread"),
+    ],
+)
+def test_digest_mismatch_is_a_refusal(ctx: Any, answer: tuple[int, str], reason: str) -> None:
+    """A187, строка 4: на метку SHA реестр отдал другой дайджест — отказ до изменений стека; сверка
+    — по точной записи пути и дайджеста, а не по первой записи и не по одному дайджесту."""
+    ctx.runner.images[TAGGED["backend"]] = answer
+    assert refusal(ctx, *GOOD, machine=True, allow=PULLS) == f"образ backend: {reason}"
 
 
 def test_up_runs_check_with_the_lines_of_the_check_command(ctx: Any) -> None:

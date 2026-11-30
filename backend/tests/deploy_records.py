@@ -252,6 +252,39 @@ DUBIOUS = (
 )
 
 
+#: Правила `--prod` (6в-1, срез 2): вывод `python -m ai_geo_audit.ops.stack_rules --prod` — проба
+#: 2026-11-30 около 09:17Z на настоящем `compose config --no-interpolate` наших файлов (код 0), на
+#: его копии с двумя порчами (код 1) и на вводе не JSON (код 2); в CI тот же итог — шаг A89.
+RULES_OK = "итог: сервисов 5, правил 31, нарушений 0\n"
+RULES_BAD = (
+    "image-digest: сервис web — образ из реестра — не «имя:тег линии@sha256:…» из списка\n"
+    "read-only: сервис api — корень на запись, а сервиса нет в исключениях\n"
+    "image-from-server: сервис web — образ — не ${WEB_IMAGE:?…} из файла сервера\n"
+    "итог: сервисов 5, правил 31, нарушений 3\n"
+)
+RULES_REFUSED = "отказ: ввод не JSON\n"
+#: Ответы реестра на `docker pull` — раннер, прогон 46388132610 (джоба stack, 2026-11-30),
+#: временный шаг среза 2: код и первая строка stderr, адрес под маской шага. Нет пакета — `denied`
+#: и на метку, и на дайджест (приватный, по выводу, неотличим — вывод); у пакета нет метки или
+#: дайджеста — `manifest unknown`; хост не разрешается — `dial tcp … no such host`.
+PULL_DENIED = 'Error response from daemon: Head "<адрес>": denied\n'
+PULL_UNKNOWN = "Error response from daemon: manifest unknown\n"
+PULL_NO_HOST = (
+    'Error response from daemon: Get "<адрес>": dial tcp: lookup <адрес> on 127.0.0.53:53: '
+    "no such host\n"
+)
+
+
+def repo_digests(*refs: str) -> str:
+    """Ответ `docker image inspect --format '{{json .RepoDigests}}'` — форма раннера: список
+    `<путь>@sha256:<64>` без пробелов (прогон 46388132610, удачный pull метки)."""
+    return json.dumps(list(refs), separators=(",", ":")) + "\n"
+
+
+#: Образа на машине нет — `docker image inspect`: код 1 (проба 2026-11-30, docker 29.9.3).
+NO_IMAGE = "Error response from daemon: No such image: {}\n"
+
+
 def git_answers() -> dict[str, tuple[int, str, str]]:
     """Копия на SHA, чистая, `origin` — адрес GitHub: код, вывод и ошибки по виду команды."""
     return {
