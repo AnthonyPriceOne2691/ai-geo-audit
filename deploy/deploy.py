@@ -1496,7 +1496,9 @@ def take_copy(ctx: Context, sha: str, env: Mapping[str, str]) -> str:
         if isinstance(exc, RefusedError) and not str(exc).startswith("копия не снята"):
             raise RefusedError(f"копия не снята: {exc}") from None
         raise
-    old = sorted(n for n in ctx.files.names(root) if COPY_RE.fullmatch(n))[:-KEEP_COPIES]
+    # Новая — вне отбора: при часах назад её имя старше прежних.
+    own = sorted(n for n in ctx.files.names(root) if COPY_RE.fullmatch(n) and n != name)
+    old = own[: -(KEEP_COPIES - 1)]
     for stale in old:
         ctx.files.remove_dir(root / stale)
     return f"{name}, {said}; старших копий снято {len(old)}"
@@ -1514,7 +1516,7 @@ def predeploy_copy(
     здоров — `compose start --wait` прежнего контейнера (без `up`: тот пересоздал бы db деревом
     нового SHA); затем копия."""
     name = db_volume(config)
-    volumes = ("docker", "volume", "ls", "--filter", f"name={PROJECT}", "--format", VOLUME_FORMAT)
+    volumes = ("docker", "volume", "ls", "--filter", f"name={name}", "--format", VOLUME_FORMAT)
     if not any(
         row.get("name") == name for row in docker_json(ctx.runner, volumes, "docker volume ls")
     ):
@@ -1610,11 +1612,11 @@ def checked_images(
 
 def cmd_up(ctx: Context, args: argparse.Namespace) -> int:
     """Выкат по полному SHA и дайджестам (A187): вход, дерево и адрес `origin` — до первой
-    команды докера; затем `deploy.py check`, образы, правила, разовый старт и копия базы (A188).
-    Файл сервера скрипт не трогает, стек — только запуском прежнего db для копии; подъёма в этой
-    версии нет. Отказ шагов говорит, куда вернуть дерево (истории выкатов до 6в-2б нет), и что
-    сделано или что до изменений, — блок знает, где стоит, а сбой скрипта не знает (L205); след
-    на машине — без «не тронуты»."""
+    команды докера; затем `deploy.py check`, образы, правила, разовый старт, копия базы (A188),
+    строки образов в файле сервера, db и redis и скрипт ролей; подъёма всего стека в этой версии
+    нет. Отказ шагов говорит, куда вернуть дерево (истории выкатов до 6в-2б нет), и что сделано
+    или что до изменений, — блок знает, где стоит, а сбой скрипта не знает (L205); след на машине
+    — без «не тронуты»."""
     with session(ctx, "up") as rep:
         done: list[str] = []
         try:
