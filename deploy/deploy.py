@@ -819,13 +819,17 @@ def docker_json(runner: Runner, argv: Sequence[str], what: str) -> list[dict[str
     return rows
 
 
+def compose_head(ctx: Context) -> tuple[str, ...]:
+    """`docker compose` нашего проекта на двух своих файлах — основном и боевом наложении."""
+    files = [("--file", str(ctx.paths.service / f"docker-compose{k}.yml")) for k in ("", ".prod")]
+    return ("docker", "compose", "--project-name", PROJECT, *(a for f in files for a in f))
+
+
 def our_stack(ctx: Context) -> tuple[re.Pattern[str], set[str], Limits]:
     """Наш стек по `docker compose config` своих файлов: имена контейнеров, сетей и томов и
     пределы памяти сервисов (не читается — `None`)."""
-    files = [("--file", str(ctx.paths.service / f"docker-compose{k}.yml")) for k in ("", ".prod")]
-    argv = ("docker", "compose", "--project-name", PROJECT, *(a for f in files for a in f))
-    what = "docker compose config"
-    rows = docker_json(ctx.runner, (*argv, "config", "--no-interpolate", "--format", "json"), what)
+    what, config = "docker compose config", ("config", "--no-interpolate", "--format", "json")
+    rows = docker_json(ctx.runner, (*compose_head(ctx), *config), what)
     try:
         services: dict[str, Any] = dict(rows[0]["services"])
         kinds = [(k, v or {}) for kind in ("networks", "volumes") for k, v in rows[0][kind].items()]
@@ -1174,6 +1178,43 @@ def pull_image(ctx: Context, role: str, path: str, sha: str, digest: str) -> str
     return f"{path}@{digest}"
 
 
+def stack_config(ctx: Context) -> tuple[str, dict[str, Any]]:
+    """Конфиг наших файлов без файла сервера и подстановок — как шаг A89 оракула: текстом — для
+    правил `--prod`, разобранным — образы db и redis."""
+    flags = ("--env-file", os.devnull, "--profile", "*", "config", "--no-interpolate")
+    done = ctx.runner.run((*compose_head(ctx), *flags, "--format", "json"))
+    if done.code:
+        raise RefusedError(f"docker compose config: код {done.code} — запустить руками")
+    config = parsed(done.out)
+    if not isinstance(config, dict) or not isinstance(config.get("services"), dict):
+        raise RefusedError("ответ docker compose config не разобран — сверить с записями тестов")
+    return done.out, config
+
+
+def base_images(ctx: Context, config: Mapping[str, Any]) -> str:
+    """db и redis — по дайджесту из файла compose, только если их нет на машине (A187, строка 4):
+    предел скачиваний Docker Hub общий с соседом. Записей ответов Docker Hub нет — отказ называет
+    код, а не причину; предел — «реестр не ответил»."""
+    states = []
+    for service in ("db", "redis"):
+        ref = str((config["services"].get(service) or {}).get("image", ""))
+        if not IMAGE_RE.fullmatch(ref):
+            raise RefusedError(f"образ {service}: в файле compose не по дайджесту — сверить файл")
+        if not ctx.runner.run(("docker", "image", "inspect", "--format", "{{.Id}}", ref)).code:
+            states.append(f"{service} — был на машине")
+            continue
+        try:
+            done = ctx.runner.run(("docker", "pull", ref), timeout=PULL_TIMEOUT)
+        except TimedOutError:
+            why = f"реестр не ответил за {PULL_TIMEOUT:g} с — повтор позже, после паузы"
+            raise RefusedError(f"образ {service}: {why}") from None
+        if done.code:
+            why = f"нет на машине, docker pull — код {done.code} — запустить руками"
+            raise RefusedError(f"образ {service}: {why}")
+        states.append(f"{service} — скачан по дайджесту из файла compose")
+    return ", ".join(states)
+
+
 def cmd_up(ctx: Context, args: argparse.Namespace) -> int:
     """Выкат по полному SHA и дайджестам (A187): вход, дерево и адрес `origin` — до первой
     команды докера; затем `deploy.py check` и образы по метке SHA со сверкой дайджестов. Стек и
@@ -1190,6 +1231,8 @@ def cmd_up(ctx: Context, args: argparse.Namespace) -> int:
             for role, path, digest in zip(("backend", "web"), paths, digests, strict=True):
                 pull_image(ctx, role, path, args.sha, digest)
             rep.line("образы backend и web: скачаны по метке SHA, дайджесты сверены")
+            _raw, config = stack_config(ctx)
+            rep.line(f"образы db и redis: {base_images(ctx, config)}")
         except RefusedError:
             rep.line("отказ до изменений: стек и файл сервера не тронуты")
             raise

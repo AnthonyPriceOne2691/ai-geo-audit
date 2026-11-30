@@ -396,6 +396,9 @@ def test_db_and_redis_by_compose_digest_only_if_missing(ctx: Any) -> None:
     code, log = up(ctx, *GOOD)
     assert code == 0
     assert pulled(ctx) == [TAGGED["backend"], TAGGED["web"], BASE_IMAGES["db"]]
+    calls = zip(ctx.runner.calls, ctx.runner.timeouts, strict=True)
+    limits = [limit for (argv, _env), limit in calls if argv[:2] == ("docker", "pull")]
+    assert limits == [tool.PULL_TIMEOUT] * 3  # у скачивания db и redis — тот же свой предел
     states = "db — скачан по дайджесту из файла compose, redis — был на машине"
     assert f"образы db и redis: {states}" in rows(log)
     assert all(image not in log for image in BASE_IMAGES.values())
