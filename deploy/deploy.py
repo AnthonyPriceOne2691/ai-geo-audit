@@ -125,13 +125,19 @@ class Result(NamedTuple):
 
 
 class Runner:
-    """Единственный исполнитель внешних команд: предел времени, пустой stdin, своя сессия — по
-    пределу гаснет вся группа; значения — только окружением (`env`), аргументы видны всем.
-    Окружение оператора командам не передаётся: HOME — из учётной записи пользователя процесса,
-    иначе docker под root читал бы настройки и плагины из чужого `$HOME/.docker`."""
+    """Единственный исполнитель внешних команд: предел времени, stdin — пустой или данные шага
+    (не терминал оператора), своя сессия — по пределу гаснет вся группа; значения — только
+    окружением (`env`) или данными stdin, аргументы видны всем. Окружение оператора командам не
+    передаётся: HOME — из учётной записи пользователя процесса, иначе docker под root читал бы
+    настройки и плагины из чужого `$HOME/.docker`."""
 
     def run(
-        self, argv: Sequence[str], *, timeout: float = TIMEOUT, env: Mapping[str, str] | None = None
+        self,
+        argv: Sequence[str],
+        *,
+        timeout: float = TIMEOUT,
+        env: Mapping[str, str] | None = None,
+        stdin: bytes | None = None,
     ) -> Result:
         what = " ".join(argv[:2])
         home = pwd.getpwuid(os.geteuid()).pw_dir
@@ -139,7 +145,7 @@ class Runner:
         try:
             proc = subprocess.Popen(  # noqa: S603 — список без шелла, значения окружением (A183)
                 list(argv),
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env=child | dict(env or {}),
@@ -148,7 +154,7 @@ class Runner:
         except OSError as exc:
             raise RefusedError(f"{what}: не запустилась ({exc.strerror})") from None
         try:
-            out, err = proc.communicate(timeout=timeout)
+            out, err = proc.communicate(stdin, timeout=timeout)
         except subprocess.TimeoutExpired:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
