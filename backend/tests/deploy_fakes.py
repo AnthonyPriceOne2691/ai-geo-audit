@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import functools
 import importlib.util
 import io
 import json
@@ -27,9 +28,20 @@ import yaml
 ROOT = envguard.ROOT
 
 SCRIPT = ROOT / "deploy" / "deploy.py"
-#: Образы db и redis — из настоящего основного файла compose: по дайджесту, их `up` качает сам.
-SERVICES = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))["services"]
-BASE_IMAGES = {service: SERVICES[service]["image"] for service in ("db", "redis")}
+
+
+@functools.cache
+def compose_services() -> dict[str, Any]:
+    """Сервисы настоящего основного файла compose — при первом вызове, а не при импорте: копия
+    помощников под `mutants/` грузится и без него (`test_mutants_layout`)."""
+    text = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    return dict(yaml.safe_load(text)["services"])
+
+
+def base_images() -> dict[str, str]:
+    """Образы db и redis — из настоящего основного файла compose: по дайджесту, их `up` качает
+    сам."""
+    return {service: compose_services()[service]["image"] for service in ("db", "redis")}
 
 
 def load_tool() -> ModuleType:
@@ -127,7 +139,7 @@ class FakeRunner:
             "cat": (0, rec.meminfo()),
             "docker info": (0, rec.DOCKER_ROOT),
             "docker compose": (0, rec.compose_config()),
-            "compose prod": (0, rec.prod_config(**BASE_IMAGES)),
+            "compose prod": (0, rec.prod_config(**base_images())),
             "rules": (0, rec.RULES_OK),
             "docker rm": (0, ""),
             "start migrate": (0, rec.config_good("migrate", 31)),
@@ -227,7 +239,7 @@ class FakeRunner:
         """`compose run` заводит сети сервиса из файла compose, которых нет (compose 5.7.1: флага
         сети у `run` нет, `--help` 2026-11-30)."""
         have = {json.loads(line)["name"] for line in self.networks}
-        for short in SERVICES[service].get("networks") or ():
+        for short in compose_services()[service].get("networks") or ():
             if (name := f"ai-geo-audit_{short}") not in have:
                 self.networks.append(rec.network_line(name, "ai-geo-audit"))
                 have.add(name)

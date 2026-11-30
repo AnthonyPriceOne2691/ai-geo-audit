@@ -14,8 +14,10 @@ from typing import Any
 
 import deploy_records as rec
 import pytest
-from deploy_fakes import BASE_IMAGES, URLS, changed, make_ctx, server_values, tool, write_env
+from deploy_fakes import URLS, base_images, changed, make_ctx, server_values, tool, write_env
 
+#: Образы db и redis — из настоящего основного файла compose.
+BASE_IMAGES = base_images()
 BACKEND, WEB = "sha256:" + "be" * 32, "sha256:" + "0e" * 32
 GOOD = (rec.SHA, "--backend-digest", BACKEND, "--web-digest", WEB)
 NO_DIGEST = "нет {} — дайджест из итога публикации"
