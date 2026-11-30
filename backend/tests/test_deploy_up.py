@@ -14,7 +14,7 @@ from typing import Any
 
 import deploy_records as rec
 import pytest
-from deploy_fakes import BASE_IMAGES, make_ctx, server_values, tool, write_env
+from deploy_fakes import BASE_IMAGES, URLS, changed, make_ctx, server_values, tool, write_env
 
 BACKEND, WEB = "sha256:" + "be" * 32, "sha256:" + "0e" * 32
 GOOD = (rec.SHA, "--backend-digest", BACKEND, "--web-digest", WEB)
@@ -26,6 +26,8 @@ ORIGIN = "адрес origin — не https://github.com/<владелец>/<им
 SECRET_PARTS = ("Example-Owner", "example-owner", "gitlab", "8443", "deployer", "tok")
 #: Строка перед итогом каждого отказа шагов `up` — словами показа 6в-1 (заметка ведущей 2026-11-30).
 UNTOUCHED = "отказ до изменений: стек и файл сервера не тронуты"
+#: Отказ любого шага — куда вернуть дерево (план 6в-1, срез 2): истории выкатов до 6в-2 нет.
+NO_PREVIOUS = "прежнего выката нет"
 #: Путь образов из `origin` записи — строчными; метка — SHA, ссылка правил — по дайджесту флага.
 PATH = "ghcr.io/example-owner/ai-geo-audit"
 TAGGED = {role: f"{PATH}-{role}:{rec.SHA}" for role in ("backend", "web")}
@@ -111,7 +113,7 @@ def refusal(
     assert ctx.paths.env_file.read_bytes() == before
     assert ctx.out.getvalue() == log
     found = rows(log)
-    assert found[-2:-1] == [UNTOUCHED]
+    assert found[-3:-1] == [NO_PREVIOUS, UNTOUCHED]
     return found[-1].removeprefix("итог: отказ — ")
 
 
@@ -692,7 +694,7 @@ def test_network_left_is_a_refusal_without_untouched(ctx: Any, start: Any, said:
     code, log = up(ctx, *GOOD)
     assert code == 1
     found = rows(log)
-    assert UNTOUCHED not in found
+    assert UNTOUCHED not in found and NO_PREVIOUS in found
     left = f"сети проекта не снялись: {OURS[0]} — к ним подключено чужое, снять руками"
     assert found[-1] == f"итог: отказ — {left}{said}"
 
@@ -713,6 +715,37 @@ def test_networks_not_rechecked_is_a_refusal_without_untouched(
     code, log = up(ctx, *GOOD)
     assert code == 1
     found = rows(log)
-    assert UNTOUCHED not in found
+    assert UNTOUCHED not in found and NO_PREVIOUS in found
     why = "docker network ls: код 1 — запустить руками"
     assert found[-1] == f"итог: отказ — сети проекта не сверены после разового старта: {why}"
+
+
+def test_neighbor_snapshot_around_the_whole_up(ctx: Any) -> None:
+    """A186, порядок A187: после `check` — снимок соседа до первого изменения (скачивания), в
+    конце — снимок после и сверка числами, без имён; строка хода перед концом `up`."""
+    code, log = up(ctx, *GOOD)
+    assert code == 0
+    found = rows(log)
+    first = next(i for i, row in enumerate(found) if row.startswith("образы backend и web"))
+    assert ctx.probe.urls.count(URLS.split(",")[0]) == 4  # два снимка `check` и два — `up`
+    line = "общих 35, перезапусков 0, коды прежние; пропало 0, новых 0"
+    assert found[-3:-1] == [f"снимок соседа за up: {line}", END]
+    assert first > 0
+
+
+def test_neighbor_changed_during_up_is_a_refusal(ctx: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Сосед изменился между снимками `up` — отказ красной строкой снимка; наш стек и файл
+    сервера не тронуты: сети старта уже сняты."""
+    real, seen = tool.neighbor_snapshot, []
+
+    def shot(made: Any, urls: str) -> Any:
+        seen.append(urls)
+        if len(seen) == 4:  # снимок после — у соседа перезапуск
+            made.runner.become(changed(rec.server_machine(), "nb-alpha-api-1", restarts=1))
+        return real(made, urls)
+
+    monkeypatch.setattr(tool, "neighbor_snapshot", shot)
+    said = refusal(ctx, *GOOD, machine=True, allow=STARTS)
+    line = "общих 35, перезапусков 1, коды прежние; пропало 0, новых 0 — красное: RestartCount 1"
+    assert said == f"снимок соседа за up: {line}"
+    assert project_nets(ctx) == []
