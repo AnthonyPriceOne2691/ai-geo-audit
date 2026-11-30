@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import functools
 import importlib.util
 import io
 import json
@@ -20,12 +21,27 @@ from typing import Any
 import deploy_records as rec
 import envguard
 import pytest
+import yaml
 
 #: Корень копии — по меткам (`envguard.repo_root`), а не по глубине: под mutmut тесты лежат в
 #: `backend/mutants/tests`, и счёт от этого файла давал `backend/`.
 ROOT = envguard.ROOT
 
 SCRIPT = ROOT / "deploy" / "deploy.py"
+
+
+@functools.cache
+def compose_services() -> dict[str, Any]:
+    """Сервисы настоящего основного файла compose — при первом вызове, а не при импорте: копия
+    помощников под `mutants/` грузится и без него (`test_mutants_layout`)."""
+    text = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    return dict(yaml.safe_load(text)["services"])
+
+
+def base_images() -> dict[str, str]:
+    """Образы db и redis — из настоящего основного файла compose: по дайджесту, их `up` качает
+    сам."""
+    return {service: compose_services()[service]["image"] for service in ("db", "redis")}
 
 
 def load_tool() -> ModuleType:
@@ -47,6 +63,16 @@ PRUNE = {(kind, "prune") for kind in ("system", "volume", "image", "container", 
 
 STOPS = {"stop", "kill", "rm", "restart", "pause"}
 PS_FLAGS = {"--all", "--quiet", "--no-trunc"}
+#: Команды `git` копии, что скрипт вправе звать, — ключ ответа (A187: дерево не переключается).
+GIT_READS = {
+    ("rev-parse", "HEAD"): "rev-parse",
+    ("status", "--porcelain"): "status",
+    ("remote", "get-url", "origin"): "remote",
+}
+
+
+#: Разовые контейнеры `up` — имя с этой приставкой: их скрипт снимает сам (`docker rm -f`).
+ONE_OFF = "ai-geo-audit-up-"
 
 
 def forbidden(argv: tuple[str, ...], ours: set[str]) -> str | None:
@@ -57,7 +83,10 @@ def forbidden(argv: tuple[str, ...], ours: set[str]) -> str | None:
         return "prune"
     if len(rest) > verb_at and rest[verb_at] in STOPS:
         targets = {arg for arg in rest[verb_at + 1 :] if not arg.startswith("-")}
-        return None if targets and targets <= ours else "остановка или удаление не своего"
+        own = targets <= ours or all(target.startswith(ONE_OFF) for target in targets)
+        return None if targets and own else "остановка или удаление не своего"
+    if rest[:2] == ("network", "rm") and not all(t.startswith("ai-geo-audit_") for t in rest[2:]):
+        return "снятие не своей сети"
     if rest[:1] == ("compose",) and tuple(rest[1:3]) != ("--project-name", "ai-geo-audit"):
         return "compose не своего стека"
     return None
@@ -73,8 +102,16 @@ def answer_key(argv: tuple[str, ...]) -> str | None:
     if argv[:2] == ("find", "/srv") and "awk" in argv and argv[-2:] == ("{}", "+"):
         return "find"
     config = ("config", "--no-interpolate", "--format", "json")
+    if argv[:4] == ("docker", "compose", "--project-name", "ai-geo-audit") and "run" in argv:
+        return f"start {argv[-1]}"
     if argv[:4] == ("docker", "compose", "--project-name", "ai-geo-audit") and argv[-4:] == config:
-        return "docker compose"
+        # Конфиг правил — ровно без файла сервера и со всеми профилями, как шаг A89 оракула.
+        prod = argv[-8:-4] == ("--env-file", os.devnull, "--profile", "*")
+        return "compose prod" if prod else None if "--env-file" in argv else "docker compose"
+    if argv[:2] == ("docker", "run") and "ai_geo_audit.ops.stack_rules" in argv:
+        return "rules"
+    if argv[:3] == ("docker", "rm", "-f"):
+        return "docker rm"
     if argv[:1] == ("docker",) and argv[1:3] in (("network", "ls"), ("network", "inspect")):
         return " ".join(argv[:3])
     return "docker volume ls" if argv[:3] == ("docker", "volume", "ls") else None
@@ -94,14 +131,30 @@ class FakeRunner:
         self.then: list[str] | None = None
         self.networks = rec.networks()
         self.volumes: list[str] = []
-        self.answers: dict[str, tuple[int, str]] = {
+        self.git = {key: tool.Result(*answer) for key, answer in rec.git_answers().items()}
+        #: Ответ по ключу — (код, вывод) или отказ исполнителя (предел времени); stdin и предел
+        #: времени каждой команды — по порядку команд.
+        self.answers: dict[str, tuple[int, str] | Exception] = {
             "ss": (0, rec.listening()),
             "find": (0, rec.compose_lines()),
             "ip": (0, rec.routes()),
             "cat": (0, rec.meminfo()),
             "docker info": (0, rec.DOCKER_ROOT),
             "docker compose": (0, rec.compose_config()),
+            "compose prod": (0, rec.prod_config(**base_images())),
+            "rules": (0, rec.RULES_OK),
+            "docker rm": (0, ""),
+            "start migrate": (0, rec.config_good("migrate", 31)),
+            "start api": (0, rec.config_good("api", 35)),
         }
+        #: Сети, к которым подключено чужое: `docker network rm` их не снимает.
+        self.attached: set[str] = set()
+        self.stdins: list[bytes | None] = []
+        self.timeouts: list[float] = []
+        #: `docker pull` по ссылке — (код, stderr) или отказ исполнителя; ссылки нет — удачен.
+        #: `docker image inspect` по ссылке — (код, вывод); ссылки нет — образа на машине нет.
+        self.pulls: dict[str, tuple[int, str] | Exception] = {}
+        self.images: dict[str, tuple[int, str]] = {}
         self.become(lines)
 
     def become(self, lines: list[str]) -> None:
@@ -111,11 +164,22 @@ class FakeRunner:
         owned = {key: json.loads(line)["labels"].get(project) for key, line in self.lines.items()}
         self.ours = {key for key, name in owned.items() if name == "ai-geo-audit"}
 
-    def run(self, argv, *, timeout: float = 30.0, env=None):
+    def run(self, argv, *, timeout: float = 30.0, env=None, stdin=None):
         argv = tuple(argv)
         self.calls.append((argv, dict(env or {})))
+        self.stdins.append(stdin)
+        self.timeouts.append(timeout)
         if rule := forbidden(argv, self.ours):
             raise AssertionError(f"запрещённая команда ({rule}): {' '.join(argv[:3])}")
+        if argv[:1] == ("git",):
+            key = (
+                GIT_READS.get(argv[4:])
+                if argv[:3] == ("git", "--no-optional-locks", "-C")
+                else None
+            )
+            if key is None:
+                raise AssertionError("git не только читает: " + " ".join(argv))
+            return self.git[key]
         flags = set(argv[2:])
         if argv[:2] == ("docker", "ps") and {"--quiet", "--no-trunc"} <= flags <= PS_FLAGS:
             # Как настоящий docker: без `--all` остановленных в ответе нет.
@@ -141,11 +205,27 @@ class FakeRunner:
         return self.machine(argv)
 
     def machine(self, argv: tuple[str, ...]) -> Any:
-        """Команды машины `deploy.py check`: ответ по ключу, сети и тома — по своим спискам."""
+        """Команды машины `deploy.py check` и `up`: ответ по ключу, сети и тома — по своим
+        спискам, скачивание и образы — по ссылке."""
+        if argv[:2] == ("docker", "pull"):
+            pulled = self.pulls.get(argv[-1], (0, ""))
+            if isinstance(pulled, Exception):
+                raise pulled
+            return tool.Result(pulled[0], "", pulled[1])
+        if argv[:3] == ("docker", "image", "inspect"):
+            code, out = self.images.get(argv[-1], (1, ""))
+            return tool.Result(code, out, "" if code == 0 else rec.NO_IMAGE.format(argv[-1]))
+        if argv[:3] == ("docker", "network", "rm"):
+            return self.drop_network(argv[3])
         key = answer_key(argv)
+        if key and key.startswith("start "):
+            self.start_networks(key.removeprefix("start "))
         if key in self.answers:
-            code, out = self.answers[key]
-            return tool.Result(code, out, "")
+            answer = self.answers[key]
+            if isinstance(answer, Exception):
+                raise answer
+            code, out, *err = answer
+            return tool.Result(code, out, err[0] if err else "")
         if key == "docker network ls" and argv[3:] == ("--quiet", "--no-trunc"):
             return tool.Result(0, "".join(json.loads(n)["id"] + "\n" for n in self.networks), "")
         if key == "docker network inspect" and argv[3:4] == ("--format",):
@@ -156,6 +236,22 @@ class FakeRunner:
             found = [v for v in self.volumes if "ai-geo-audit" in json.loads(v)["name"]]
             return tool.Result(0, "".join(f"{v}\n" for v in found), "")
         raise AssertionError("команда без записи: " + " ".join(argv[:3]))
+
+    def start_networks(self, service: str) -> None:
+        """`compose run` заводит сети сервиса из файла compose, которых нет (compose 5.7.1: флага
+        сети у `run` нет, `--help` 2026-11-30)."""
+        have = {json.loads(line)["name"] for line in self.networks}
+        for short in compose_services()[service].get("networks") or ():
+            if (name := f"ai-geo-audit_{short}") not in have:
+                self.networks.append(rec.network_line(name, "ai-geo-audit"))
+                have.add(name)
+
+    def drop_network(self, name: str) -> Any:
+        """`docker network rm`: к сети подключено чужое — код 1, иначе сети больше нет."""
+        if name in self.attached:
+            return tool.Result(1, "", rec.NETWORK_BUSY.format(name))
+        self.networks = [line for line in self.networks if json.loads(line)["name"] != name]
+        return tool.Result(0, f"{name}\n", "")
 
 
 #: Разведка, п. 3: два-четыре адреса `http://127.0.0.1:<порт веба соседа>/<путь>`, коды разные.
