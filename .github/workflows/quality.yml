@@ -569,4 +569,8 @@ jobs:
           MUTATION_WORKERS: "4"
           BUDGET_SEC: "300"
           MIN_KILLED: "60"
+          # Самопроверка — свой предел сверх BUDGET_SEC: на медленной машине CI она шла 84 из 120 с
+          # умолчания канона; правка конфига Stryker и Vitest запаса не дала (решение ведущей
+          # 2026-11-30, «Клиент API»).
+          MUTATION_RECHECK_SEC: "240"
         run: bash scripts/lint/check_mutation_gate.sh
