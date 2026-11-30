@@ -733,6 +733,14 @@ def cmd_env_init(ctx: Context, _args: argparse.Namespace) -> int:
     return 0
 
 
+def replaced(text: str, given: Mapping[str, str]) -> str:
+    """Файл сервера, где у строк с этими именами — новые значения; прочие строки — побайтно."""
+    rows = text.splitlines(keepends=True)
+    return "".join(
+        f"{n}={given[n]}\n" if (n := row.partition("=")[0]) in given else row for row in rows
+    )
+
+
 def cmd_put_secret(ctx: Context, args: argparse.Namespace) -> int:
     """Секреты владельца файлом (A182): только имена «задаёт владелец», замена своих строк файла
     сервера, права 600, входящий удаляется. Отказ — ни файл сервера, ни входящий не тронуты."""
@@ -758,11 +766,7 @@ def cmd_put_secret(ctx: Context, args: argparse.Namespace) -> int:
             raise RefusedError("файла окружения нет — сначала env-init") from None
         if missing := [name for name in given if name not in parse_env(current, "файл окружения")]:
             raise RefusedError(f"в файле окружения нет имён: {', '.join(missing)} — env-init")
-        rows = current.splitlines(keepends=True)
-        new = [
-            f"{n}={given[n]}\n" if (n := row.partition("=")[0]) in given else row for row in rows
-        ]
-        ctx.files.write(ctx.paths.env_file, "".join(new).encode())
+        ctx.files.write(ctx.paths.env_file, replaced(current, given).encode())
         ctx.files.remove(source)
         rep.line(f"внесено: {len(given)} — {', '.join(given)}")
     return 0
@@ -1536,6 +1540,53 @@ def predeploy_copy(
     rep.line(f"копия базы: {take_copy(ctx, sha, env)}")
 
 
+#: db и redis — по дайджестам файла compose; скрипт ролей — команда README «Роли базы», как у
+#: оракула (расхождение 9, L146).
+BASE_TIMEOUT, ROLES_TIMEOUT = 180.0, 60.0
+ROLES_SH = (
+    'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" '
+    "-f /docker-entrypoint-initdb.d/roles.sql"
+)
+
+
+def write_images(ctx: Context, refs: Sequence[str]) -> None:
+    """Строки «пишет выкат» файла сервера — `<путь>@<дайджест>` backend и web; прочие строки —
+    побайтно; запись — функцией файлов, 600. Имён нет — отказ «env-init»."""
+    current = ctx.files.read(ctx.paths.env_file)[0]
+    if missing := [n for n in IMAGES if n not in parse_env(current, "файл окружения")]:
+        raise RefusedError(f"в файле окружения нет имён: {', '.join(missing)} — env-init")
+    ctx.files.write(ctx.paths.env_file, replaced(current, images_env(refs)).encode())
+
+
+def raise_base(ctx: Context, rep: Report, env: Mapping[str, str], done: list[str]) -> None:
+    """Строки образов → db и redis по дайджестам файла compose → скрипт ролей. Подъём db и redis
+    — в списке сделанного до команды: отказ на нём может оставить след; строки и роли — после."""
+    write_images(ctx, (env["BACKEND_IMAGE"], env["WEB_IMAGE"]))
+    done.append("строки образов в файле сервера")
+    rep.line("файл сервера: строки образов backend и web — по дайджесту")
+    done.append("подъём db и redis")
+    look = "docker compose ps и logs db redis"
+    wait = ("up", "-d", "--no-build", "--wait", "--wait-timeout", f"{BASE_TIMEOUT:g}", "db")
+    try:
+        argv = (*compose_head(ctx), *wait, "redis")
+        base = ctx.runner.run(argv, timeout=BASE_TIMEOUT + 30, env=env)
+    except TimedOutError:
+        raise RefusedError(f"db и redis не поднялись за {BASE_TIMEOUT:g} с — {look}") from None
+    if base.code:
+        raise RefusedError(f"db и redis не поднялись — код {base.code}: {look}")
+    rep.line("db и redis: подняты, здоровы")
+    fix = "запустить руками командой README «Роли базы»"
+    roles = (*compose_head(ctx), "exec", "-T", "db", "sh", "-c", ROLES_SH)
+    try:
+        said = ctx.runner.run(roles, timeout=ROLES_TIMEOUT, env=env)
+    except TimedOutError:
+        raise RefusedError(f"скрипт ролей не уложился в {ROLES_TIMEOUT:g} с — {fix}") from None
+    if said.code:
+        raise RefusedError(f"скрипт ролей: код {said.code} — {fix}")
+    done.append("скрипт ролей")
+    rep.line("роли базы: сведены скриптом ролей")
+
+
 def checked_images(
     ctx: Context, rep: Report, args: argparse.Namespace, paths: Sequence[str]
 ) -> tuple[str, Snapshot, list[str], dict[str, Any]]:
@@ -1572,7 +1623,9 @@ def cmd_up(ctx: Context, args: argparse.Namespace) -> int:
             paths = image_paths(git(ctx, "remote", "get-url", "origin"))  # \n убирает urlsplit
             rep.line("вход сверен: SHA, оба дайджеста, дерево на SHA, адрес origin")
             urls, before, refs, config = checked_images(ctx, rep, args, paths)
-            predeploy_copy(ctx, rep, args.sha, images_env(refs), config, done)
+            env = images_env(refs)
+            predeploy_copy(ctx, rep, args.sha, env, config, done)
+            raise_base(ctx, rep, env, done)
             after = compare(before, neighbor_snapshot(ctx, urls))
             line = f"снимок соседа за up: {after.line.removeprefix('снимок соседа: ')}"
             if after.red:

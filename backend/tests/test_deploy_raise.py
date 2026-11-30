@@ -346,8 +346,11 @@ def last_log(ctx: Any) -> str:
 
 def test_image_lines_by_digest_written_after_the_copy_before_db_and_redis(ctx: Any) -> None:
     """Срез 2 (план, «пишет выкат»): строки BACKEND_IMAGE и WEB_IMAGE — `<путь>@<дайджест>`
-    флагов, прочие строки файла сервера — побайтно, права 600; запись — после копии и до подъёма
-    db и redis: на копии файл прежний, на подъёме — новый."""
+    флагов, прочие строки файла сервера — побайтно, и заметка с пробелами в конце, и пустая
+    строка; права 600; запись — после копии и до подъёма db и redis: на копии файл прежний, на
+    подъёме — новый."""
+    with ctx.paths.env_file.open("a", encoding="utf-8") as tail:
+        tail.write("# заметка владельца  \n\n")
     before = ctx.paths.env_file.read_text(encoding="utf-8")
     ctx.runner.watch = ctx.paths.env_file
     code, _log = up(ctx, *GOOD)
