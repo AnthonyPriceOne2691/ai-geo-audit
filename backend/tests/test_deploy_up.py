@@ -32,6 +32,7 @@ def ctx(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     """Копия на SHA, чистая, `origin` — адрес GitHub; файл сервера после `env-init` и
     `put-secret`; исполнитель подставной (L38)."""
     made = make_ctx(tmp_path, monkeypatch)
+    made.runner.become(rec.server_machine())  # сервер до первого выката: своего стека нет
     write_env(made, server_values())
     return made
 
@@ -48,18 +49,55 @@ def up(ctx: Any, *argv: str) -> tuple[int, str]:
     return code, logs[-1].read_text(encoding="utf-8") if logs else ""
 
 
-def refusal(ctx: Any, *argv: str) -> str:
-    """Отказ `up`: код 1, ни одной команды, кроме чтения `git`, файл сервера как до, и вывод
-    говорит это словами строкой перед итогом; текст — из итога журнала, вывод — тот же."""
+#: Команды, что только читают машину: `git` копии, `deploy.py check`, снимок соседа, сверка
+#: образов; `docker compose … config` — тоже чтение.
+READS = (
+    ("git",),
+    ("ss",),
+    ("ip",),
+    ("cat",),
+    ("find",),
+    ("docker", "ps"),
+    ("docker", "info"),
+    ("docker", "container", "inspect"),
+    ("docker", "image", "inspect"),
+    ("docker", "network", "ls"),
+    ("docker", "network", "inspect"),
+    ("docker", "volume", "ls"),
+)
+
+
+def changes(calls: list[tuple[tuple[str, ...], dict[str, str]]]) -> list[str]:
+    """Команды, что не только читают машину, — началом команды."""
+    return [
+        " ".join(argv[:3])
+        for argv, _env in calls
+        if not any(argv[: len(read)] == read for read in READS)
+        and not (argv[:2] == ("docker", "compose") and "config" in argv)
+    ]
+
+
+def rows(log: str) -> list[str]:
+    """Строки журнала хода без времени."""
+    return [row.partition(" ")[2] for row in log.splitlines()]
+
+
+def refusal(ctx: Any, *argv: str, machine: bool = False) -> str:
+    """Отказ `up`: код 1, файл сервера как до, и вывод говорит это словами строкой перед итогом;
+    до `deploy.py check` — ни одной команды, кроме чтения `git`, с ним (`machine`) — машину только
+    читал. Текст — из итога журнала, вывод — тот же."""
     before = ctx.paths.env_file.read_bytes()
     code, log = up(ctx, *argv)
     assert code == 1
-    assert [argv[0] for argv, _env in ctx.runner.calls if argv[0] != "git"] == []
+    if machine:
+        assert changes(ctx.runner.calls) == []
+    else:
+        assert [argv[0] for argv, _env in ctx.runner.calls if argv[0] != "git"] == []
     assert ctx.paths.env_file.read_bytes() == before
     assert ctx.out.getvalue() == log
-    rows = [row.partition(" ")[2] for row in log.splitlines()]
-    assert rows[-2:-1] == [UNTOUCHED]
-    return rows[-1].removeprefix("итог: отказ — ")
+    found = rows(log)
+    assert found[-2:-1] == [UNTOUCHED]
+    return found[-1].removeprefix("итог: отказ — ")
 
 
 @pytest.mark.parametrize(
@@ -195,21 +233,42 @@ def test_origin_not_github_https_refused(ctx: Any, url: str, reason: str) -> Non
 
 
 def test_up_checks_entry_and_touches_nothing(ctx: Any) -> None:
-    """Вход годен: три читающие команды `git` в каталоге копии и строка «образов и подъёма в
-    этой версии нет», код 0; докера нет, файл сервера как до."""
+    """Вход годен: первыми — три читающие команды `git` в каталоге копии, дальше машину только
+    читает; строка «образов и подъёма в этой версии нет», код 0; файл сервера как до."""
     before = ctx.paths.env_file.read_bytes()
     code, log = up(ctx, *GOOD)
     assert code == 0
-    assert [row.split(" ", 1)[1] for row in log.splitlines()] == [
+    found = rows(log)
+    assert found[:2] == [
         "up: начало",
         "вход сверен: SHA, оба дайджеста, дерево на SHA, адрес origin",
-        "образов и подъёма в этой версии нет",
-        "итог: ок",
     ]
+    assert found[-2:] == ["образов и подъёма в этой версии нет", "итог: ок"]
     reads = [("rev-parse", "HEAD"), ("status", "--porcelain"), ("remote", "get-url", "origin")]
     prefix = ("git", "--no-optional-locks", "-C", str(ctx.paths.service))
-    assert [argv for argv, _env in ctx.runner.calls] == [(*prefix, *verb) for verb in reads]
+    assert [argv for argv, _env in ctx.runner.calls[:3]] == [(*prefix, *verb) for verb in reads]
+    assert changes(ctx.runner.calls) == []
     assert ctx.paths.env_file.read_bytes() == before
+
+
+def test_up_runs_check_with_the_lines_of_the_check_command(ctx: Any) -> None:
+    """A187, порядок: после входа — `deploy.py check` той же функцией, что команда `check`: те же
+    строки сразу за строкой входа (A185, A189)."""
+    assert tool.main(["check"], ctx) == 0
+    logs = sorted(ctx.paths.deploy_dir.glob("*-check.log"))
+    checked = rows(logs[-1].read_text(encoding="utf-8"))[1:-1]
+    code, log = up(ctx, *GOOD)
+    assert code == 0
+    assert checked[-1].startswith("проверено строк: ")
+    assert rows(log)[2 : 2 + len(checked)] == checked
+
+
+def test_check_refusal_is_an_up_refusal_before_any_change(ctx: Any) -> None:
+    """A187, A185: отказ `deploy.py check` — отказ `up` той же строкой, до первого изменения:
+    машину только читал, файл сервера как до."""
+    write_env(ctx, server_values(ALERT_TELEGRAM_CHAT_ID="CHANGE_ME"))
+    said = refusal(ctx, *GOOD, machine=True)
+    assert said == "отказ в строках: файл окружения — поправить и снова deploy.py check"
 
 
 def test_image_paths_lowercase_from_origin() -> None:
