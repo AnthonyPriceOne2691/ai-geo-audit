@@ -1053,7 +1053,7 @@ PART_RE = re.compile(r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*")
 
 def up_input(args: argparse.Namespace) -> None:
     """Вход `up` (A187, первая строка): полный SHA и оба дайджеста — до любой команды."""
-    problems = [] if SHA_RE.fullmatch(args.sha) else ["SHA — не 40 знаков hex"]
+    problems = [] if SHA_RE.fullmatch(args.sha) else ["SHA — не 40 знаков hex строчными"]
     for flag, given in (
         ("--backend-digest", args.backend_digest),
         ("--web-digest", args.web_digest),
