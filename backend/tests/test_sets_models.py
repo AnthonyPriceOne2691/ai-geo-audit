@@ -80,7 +80,8 @@ async def raw(*statements: str) -> None:
 
 
 async def test_a320_tables_trigger_and_builtin_set_come_and_go_with_0004() -> None:
-    """A320: `alembic upgrade head` с пустой схемы — голова `0004`, три таблицы, функция и три
+    """A320, A402: `alembic upgrade head` с пустой схемы — голова цепочки (`dbtools.HEAD`: `0004`
+    у Ч2.2, с Ч2.2б — `0005`), три таблицы, функция и три
     триггера, набор «Все проверки»: вид `all_checks`, версия 1 `active`, состав пуст; `alembic
     check` — код 0; откат на `0003` убирает таблицы, функцию и триггеры; снова `upgrade head` —
     код 0, всё на месте и набор один."""
@@ -98,7 +99,7 @@ async def test_a320_tables_trigger_and_builtin_set_come_and_go_with_0004() -> No
         await dbtools.prepare()
     runs = {"вверх": up, "check": check, "вниз": down, "снова вверх": again}
     assert {what: run.returncode for what, run in runs.items() if run.returncode} == {}
-    assert (head, made >= TABLES, objects, sets) == ("0004", True, FROZEN, ONE)
+    assert (head, made >= TABLES, objects, sets) == (dbtools.HEAD, True, FROZEN, ONE)
     assert (left, left_objects) == (set(), [])
     assert (made_again >= TABLES, objects_again, sets_again) == (True, FROZEN, ONE)
 
