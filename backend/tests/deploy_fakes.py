@@ -73,6 +73,8 @@ def forbidden(argv: tuple[str, ...], ours: set[str]) -> str | None:
         targets = {arg for arg in rest[verb_at + 1 :] if not arg.startswith("-")}
         own = targets <= ours or all(target.startswith(ONE_OFF) for target in targets)
         return None if targets and own else "остановка или удаление не своего"
+    if rest[:2] == ("network", "rm") and not all(t.startswith("ai-geo-audit_") for t in rest[2:]):
+        return "снятие не своей сети"
     if rest[:1] == ("compose",) and tuple(rest[1:3]) != ("--project-name", "ai-geo-audit"):
         return "compose не своего стека"
     return None
@@ -88,6 +90,8 @@ def answer_key(argv: tuple[str, ...]) -> str | None:
     if argv[:2] == ("find", "/srv") and "awk" in argv and argv[-2:] == ("{}", "+"):
         return "find"
     config = ("config", "--no-interpolate", "--format", "json")
+    if argv[:4] == ("docker", "compose", "--project-name", "ai-geo-audit") and "run" in argv:
+        return f"start {argv[-1]}"
     if argv[:4] == ("docker", "compose", "--project-name", "ai-geo-audit") and argv[-4:] == config:
         return "compose prod" if "--env-file" in argv else "docker compose"
     if argv[:2] == ("docker", "run") and "ai_geo_audit.ops.stack_rules" in argv:
@@ -126,7 +130,11 @@ class FakeRunner:
             "compose prod": (0, rec.prod_config(**BASE_IMAGES)),
             "rules": (0, rec.RULES_OK),
             "docker rm": (0, ""),
+            "start migrate": (0, rec.config_good("migrate", 31)),
+            "start api": (0, rec.config_good("api", 35)),
         }
+        #: Сети, к которым подключено чужое: `docker network rm` их не снимает.
+        self.attached: set[str] = set()
         self.stdins: list[bytes | None] = []
         self.timeouts: list[float] = []
         #: `docker pull` по ссылке — (код, stderr) или отказ исполнителя; ссылки нет — удачен.
@@ -193,13 +201,17 @@ class FakeRunner:
         if argv[:3] == ("docker", "image", "inspect"):
             code, out = self.images.get(argv[-1], (1, ""))
             return tool.Result(code, out, "" if code == 0 else rec.NO_IMAGE.format(argv[-1]))
+        if argv[:3] == ("docker", "network", "rm"):
+            return self.drop_network(argv[3])
         key = answer_key(argv)
+        if key and key.startswith("start "):
+            self.start_networks(key.removeprefix("start "))
         if key in self.answers:
             answer = self.answers[key]
             if isinstance(answer, Exception):
                 raise answer
-            code, out = answer
-            return tool.Result(code, out, "")
+            code, out, *err = answer
+            return tool.Result(code, out, err[0] if err else "")
         if key == "docker network ls" and argv[3:] == ("--quiet", "--no-trunc"):
             return tool.Result(0, "".join(json.loads(n)["id"] + "\n" for n in self.networks), "")
         if key == "docker network inspect" and argv[3:4] == ("--format",):
@@ -210,6 +222,22 @@ class FakeRunner:
             found = [v for v in self.volumes if "ai-geo-audit" in json.loads(v)["name"]]
             return tool.Result(0, "".join(f"{v}\n" for v in found), "")
         raise AssertionError("команда без записи: " + " ".join(argv[:3]))
+
+    def start_networks(self, service: str) -> None:
+        """`compose run` заводит сети сервиса из файла compose, которых нет (compose 5.7.1: флага
+        сети у `run` нет, `--help` 2026-11-30)."""
+        have = {json.loads(line)["name"] for line in self.networks}
+        for short in SERVICES[service].get("networks") or ():
+            if (name := f"ai-geo-audit_{short}") not in have:
+                self.networks.append(rec.network_line(name, "ai-geo-audit"))
+                have.add(name)
+
+    def drop_network(self, name: str) -> Any:
+        """`docker network rm`: к сети подключено чужое — код 1, иначе сети больше нет."""
+        if name in self.attached:
+            return tool.Result(1, "", rec.NETWORK_BUSY.format(name))
+        self.networks = [line for line in self.networks if json.loads(line)["name"] != name]
+        return tool.Result(0, f"{name}\n", "")
 
 
 #: Разведка, п. 3: два-четыре адреса `http://127.0.0.1:<порт веба соседа>/<путь>`, коды разные.

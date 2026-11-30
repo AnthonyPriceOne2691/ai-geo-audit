@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import io
+import json
 import shlex
 from pathlib import Path
 from typing import Any
@@ -248,9 +249,9 @@ def test_origin_not_github_https_refused(ctx: Any, url: str, reason: str) -> Non
 
 def test_up_checks_entry_and_touches_nothing(ctx: Any) -> None:
     """Вход годен: первыми — три читающие команды `git` в каталоге копии, дальше машину только
-    читает, кроме скачивания образов и разового контейнера правил (`--rm`); конец — «вход и образы
-    сверены; подъёма в этой версии нет —
-    6в-2», код 0; файл сервера как до."""
+    читает, кроме скачивания образов, разовых контейнеров (`--rm`) и снятия сетей, что завёл
+    разовый старт; конец — «вход и образы сверены; подъёма в этой версии нет — 6в-2», код 0; файл
+    сервера как до."""
     before = ctx.paths.env_file.read_bytes()
     code, log = up(ctx, *GOOD)
     assert code == 0
@@ -263,7 +264,8 @@ def test_up_checks_entry_and_touches_nothing(ctx: Any) -> None:
     reads = [("rev-parse", "HEAD"), ("status", "--porcelain"), ("remote", "get-url", "origin")]
     prefix = ("git", "--no-optional-locks", "-C", str(ctx.paths.service))
     assert [argv for argv, _env in ctx.runner.calls[:3]] == [(*prefix, *verb) for verb in reads]
-    assert changes(ctx.runner.calls, (*PULLS, ("docker", "run"))) == []
+    allowed = (*PULLS, ("docker", "run"), ("docker", "compose"), ("docker", "network", "rm"))
+    assert changes(ctx.runner.calls, allowed) == []
     assert ctx.paths.env_file.read_bytes() == before
 
 
@@ -529,3 +531,177 @@ def test_prod_rules_time_limit_removes_the_one_off_container(ctx: Any) -> None:
     assert said == "docker run: не уложилась в 180 с"
     removed = [argv for argv, _env in ctx.runner.calls if argv[:2] == ("docker", "rm")]
     assert removed == [("docker", "rm", "-f", RULES_NAME)]
+
+
+#: Сети, что заводит разовый старт на чистом сервере: migrate — data, api — ещё front.
+OURS = ["ai-geo-audit_data", "ai-geo-audit_front"]
+#: После разового старта отказ допускает и его следы: контейнер compose и снятие своих сетей.
+STARTS = (*RUNS, ("docker", "compose"), ("docker", "network", "rm"))
+
+
+def project_nets(ctx: Any) -> list[str]:
+    """Сети машины с приставкой проекта — по именам."""
+    names = (json.loads(line)["name"] for line in ctx.runner.networks)
+    return sorted(name for name in names if name.startswith("ai-geo-audit_"))
+
+
+def starts(ctx: Any) -> list[tuple[tuple[str, ...], dict[str, str], float]]:
+    """Разовые старты `compose run` — команда, окружение, предел."""
+    calls = zip(ctx.runner.calls, ctx.runner.timeouts, strict=True)
+    return [
+        (argv, env, limit)
+        for (argv, env), limit in calls
+        if argv[:2] == ("docker", "compose") and "run" in argv
+    ]
+
+
+def test_first_start_of_migrate_and_api_then_its_networks_dropped(ctx: Any) -> None:
+    """A187, строка 5: разовый старт migrate и api — разбор конфига без старта
+    (`ops.config_check`) разовым контейнером compose; новые образы — окружением процесса, файл
+    сервера не тронут; годность — по stdout (L184). Сети, что завёл старт, сняты — стек не тронут
+    (решение ведущей 2026-11-30)."""
+    before = ctx.paths.env_file.read_bytes()
+    code, log = up(ctx, *GOOD)
+    assert code == 0
+    service = ctx.paths.service
+    head = ("docker", "compose", "--project-name", "ai-geo-audit")
+    head += ("--file", str(service / "docker-compose.yml"))
+    head += ("--file", str(service / "docker-compose.prod.yml"))
+    env = {"BACKEND_IMAGE": PINNED["backend"], "WEB_IMAGE": PINNED["web"]}
+    check = ("python", "-m", "ai_geo_audit.ops.config_check")
+    run = ("run", "--rm", "-T", "--no-deps", "--name")
+    want = [
+        ((*head, *run, f"ai-geo-audit-up-{name}", name, *check, name), env, tool.START_TIMEOUT)
+        for name in ("migrate", "api")
+    ]
+    assert starts(ctx) == want
+    found = rows(log)
+    good = "migrate — годен, проверено имён: 31; api — годен, проверено имён: 35"
+    assert f"разовый старт: {good}" in found
+    calls = ctx.runner.calls
+    dropped = [argv[3] for argv, _env in calls if argv[:3] == ("docker", "network", "rm")]
+    assert dropped == OURS
+    assert f"сети разового старта: сняты: {', '.join(OURS)}" in found
+    assert project_nets(ctx) == []
+    assert ctx.paths.env_file.read_bytes() == before
+
+
+def test_project_networks_that_were_there_stay(ctx: Any) -> None:
+    """Сети проекта, что были до этого `up`, он не снимает: только заведённые разовым стартом;
+    чужие — тем более (подставной исполнитель краснеет на снятии не своей сети)."""
+    ctx.runner.networks.append(rec.network_line(OURS[0], "ai-geo-audit"))
+    code, _log = up(ctx, *GOOD)
+    assert code == 0
+    calls = ctx.runner.calls
+    dropped = [argv[3] for argv, _env in calls if argv[:3] == ("docker", "network", "rm")]
+    assert dropped == OURS[1:]
+    assert project_nets(ctx) == OURS[:1]
+    ctx.runner.networks.append(rec.network_line(OURS[1], "ai-geo-audit"))
+    code, log = up(ctx, *GOOD)
+    assert code == 0
+    assert "сети разового старта: новых нет" in rows(log)
+    assert project_nets(ctx) == OURS
+
+
+@pytest.mark.parametrize(
+    ("service", "answer", "reason"),
+    [
+        pytest.param(
+            "migrate",
+            (1, "", rec.CONFIG_INVALID),
+            "Процесс «migrate» не стартует, негодные настройки: DB_POOL_SIZE — Input should be "
+            "less than or equal to 50",
+            id="migrate-invalid",
+        ),
+        pytest.param(
+            "api",
+            (1, "", rec.CONFIG_PLACEHOLDER),
+            "Процесс «api» не стартует в боевом режиме: ALERT_TELEGRAM_BOT_TOKEN — стоит заглушка "
+            "из .env.example — токен бота тревог",
+            id="api-placeholder",
+        ),
+        pytest.param(
+            "migrate",
+            (125, "", "Error response from daemon: иной ответ (выдуман)\n"),
+            "код 125 — запустить руками",
+            id="compose",
+        ),
+        pytest.param(
+            "api", (0, "иной вывод (выдуман)\n"), "код 0 — запустить руками", id="no-line"
+        ),
+    ],
+)
+def test_first_start_refusal_names_the_variable(
+    ctx: Any, service: str, answer: tuple[int, ...], reason: str
+) -> None:
+    """A187, строка 5: разовый старт отказал — отказ с именем переменной и причиной из строк
+    проверки, без шума compose и значений; иное — код. Сети старта сняты и на отказе."""
+    ctx.runner.answers[f"start {service}"] = answer
+    said = refusal(ctx, *GOOD, machine=True, allow=STARTS)
+    assert said == f"разовый старт {service}: {reason}"
+    started = [argv[-1] for argv, _env, _limit in starts(ctx)]
+    assert started == ["migrate", "api"][: 1 + (service == "api")]
+    assert project_nets(ctx) == []
+
+
+def test_first_start_time_limit_removes_the_container_then_networks(ctx: Any) -> None:
+    """Порядок уборки (решение ведущей 2026-11-30): сначала разовый контейнер — `docker rm -f` по
+    имени с нашей приставкой, потом сети старта; затем отказ предела."""
+    ctx.runner.answers["start api"] = tool.TimedOutError("docker compose: не уложилась в 180 с")
+    said = refusal(ctx, *GOOD, machine=True, allow=STARTS)
+    assert said == "docker compose: не уложилась в 180 с"
+    tidy = [
+        argv[:4]
+        for argv, _env in ctx.runner.calls
+        if argv[:3] in (("docker", "rm", "-f"), ("docker", "network", "rm"))
+    ]
+    assert tidy == [("docker", "rm", "-f", "ai-geo-audit-up-api")] + [
+        ("docker", "network", "rm", name) for name in OURS
+    ]
+
+
+@pytest.mark.parametrize(
+    ("start", "said"),
+    [
+        pytest.param(None, "", id="after-good-start"),
+        pytest.param(
+            (1, "", rec.CONFIG_INVALID),
+            "; до того — разовый старт migrate: Процесс «migrate» не стартует, негодные настройки: "
+            "DB_POOL_SIZE — Input should be less than or equal to 50",
+            id="after-refusal",
+        ),
+    ],
+)
+def test_network_left_is_a_refusal_without_untouched(ctx: Any, start: Any, said: str) -> None:
+    """Сеть старта не снялась (к ней подключено чужое) — отказ словами, без «не тронуты»; причина
+    отказа старта, если был, — следом (решение ведущей 2026-11-30)."""
+    if start is not None:
+        ctx.runner.answers["start migrate"] = start
+    ctx.runner.attached = {OURS[0]}
+    code, log = up(ctx, *GOOD)
+    assert code == 1
+    found = rows(log)
+    assert UNTOUCHED not in found
+    left = f"сети проекта не снялись: {OURS[0]} — к ним подключено чужое, снять руками"
+    assert found[-1] == f"итог: отказ — {left}{said}"
+
+
+def test_networks_not_rechecked_is_a_refusal_without_untouched(
+    ctx: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Сети после старта не прочитаны — сверить, что сняты, нельзя: отказ без «не тронуты»."""
+    answers = iter([set(), tool.RefusedError("docker network ls: код 1 — запустить руками")])
+
+    def listed(_ctx: Any) -> set[str]:
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(tool, "project_networks", listed)
+    code, log = up(ctx, *GOOD)
+    assert code == 1
+    found = rows(log)
+    assert UNTOUCHED not in found
+    why = "docker network ls: код 1 — запустить руками"
+    assert found[-1] == f"итог: отказ — сети проекта не сверены после разового старта: {why}"

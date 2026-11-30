@@ -285,6 +285,31 @@ def repo_digests(*refs: str) -> str:
 NO_IMAGE = "Error response from daemon: No such image: {}\n"
 
 
+#: Разовый старт (6в-1, срез 2): `compose run --rm -T --no-deps … python -m
+#: ai_geo_audit.ops.config_check <процесс>`. Годный — одна строка stdout (форма `ops.config_check`;
+#: в CI — шаг A186 A189 оракула 6а-2; число имён выдумано). Отказ — stderr: строка процесса и по
+#: строке на имя (формы `refusal.invalid_settings` и `startup_checks.check_startup`), перед ними —
+#: шум compose (L184: годность — по stdout; форма шума не снималась — вывод).
+def config_good(process: str, names: int) -> str:
+    return f"Конфиг процесса «{process}» годен, режим prod: проверено имён: {names}\n"
+
+
+COMPOSE_NOISE = " Network ai-geo-audit_data  Creating\n Network ai-geo-audit_data  Created\n"
+CONFIG_INVALID = (
+    COMPOSE_NOISE
+    + "Процесс «migrate» не стартует, негодные настройки:\n"
+    + "  DB_POOL_SIZE — Input should be less than or equal to 50\n"
+)
+CONFIG_PLACEHOLDER = (
+    COMPOSE_NOISE
+    + "Процесс «api» не стартует в боевом режиме:\n"
+    + "  ALERT_TELEGRAM_BOT_TOKEN — стоит заглушка из .env.example — токен бота тревог\n"
+)
+#: Сеть с подключённым контейнером `docker network rm` не снимает — код 1 (текст выдуман: скрипт
+#: судит только код).
+NETWORK_BUSY = "Error response from daemon: network {} has active endpoints\n"
+
+
 def prod_config(db: str, redis: str) -> str:
     """Ответ `docker compose … --env-file /dev/null --profile '*' config --no-interpolate --format
     json` наших файлов — форма пробы 2026-11-30 (compose 5.7.1 на машине исполнителя): JSON с
