@@ -32,7 +32,7 @@ PORT, SUBNET = 18123, "172.16.0.32/28"
 NETS = [SUBNET, compose_mod.web_slot(f"{NAME}-check", lambda _port, _net: False)[1]]
 CLEAN_PORT, CLEAN_SUBNET = compose_mod.web_slot(f"{NAME}-check", lambda _port, net: net in NETS)
 URL = f"http://127.0.0.1:{PORT}/"
-SVERIT = "у соседа порт задан переменной — сверить"
+SVERIT = "у соседа порт не прочитан: переменная без умолчания — сверить"
 LINE = (
     "судимых строк 8; столкновение со стеком прогона — код 1: имена ок, порт занят и объявлен у "
     "соседа, сверить, подсеть — отказ; чистые значения — имена, порт и подсеть ок, сверить, "

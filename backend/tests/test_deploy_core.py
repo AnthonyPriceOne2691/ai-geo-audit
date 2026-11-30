@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import hashlib
 import io
 import os
 import pwd
@@ -605,6 +606,33 @@ def test_a183_runner_values_only_through_environment(monkeypatch: pytest.MonkeyP
     assert not any("mkq16" in arg for arg in argv)
 
 
+@pytest.mark.parametrize("times", [1, 1 << 17], ids=["line", "megabyte"])
+def test_runner_feeds_step_data_on_stdin_not_the_operator_stdin(times: int) -> None:
+    """6в-1, срез 2: данные шага — на stdin команды (правила `--prod` читают конфиг с stdin внутри
+    образа без сети; канарейка 6в-4); мегабайт не вешает обмен. stdin оператора команда не
+    получает и тогда, когда скрипту даны данные."""
+    data = b"mkq22 conf\n" * times
+    code = (
+        "import sys, hashlib; b = sys.stdin.buffer.read(); "
+        "print(len(b), hashlib.sha256(b).hexdigest())"
+    )
+    reader, writer = os.pipe()
+    os.write(writer, b"mkq23 operator stdin\n")
+    os.close(writer)
+    saved = os.dup(0)
+    os.dup2(reader, 0)
+    try:
+        result = tool.Runner().run([sys.executable, "-I", "-c", code], stdin=data)
+    finally:
+        os.dup2(saved, 0)
+        os.close(saved)
+        os.close(reader)
+    assert (result.code, result.out.split()) == (
+        0,
+        [str(len(data)), hashlib.sha256(data).hexdigest()],
+    )
+
+
 def alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -626,6 +654,7 @@ def test_runner_time_limit_kills_the_whole_group(tmp_path: Path) -> None:
     with pytest.raises(Refused, match=r"-I: не уложилась в 2 с") as refused:
         tool.Runner().run([sys.executable, "-I", "-c", code], timeout=2)
     assert time.monotonic() - started < 10 and "sleep" not in str(refused.value)
+    assert isinstance(refused.value, tool.TimedOutError)  # предел — свой вид отказа: скачивание
     deadline, child = time.monotonic() + 5, int(pidfile.read_text())
     while time.monotonic() < deadline and alive(child):
         time.sleep(0.05)

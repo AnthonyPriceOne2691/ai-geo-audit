@@ -232,3 +232,101 @@ def compose_config(limits: dict[str, str | None] | None = None) -> str:
     volumes = {"db-data": {"name": "ai-geo-audit_db-data"}}
     config = {"name": "ai-geo-audit", "networks": nets, "services": services, "volumes": volumes}
     return json.dumps(config, indent=2) + "\n"
+
+
+#: `up` (6в-1): ответы `git` копии — проба 2026-11-30 около 08:25Z, git 2.52.0 на машине
+#: исполнителя, временный репозиторий: `rev-parse HEAD` — 40 знаков hex и перевод строки;
+#: `status --porcelain` — «XY путь», имя с пробелом в кавычках; `remote get-url origin` — адрес
+#: и перевод строки, без `origin` — код 2; клон не того владельца — код 128 и «detected dubious
+#: ownership» (`GIT_TEST_ASSUME_DIFFERENT_OWNER=1`). SHA и владелец выдуманы; путь — свой корень.
+SHA = "a1b2c3d4" * 5
+ORIGIN = "https://github.com/Example-Owner/ai-geo-audit"
+DIRTY = ' M deploy/deploy.py\n?? "new file.txt"\n'
+NO_ORIGIN = (2, "", "error: No such remote 'origin'\n")
+DUBIOUS = (
+    128,
+    "",
+    "fatal: detected dubious ownership in repository at '/srv/ai-geo-audit'\n"
+    "To add an exception for this directory, call:\n\n"
+    "\tgit config --global --add safe.directory /srv/ai-geo-audit\n",
+)
+
+
+#: Правила `--prod` (6в-1, срез 2): вывод `python -m ai_geo_audit.ops.stack_rules --prod` — проба
+#: 2026-11-30 около 09:17Z на настоящем `compose config --no-interpolate` наших файлов (код 0), на
+#: его копии с двумя порчами (код 1) и на вводе не JSON (код 2); в CI тот же итог — шаг A89.
+RULES_OK = "итог: сервисов 5, правил 31, нарушений 0\n"
+RULES_BAD = (
+    "image-digest: сервис web — образ из реестра — не «имя:тег линии@sha256:…» из списка\n"
+    "read-only: сервис api — корень на запись, а сервиса нет в исключениях\n"
+    "image-from-server: сервис web — образ — не ${WEB_IMAGE:?…} из файла сервера\n"
+    "итог: сервисов 5, правил 31, нарушений 3\n"
+)
+RULES_REFUSED = "отказ: ввод не JSON\n"
+#: Ответы реестра на `docker pull` — раннер, прогон 46388132610 (джоба stack, 2026-11-30),
+#: временный шаг среза 2: код и первая строка stderr, адрес под маской шага. Нет пакета — `denied`
+#: и на метку, и на дайджест (приватный, по выводу, неотличим — вывод); у пакета нет метки или
+#: дайджеста — `manifest unknown`; хост не разрешается — `dial tcp … no such host`.
+PULL_DENIED = 'Error response from daemon: Head "<адрес>": denied\n'
+PULL_UNKNOWN = "Error response from daemon: manifest unknown\n"
+PULL_NO_HOST = (
+    'Error response from daemon: Get "<адрес>": dial tcp: lookup <адрес> on 127.0.0.53:53: '
+    "no such host\n"
+)
+
+
+def repo_digests(*refs: str) -> str:
+    """Ответ `docker image inspect --format '{{json .RepoDigests}}'` — форма раннера: список
+    `<путь>@sha256:<64>` без пробелов (прогон 46388132610, удачный pull метки)."""
+    return json.dumps(list(refs), separators=(",", ":")) + "\n"
+
+
+#: Образа на машине нет — `docker image inspect`: код 1 (проба 2026-11-30, docker 29.9.3).
+NO_IMAGE = "Error response from daemon: No such image: {}\n"
+
+
+#: Разовый старт (6в-1, срез 2): `compose run --rm -T --no-deps … python -m
+#: ai_geo_audit.ops.config_check <процесс>`. Годный — одна строка stdout (форма `ops.config_check`;
+#: в CI — шаг A186 A189 оракула 6а-2; число имён выдумано). Отказ — stderr: строка процесса и по
+#: строке на имя (формы `refusal.invalid_settings` и `startup_checks.check_startup`), перед ними —
+#: шум compose (L184: годность — по stdout; форма шума не снималась — вывод).
+def config_good(process: str, names: int) -> str:
+    return f"Конфиг процесса «{process}» годен, режим prod: проверено имён: {names}\n"
+
+
+COMPOSE_NOISE = " Network ai-geo-audit_data  Creating\n Network ai-geo-audit_data  Created\n"
+CONFIG_INVALID = (
+    COMPOSE_NOISE
+    + "Процесс «migrate» не стартует, негодные настройки:\n"
+    + "  DB_POOL_SIZE — Input should be less than or equal to 50\n"
+)
+CONFIG_PLACEHOLDER = (
+    COMPOSE_NOISE
+    + "Процесс «api» не стартует в боевом режиме:\n"
+    + "  ALERT_TELEGRAM_BOT_TOKEN — стоит заглушка из .env.example — токен бота тревог\n"
+)
+#: Сеть с подключённым контейнером `docker network rm` не снимает — код 1 (текст выдуман: скрипт
+#: судит только код).
+NETWORK_BUSY = "Error response from daemon: network {} has active endpoints\n"
+
+
+def prod_config(db: str, redis: str) -> str:
+    """Ответ `docker compose … --env-file /dev/null --profile '*' config --no-interpolate --format
+    json` наших файлов — форма пробы 2026-11-30 (compose 5.7.1 на машине исполнителя): JSON с
+    отступом 2; у db и redis — образ по дайджесту из файла, у migrate, api и web — `${…_IMAGE:?…}`.
+    Прочие ключи ответа шагу не нужны и опущены (в настоящем — абсолютные пути машины)."""
+    own = {"backend": "${BACKEND_IMAGE:?образ бэкенда по дайджесту — пишет выкат}"}
+    own["web"] = "${WEB_IMAGE:?образ фронта по дайджесту — пишет выкат}"
+    services = {"db": {"image": db}, "redis": {"image": redis}}
+    services |= {name: {"image": own["backend"]} for name in ("migrate", "api")}
+    services["web"] = {"image": own["web"]}
+    return json.dumps({"name": "ai-geo-audit", "services": services}, indent=2) + "\n"
+
+
+def git_answers() -> dict[str, tuple[int, str, str]]:
+    """Копия на SHA, чистая, `origin` — адрес GitHub: код, вывод и ошибки по виду команды."""
+    return {
+        "rev-parse": (0, SHA + "\n", ""),
+        "status": (0, "", ""),
+        "remote": (0, ORIGIN + "\n", ""),
+    }
