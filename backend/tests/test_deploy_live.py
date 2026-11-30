@@ -402,3 +402,44 @@ def test_a187_live_up_steps_take_their_changes_back_on_red(
         with pytest.raises(live.LiveError):
             step()
     assert origin == [ORIGIN] and not (tmp_path / "live-stray.txt").exists()
+
+
+def test_a187_live_machine_snapshot_and_git_of_the_copy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Снимок «как до» — образы, контейнеры и сети докера по Id, по порядку, и байты файла
+    сервера; `git` — в каталоге копии сервиса (L88: тела помощников исполняются, не подменены;
+    заметка третьей к T4)."""
+    live = load()
+    monkeypatch.setattr(live, "SERVICE", tmp_path)
+    (tmp_path / ".env").write_bytes(b"SITE_DOMAIN=example.test\n")
+    answers = {
+        ("docker", "images", "-q", "--no-trunc"): "i2\ni1\n",
+        ("docker", "ps", "-aq", "--no-trunc"): "c1\n",
+        ("docker", "network", "ls", "-q", "--no-trunc"): "n2\nn1\n",
+    }
+    seen: list[tuple[str, ...]] = []
+
+    def run(*argv: str, env: Any = None) -> subprocess.CompletedProcess[str]:
+        seen.append(argv)
+        return subprocess.CompletedProcess(list(argv), 0, answers.get(argv, "a" * 40 + "\n"), "")
+
+    monkeypatch.setattr(live, "run", run)
+    want = (["i1", "i2"], ["c1"], ["n1", "n2"], b"SITE_DOMAIN=example.test\n")
+    assert live.machine() == want
+    assert live.head() == "a" * 40
+    assert seen == [*answers, ("git", "-C", str(tmp_path), "rev-parse", "HEAD")]
+
+
+def test_a187_live_tree_step_red_when_the_tree_moved(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """После отказов HEAD на чужом SHA — красное «дерево переключено»: `up` дерево не трогает, и
+    шаг это сверяет; лишний файл снят и тогда."""
+    live = load()
+    monkeypatch.setattr(live, "SERVICE", tmp_path)
+    fake_git(live, monkeypatch, "f" * 40)
+    monkeypatch.setattr(live, "refused", lambda _said, *_args: None)
+    with pytest.raises(live.LiveError, match="дерево переключено"):
+        live.step_up_tree()
+    assert not (tmp_path / "live-stray.txt").exists()
