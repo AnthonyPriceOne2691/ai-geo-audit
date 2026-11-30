@@ -20,7 +20,8 @@ from deploy_fakes import ROOT
 
 SCRIPT = ROOT / "scripts" / "deploy_live.py"
 WORKFLOW = ROOT / ".github" / "workflows" / "quality.yml"
-STEP = "sudo --preserve-env=GITHUB_ACTIONS python3 scripts/deploy_live.py"
+#: Строка шага: переменная машины CI и вид события — отказы `up` только на запросе (6в-1, T4).
+STEP = "sudo --preserve-env=GITHUB_ACTIONS,GITHUB_EVENT_NAME python3 scripts/deploy_live.py"
 
 
 def load() -> ModuleType:
@@ -217,3 +218,187 @@ def test_a183_live_last_red(last_of, code: int, out: str, err: str, why: str) ->
     live = last_of(code, out, err)
     with pytest.raises(live.LiveError, match=why):
         live.step_last()
+
+
+def test_a187_live_up_refusals_in_order() -> None:
+    """6в-1, T4 (A187, строки 1–4): отказы `up` по порядку плана — вход, дерево, origin, реестр."""
+    assert [title for title, _ in load().UP_STEPS] == [
+        "A187 up: короткий SHA, нет дайджестов",
+        "A187 up: HEAD не на SHA, правка в дереве",
+        "A187 up: origin — адрес ssh",
+        "A187 up: метки SHA нет в реестре",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("event", "ran"),
+    [("pull_request", True), ("push", False), (None, False)],
+    ids=["запрос", "push", "нет-переменной"],
+)
+def test_a187_live_up_refusals_only_on_a_pull_request(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    event: str | None,
+    ran: bool,
+) -> None:
+    """Отказы `up` — только на запросе на слияние: на main после 6в-5 метка SHA опубликована, и
+    случай «образа нет» там ломается; на main — строка пропуска с причиной, ход 6а-2 — как был."""
+    live = load()
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    if event is None:
+        monkeypatch.delenv("GITHUB_EVENT_NAME", raising=False)
+    else:
+        monkeypatch.setenv("GITHUB_EVENT_NAME", event)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(live, "SERVICE", tmp_path / "srv" / "ai-geo-audit")
+    monkeypatch.setattr(live, "ETC", tmp_path / "etc" / "ai-geo-audit")
+    monkeypatch.setattr(live.shutil, "copytree", lambda *_args, **_kwargs: None)
+    seen: list[str] = []
+    monkeypatch.setattr(live, "STEPS", (("ход", lambda: seen.append("ход") or "ок"),))
+    monkeypatch.setattr(live, "UP_STEPS", (("up", lambda: seen.append("up") or "ок"),))
+    assert live.main() == 0
+    assert seen == ["ход", "up"][: 1 + ran]
+    out = capsys.readouterr().out
+    assert ("отказы up — только на запросе на слияние" in out) is not ran
+    assert f"итог: шагов {len(seen)}, красных 0" in out
+
+
+REFUSAL = "вход: SHA — не 40 знаков hex строчными"
+#: Ответ `up` на отказ — форма `deploy.py`: время UTC, перед итогом — две строки отказа.
+UP_ROWS = (
+    "up: начало",
+    "прежнего выката нет",
+    "отказ до изменений: стек и файл сервера не тронуты",
+    f"итог: отказ — {REFUSAL}",
+)
+
+
+def up_out(rows: tuple[str, ...] = UP_ROWS) -> str:
+    return "".join(f"2026-11-30T10:00:00Z {row}\n" for row in rows)
+
+
+@pytest.mark.parametrize(
+    ("code", "out", "same", "why"),
+    [
+        (1, up_out(), True, None),
+        (0, up_out(), True, "up — код 0, нужен 1"),
+        (
+            1,
+            up_out((*UP_ROWS[:3], "итог: отказ — иное")),
+            True,
+            "отказ up — не тот: итог: отказ — иное",
+        ),
+        (1, up_out((UP_ROWS[0], UP_ROWS[1], UP_ROWS[3])), True, f"отказ up — не тот: {UP_ROWS[3]}"),
+        (1, "", True, "отказ up — не тот: пусто"),
+        (1, up_out(), False, "образы, контейнеры, сети или файл сервера тронуты"),
+    ],
+    ids=["отказ", "код-0", "не-та-строка", "без-не-тронуты", "пусто", "машина-тронута"],
+)
+def test_a187_live_up_refusal_is_judged_whole(
+    monkeypatch: pytest.MonkeyPatch, code: int, out: str, same: bool, why: str | None
+) -> None:
+    """Отказ `up` судится целиком: код 1; перед итогом — «прежнего выката нет» и «не тронуты»;
+    итог — отказ той строкой; образы, контейнеры, сети и файл сервера — как до."""
+    live = load()
+    shots = iter([("до",), ("до",) if same else ("после",)])
+    monkeypatch.setattr(live, "machine", lambda: next(shots))
+    done = subprocess.CompletedProcess(["up"], code, out, "")
+    monkeypatch.setattr(live, "deploy", lambda *_args: done)
+    if why is None:
+        live.refused(REFUSAL, "abc1234")
+        return
+    with pytest.raises(live.LiveError, match=re.escape(why)):
+        live.refused(REFUSAL, "abc1234")
+
+
+#: Адрес origin копии в CI — вид `actions/checkout` (владелец выдуман).
+ORIGIN = "https://github.com/Example-Owner/ai-geo-audit"
+
+
+def fake_git(live: ModuleType, monkeypatch: pytest.MonkeyPatch, sha: str) -> list[str]:
+    """Подставной `git` копии: HEAD — `sha`, origin — список из одного адреса, его меняет
+    `remote set-url`."""
+    origin = [ORIGIN]
+
+    def git(*argv: str) -> subprocess.CompletedProcess[str]:
+        if argv[:2] == ("remote", "set-url"):
+            origin[0] = argv[3]
+        out = origin[0] if argv[:2] == ("remote", "get-url") else sha
+        return subprocess.CompletedProcess(list(argv), 0, out + "\n", "")
+
+    monkeypatch.setattr(live, "git", git)
+    return origin
+
+
+def test_a187_live_up_steps_pass_the_plan_cases(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Случаи плана: короткий SHA без дайджестов; HEAD не на SHA; правка в дереве — лишний файл;
+    origin — адрес ssh того же владельца; метки SHA нет в реестре — с SHA копии. Правку и origin
+    шаг возвращает."""
+    live = load()
+    monkeypatch.setattr(live, "SERVICE", tmp_path)
+    sha = "a" * 40
+    origin = fake_git(live, monkeypatch, sha)
+    calls: list[tuple[str, tuple[str, ...], str, bool]] = []
+
+    def refused(said: str, *args: str) -> None:
+        calls.append((said, args, origin[0], (tmp_path / "live-stray.txt").exists()))
+
+    monkeypatch.setattr(live, "refused", refused)
+    for _title, step in live.UP_STEPS:
+        step()
+    no = "дайджест из итога публикации"
+    ssh = "git@github.com:Example-Owner/ai-geo-audit.git"
+    assert calls == [
+        (
+            f"{REFUSAL}; нет --backend-digest — {no}; нет --web-digest — {no}",
+            ("abc1234",),
+            ORIGIN,
+            False,
+        ),
+        (
+            f"дерево не на SHA — сначала git checkout --detach {'f' * 40}",
+            ("f" * 40, *live.DIGESTS),
+            ORIGIN,
+            False,
+        ),
+        (
+            "в дереве правки: live-stray.txt — вернуть их и снова up",
+            (sha, *live.DIGESTS),
+            ORIGIN,
+            True,
+        ),
+        (
+            "адрес origin — не https://github.com/<владелец>/<имя>: адрес ssh",
+            (sha, *live.DIGESTS),
+            ssh,
+            False,
+        ),
+        (
+            "образ backend: нет в реестре или нет доступа — повтор после публикации",
+            (sha, *live.DIGESTS),
+            ORIGIN,
+            False,
+        ),
+    ]
+    assert origin == [ORIGIN] and not (tmp_path / "live-stray.txt").exists()
+
+
+def test_a187_live_up_steps_take_their_changes_back_on_red(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Красный отказ не оставляет следа шага: лишний файл снят, origin возвращён."""
+    live = load()
+    monkeypatch.setattr(live, "SERVICE", tmp_path)
+    origin = fake_git(live, monkeypatch, "a" * 40)
+
+    def red(_said: str, *_args: str) -> None:
+        raise live.LiveError("отказ up — не тот")
+
+    monkeypatch.setattr(live, "refused", red)
+    for step in (live.step_up_tree, live.step_up_origin):
+        with pytest.raises(live.LiveError):
+            step()
+    assert origin == [ORIGIN] and not (tmp_path / "live-stray.txt").exists()
