@@ -371,6 +371,13 @@ VARIABLE, ANCHOR = "переменная без умолчания", "якорь
         ('ports: &web_ports ["18997:80"]', ANCHOR),
         ("- *web_port", ANCHOR),
         ("ports: !custom", "тег"),
+        # Находка третьей к срезу 3: псевдоним в однострочном списке молчал «портов нет».
+        ("ports: [*web_port]", ANCHOR),
+        ("ports: [ *web_port ]", ANCHOR),
+        ('ports: [*web_port, "8080:80"]', ANCHOR),
+        ('ports: ["!!str 8080:80"]', "тег"),
+        # Знак после `[`, пробела или кавычки: многострочный список, начатый с псевдонима.
+        ("ports: [*web_ports", ANCHOR),
     ],
     ids=[
         "без-умолчания",
@@ -384,6 +391,11 @@ VARIABLE, ANCHOR = "переменная без умолчания", "якорь
         "якорь-с-портами",
         "псевдоним-пункта",
         "тег",
+        "псевдоним-в-строке",
+        "псевдоним-в-строке-с-пробелами",
+        "псевдоним-и-порт",
+        "тег-в-строке",
+        "многострочный-с-псевдонима",
     ],
 )
 def test_a185_check_neighbor_port_not_read_is_to_check_with_the_reason(
@@ -400,15 +412,24 @@ def test_a185_check_neighbor_port_not_read_is_to_check_with_the_reason(
 
 
 def test_a185_check_neighbor_port_reasons_are_all_named(ctx) -> None:
-    """Причин несколько — все, по алфавиту и без повторов, одной строкой «сверить»."""
-    specs = ("- $NB_PORT:80", "ports: *web_ports", "- ${NB_OTHER}:81")
+    """Причин несколько — все, по алфавиту и без повторов, одной строкой «сверить»; записи
+    встречаются в обратном порядке, так что алфавит — не случайность их порядка (порча третьей
+    `no-sort`)."""
+    specs = ("ports: *web_ports", "- $NB_PORT:80", "ports: !custom", "- ${NB_OTHER}:81")
     rows = "".join(f"/srv/nb-gamma/docker-compose.yml:       {spec}\n" for spec in specs)
     ctx.runner.answers["find"] = (0, rec.compose_lines() + rows)
     code, lines = check(ctx)
     assert (code, lines["порт"]) == (
         0,
-        ["ок", f"у соседа порт не прочитан: {VARIABLE}, {ANCHOR} — сверить"],
+        ["ок", f"у соседа порт не прочитан: {VARIABLE}, тег, {ANCHOR} — сверить"],
     )
+
+
+def test_a185_neighbor_alias_and_port_in_one_line_list() -> None:
+    """Находка третьей к срезу 3: в однострочном списке псевдоним — «якорь», порт рядом с ним
+    читается; `ports: !reset []` — портов нет, как было."""
+    assert tool.line_facts('ports: [*web_port, "8080:80"]') == ([ANCHOR, {8080}], [])
+    assert tool.line_facts("ports: !reset []") == ([set()], [])
 
 
 def test_a185_check_skips_our_own_compose_files(ctx) -> None:
@@ -759,8 +780,8 @@ def test_a185_neighbor_files_read_by_real_find_and_awk(tmp_path: Path) -> None:
     ports, subnets, unknown = neighbor_scan(tmp_path / "a", NEIGHBOR_TREE)
     assert sorted(ports) == [18101, 18102, 18103, 18104, 18105, 18106]
     assert [str(net) for net in subnets] == ["10.250.0.0/24"]
-    assert unknown == {"порт": {"список в несколько строк"}}
-    assert neighbor_scan(tmp_path / "b", ALIAS_TREE) == (set(), [], {"порт": {ANCHOR}})
+    assert unknown == {"порт": ["список в несколько строк"]}
+    assert neighbor_scan(tmp_path / "b", ALIAS_TREE) == (set(), [], {"порт": [ANCHOR]})
 
 
 #: Теги Compose на месте списка портов (заход ведущей на сервер 2026-11-27T11:51:25Z): `!override`
@@ -779,7 +800,7 @@ def test_a185_neighbor_ports_under_an_override_tag_are_read(tmp_path: Path) -> N
     комментарием; `ports: !reset []` — портов нет; неизвестный тег — «сверить», его пункты мимо."""
     assert neighbor_scan(tmp_path / "a", OVERRIDE_TREE) == ({18111, 18112, 18113}, [], {})
     tag = {"nb-e/compose.yml": 'services:\n  web:\n    ports: !custom\n      - "18114:80"\n'}
-    assert neighbor_scan(tmp_path / "b", tag) == (set(), [], {"порт": {"тег"}})
+    assert neighbor_scan(tmp_path / "b", tag) == (set(), [], {"порт": ["тег"]})
 
 
 def test_a185_check_comment_with_a_colon_in_a_neighbor_port_line_is_not_a_port(ctx) -> None:
