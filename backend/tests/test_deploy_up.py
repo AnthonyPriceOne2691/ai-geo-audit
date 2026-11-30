@@ -23,6 +23,8 @@ NOT_SHA = "SHA — не 40 знаков hex"
 ORIGIN = "адрес origin — не https://github.com/<владелец>/<имя>: "
 #: Части выдуманных адресов `origin`, которых нет в выводе и журнале ни при каком отказе (A183).
 SECRET_PARTS = ("Example-Owner", "example-owner", "gitlab", "8443", "deployer", "tok")
+#: Строка перед итогом каждого отказа шагов `up` — словами показа 6в-1 (заметка ведущей 2026-11-30).
+UNTOUCHED = "отказ до изменений: стек и файл сервера не тронуты"
 
 
 @pytest.fixture
@@ -47,15 +49,17 @@ def up(ctx: Any, *argv: str) -> tuple[int, str]:
 
 
 def refusal(ctx: Any, *argv: str) -> str:
-    """Отказ `up`: код 1, ни одной команды, кроме чтения `git`, файл сервера как до; текст — из
-    итога журнала, вывод — тот же."""
+    """Отказ `up`: код 1, ни одной команды, кроме чтения `git`, файл сервера как до, и вывод
+    говорит это словами строкой перед итогом; текст — из итога журнала, вывод — тот же."""
     before = ctx.paths.env_file.read_bytes()
     code, log = up(ctx, *argv)
     assert code == 1
     assert [argv[0] for argv, _env in ctx.runner.calls if argv[0] != "git"] == []
     assert ctx.paths.env_file.read_bytes() == before
     assert ctx.out.getvalue() == log
-    return log.splitlines()[-1].partition(" итог: отказ — ")[2] if log else ""
+    rows = [row.partition(" ")[2] for row in log.splitlines()]
+    assert rows[-2:-1] == [UNTOUCHED]
+    return rows[-1].removeprefix("итог: отказ — ")
 
 
 @pytest.mark.parametrize(
@@ -133,6 +137,18 @@ def test_git_refusal_names_cause(
     код без текста ошибки."""
     ctx.runner.git[verb] = tool.Result(*answer)
     assert refusal(ctx, *GOOD) == reason
+
+
+def test_script_failure_does_not_claim_untouched(ctx: Any) -> None:
+    """L205: «не тронуты» говорят шаги, что знают, где стоят, — на опознанном отказе; сбой скрипта
+    (ответ `git` не строка) — только вид ошибки, без этой строки."""
+    ctx.runner.git["status"] = tool.Result(0, None, "")
+    code, log = up(ctx, *GOOD)
+    assert code == 1
+    assert [row.partition(" ")[2] for row in log.splitlines()][-2:] == [
+        "up: начало",
+        "итог: сбой скрипта — AttributeError",
+    ]
 
 
 def with_user(user_part: str) -> str:
