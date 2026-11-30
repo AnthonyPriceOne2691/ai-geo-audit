@@ -19,7 +19,7 @@ BACKEND, WEB = "sha256:" + "be" * 32, "sha256:" + "0e" * 32
 GOOD = (rec.SHA, "--backend-digest", BACKEND, "--web-digest", WEB)
 NO_DIGEST = "нет {} — дайджест из итога публикации"
 BAD_DIGEST = "{} — не sha256:<64 знака hex>"
-NOT_SHA = "SHA — не 40 знаков hex"
+NOT_SHA = "SHA — не 40 знаков hex строчными"
 ORIGIN = "адрес origin — не https://github.com/<владелец>/<имя>: "
 #: Части выдуманных адресов `origin`, которых нет в выводе и журнале ни при каком отказе (A183).
 SECRET_PARTS = ("Example-Owner", "example-owner", "gitlab", "8443", "deployer", "tok")
