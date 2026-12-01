@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import fcntl
 import hashlib
 import io
 import os
@@ -748,3 +749,24 @@ def test_reader_gives_only_own_regular_files(ctx, tmp_path: Path) -> None:
     for path, why in ((foreign, "вне своих корней"), (ctx.paths.backups / "link.dump", "ссылка")):
         with pytest.raises(Refused, match=why), ctx.files.reader(path):
             pass
+
+
+def test_reader_opens_through_own_checks_read_only_and_always_closes(ctx) -> None:
+    """Мелочь 3 приёмки третьей к `4a85560`: `Files.reader` открывает своей проверкой обычного
+    файла — каталог отказом, а не дескриптором; только на чтение; дескриптор закрыт и тогда, когда
+    внутри — исключение."""
+    root = ctx.paths.backups
+    root.mkdir(parents=True)
+    (root / "dir.dump").mkdir()
+    with (
+        pytest.raises(Refused, match=r"dir\.dump — не обычный файл"),
+        ctx.files.reader(root / "dir.dump"),
+    ):
+        pass
+    own = root / "x.dump"
+    own.write_bytes(b"PGDMP")
+    with pytest.raises(RuntimeError, match="обрыв"), ctx.files.reader(own) as fd:
+        assert fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
+        raise RuntimeError("обрыв")
+    with pytest.raises(OSError):
+        os.fstat(fd)

@@ -885,7 +885,7 @@ def test_a188_copy_read_whole_before_the_rename(ctx: Any) -> None:
     assert code == 0
     assert calls_of(ctx, *RESTORE) == [((*head(ctx), *RESTORE), IMAGES, 300.0)]
     assert ctx.runner.restored == [rec.DUMP]
-    assert "--lock-wait-timeout=10s" in DUMP_SH
+    assert "--lock-wait-timeout=10s" in tool.DUMP_SH  # код, а не подставка (мелочь 6)
     calls = [argv for argv, _env in ctx.runner.calls]
     assert calls.index((*head(ctx), *DUMP)) < calls.index((*head(ctx), *RESTORE))
 
@@ -909,12 +909,19 @@ def test_a188_copy_not_readable_is_a_refusal_before_the_raise(ctx: Any, answer: 
     assert calls_of(ctx, *UP_BASE) == []
 
 
-def test_a188_copy_read_time_limit_is_named_as_reading(ctx: Any) -> None:
-    """A188, первая строка, сверх плана: чтение копии упёрлось в предел — отказ «копия не
-    читается» с причиной исполнителя, каталог копии снят."""
-    ctx.runner.restore = tool.TimedOutError(
-        "docker compose: не уложилась в 300 с — повторить позже"
-    )
+@pytest.mark.parametrize(
+    "cut",
+    [
+        tool.TimedOutError("docker compose: не уложилась в 300 с — повторить позже"),
+        tool.RefusedError("docker compose: не запустилась (No such file or directory)"),
+    ],
+    ids=["time-limit", "not-started"],
+)
+def test_a188_copy_read_cut_off_says_taken_not_read(ctx: Any, cut: Any) -> None:
+    """A188, первая строка, сверх плана; мелочь 8 приёмки третьей к `4a85560`: чтение копии
+    оборвал исполнитель — предел или `pg_restore` не запустился — отказ правдой: «копия снята, не
+    прочитана» с причиной исполнителя, каталог копии снят."""
+    ctx.runner.restore = cut
     said = refusal(ctx, *GOOD, machine=True, allow=STARTS)
-    assert said == "копия не читается: docker compose: не уложилась в 300 с — повторить позже"
+    assert said == f"копия снята, не прочитана: {cut}"
     assert listed(copies(ctx)) == []
