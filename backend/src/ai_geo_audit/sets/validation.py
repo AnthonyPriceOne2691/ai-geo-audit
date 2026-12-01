@@ -132,23 +132,24 @@ def checked_sign(expected: tuple[int, int]) -> tuple[int, int]:
 
 
 class Versions(NamedTuple):
-    """Версии набора под замком — из базы: активная, черновик, архивных есть ли, старший номер."""
+    """Версии набора под замком — из базы: активная, черновик, последняя архивная, старший номер."""
 
     active: CheckSetVersion | None
     draft: CheckSetVersion | None
-    archived: bool
+    archived: CheckSetVersion | None
     top: int
 
 
 async def versions_of(session: AsyncSession, set_id: int) -> Versions:
     """Версии набора из базы, не из карты сессии: удержанный объект прячет чужое сохранение."""
     query = select(CheckSetVersion).where(CheckSetVersion.set_id == set_id)
-    found = (await session.scalars(query.execution_options(populate_existing=True))).all()
+    query = query.execution_options(populate_existing=True).order_by(CheckSetVersion.number)
+    found = (await session.scalars(query)).all()
     by_status = {version.status: version for version in found}
     return Versions(
         by_status.get(VersionStatus.ACTIVE),
         by_status.get(VersionStatus.DRAFT),
-        VersionStatus.ARCHIVED in by_status,
+        by_status.get(VersionStatus.ARCHIVED),
         max((version.number for version in found), default=0),
     )
 

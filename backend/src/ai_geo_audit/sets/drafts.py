@@ -1,6 +1,7 @@
 """Черновики наборов (Ч2.2б, A323, A324, A326, A328, A329, A332): создание, сохранение и удаление
 черновика — каждая функция одной транзакцией через `writes.write`; набор рождается черновиком
-(1, 0). Сохранение и удаление — по знаку правки; исход без записи — с версией из знака."""
+(1, 0) — `copies.new_set`, общей с копией. Сохранение и удаление — по знаку правки; исход без
+записи — с версией из знака."""
 
 from __future__ import annotations
 
@@ -9,7 +10,8 @@ from collections.abc import Sequence
 from sqlalchemy import delete, insert, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ai_geo_audit.sets.models import CheckSet, CheckSetItem, CheckSetVersion, SetKind, VersionStatus
+from ai_geo_audit.sets.copies import new_set
+from ai_geo_audit.sets.models import CheckSet, CheckSetItem, CheckSetVersion, VersionStatus
 from ai_geo_audit.sets.publication import UNCHANGED
 from ai_geo_audit.sets.service import SetRefusedError
 from ai_geo_audit.sets.validation import (
@@ -22,7 +24,6 @@ from ai_geo_audit.sets.validation import (
     codes_in,
     composition,
     custom_set,
-    free_name,
     signed_draft,
     versions_of,
 )
@@ -49,16 +50,7 @@ async def create_set(
         text = checked_description(description)
         models = checked_models(platform_models)
         items = await composition(session, codes)
-        await free_name(session, clean)
-        new_set = insert(CheckSet).values(name=clean, description=text, kind=SetKind.CUSTOM)
-        set_id = await session.scalar(new_set.returning(CheckSet.id))
-        draft = insert(CheckSetVersion).values(
-            set_id=set_id, number=1, status=VersionStatus.DRAFT, platform_models=models
-        )
-        version_id = await session.scalar(draft.returning(CheckSetVersion.id))
-        rows = [{"version_id": version_id, "code": code, "kind": kind} for code, kind in items]
-        await session.execute(insert(CheckSetItem), rows)
-        return Outcome(set_id, version_id, 1, 0, CREATED, True)
+        return await new_set(session, clean, text, models, items, CREATED)
 
     return await write(session, work)
 
