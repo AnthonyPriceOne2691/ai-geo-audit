@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 import pytest
-from reference_sample import insert_all
+from reference_sample import SAMPLE, insert_all
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from test_sets_codes import SIX, codes
 from test_sets_create import (
@@ -20,6 +20,7 @@ from test_sets_create import (
     PUBLISH,
     R1,
     call,
+    hold,
     ids_of,
     raw_set,
     read,
@@ -55,17 +56,20 @@ def archive(set_id: int, number: Any) -> Callable[[AsyncSession], Awaitable[writ
 
 
 async def test_a331_archive_set_by_the_number_of_the_active(committed: AsyncEngine) -> None:
-    """A331: активна (2, 1), знак 2 — «в архиве»: `describe` — последняя архивная 2 своим счётом,
-    `codes_of` — её коды; повтор — «уже в архиве», строки с `xmin` те же."""
+    """A331: активна (2, 1) — `describe` активного: одна версия 2; знак 2 — «в архиве»: `describe` —
+    последняя архивная 2 своим счётом, `codes_of` — её коды; повтор со знаком 1 — «уже в архиве» с
+    версией 2, строки с `xmin` те же."""
     await insert_all(R1)
     set_id = await given("two")
     _, [_, v2] = await ids_of(NAME)
+    active, _, _ = await call(committed, read(set_id))
     done = await call(committed, archive(set_id, 2))
     written = await snapshot()
-    again = await call(committed, archive(set_id, 2))
+    again = await call(committed, archive(set_id, 1))
     outcome = writes.Outcome(set_id, v2, 2, 1, ARCHIVED, True)
     same = outcome._replace(words=ALREADY, written=False)
     assert (done, again, await snapshot()) == ((outcome, False, 0), (same, False, 0), written)
+    assert (active.status, [view.version_id for view in active.versions]) == ("активен", [v2])
     found, _, _ = await call(committed, read(set_id))
     view = describe.VersionView(v2, 2, 1, "archived", *DRAFT_WORDS.split("; "))
     [(revision,)] = await fetch("SELECT id FROM reference_revisions")
@@ -76,6 +80,7 @@ async def test_a331_archive_set_by_the_number_of_the_active(committed: AsyncEngi
 #: Набор случая, номер активной в знаке, отказ — или исход без записи словами и признаком.
 STAYS: dict[str, tuple[str, Any, object]] = {
     "other-active": ("two", 1, "активна уже версия 2 — перечитайте набор"),
+    "above-active": ("two", 3, "активна уже версия 2 — перечитайте набор"),
     "with-draft": ("with-draft", 2, HAS_DRAFT.format(3)),
     "with-draft-number-1": ("with-draft", 1, HAS_DRAFT.format(3)),
     "builtin": ("builtin", 1, BUILTIN),
@@ -112,7 +117,7 @@ async def test_a331_describe_shows_the_top_archived_number(committed: AsyncEngin
     _, [_, v3, _] = await ids_of(NAME)
     found, _, _ = await call(committed, read(set_id))
     shown = [(view.version_id, view.number, view.saves, view.checks) for view in found.versions]
-    done, _, _ = await call(committed, archive(set_id, 3))
+    done, _, _ = await call(committed, archive(set_id, 1))
     already = writes.Outcome(set_id, v3, 3, 2, ALREADY, False)
     assert (found.status, shown, done) == (ARCHIVED, [(v3, 3, 2, "проверок 2 из 6")], already)
 
@@ -144,6 +149,7 @@ async def sources() -> dict[Any, int]:
         "draft": draft,
         "builtin": builtin,
         "builtin-bare": builtin,
+        "builtin-r2": builtin,
         999: 999,
     }
 
@@ -160,6 +166,12 @@ COPIES: dict[str, tuple[str, str, tuple[Any, ...], list[Any]]] = {
     "archived-v1": ("v1", COPY, ("custom", OLD, 1, 0, "draft", "lite"), V1_ITEMS),
     # своя версия — без справочника: состав не сверяется (спека, «Проверки состава»)
     "own-without-reference": ("v1-bare", COPY, ("custom", OLD, 1, 0, "draft", "lite"), V1_ITEMS),
+    "builtin-revision-2": (
+        "builtin-r2",
+        f"{ALL_CHECKS} — копия",
+        ("custom", "", 1, 0, "draft", "base"),
+        ALL_ITEMS,
+    ),
     "builtin": (
         "builtin",
         f"{ALL_CHECKS} — копия",
@@ -174,9 +186,10 @@ async def test_a333_copy_set_starts_draft_1_of_a_published_version(
     committed: AsyncEngine, source: str, name: str, row: tuple[Any, ...], items: list[Any]
 ) -> None:
     """A333: архивная версия 1 — «скопирован: черновик 1», черновик (1, 0) с её составом, моделями
-    и описанием источника, и без справочника; встроенный при редакции 1 — 6 + 11 + 7 строк."""
+    и описанием источника, и без справочника; встроенный при редакции 1 — 6 + 11 + 7 строк, и при
+    одной редакции с номером 2 и id 1 — редакция по id."""
     if not str(source).endswith("-bare"):
-        await insert_all(R1)
+        await insert_all([{"rows": SAMPLE, "number": 2}] if source.endswith("-r2") else R1)
     ids = await sources()
     done = await call(committed, copy_of(ids[source], name))
     set_id, [version_id] = await ids_of(name)
@@ -213,3 +226,18 @@ async def test_a333_copy_refusals(committed: AsyncEngine, name: str, source: Any
     before = await snapshot()
     done = await call(committed, copy_of(ids[source], name))
     assert (done, await snapshot()) == ((end, False, 0), before)
+
+
+async def test_a333_the_copy_reads_its_source_from_the_base(committed: AsyncEngine) -> None:
+    """A333 (сверх строки): вызывающий держит набор-источник (`hold`), другая сессия правит описание
+    — у копии описание из базы, а не удержанное."""
+    await insert_all(R1)
+    ids = await sources()
+    set_id, _ = await ids_of(NAME)
+    async with AsyncSession(committed, expire_on_commit=False) as session:
+        held = await hold(session, set_id)
+        await fetch_args("UPDATE check_sets SET description = 'новое' WHERE id = $1", set_id)
+        done = await copy_of(ids["v1"], COPY)(session)
+    copy_id, _ = await ids_of(COPY)
+    stored = await fetch_args("SELECT description FROM check_sets WHERE id = $1", copy_id)
+    assert (done.words, len(held), stored) == ("скопирован: черновик 1", 2, [("новое",)])
