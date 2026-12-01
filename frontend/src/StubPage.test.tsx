@@ -110,3 +110,18 @@ describe('образцы вида', () => {
     expect(document.body.textContent).not.toMatch(/скоро/i);
   });
 });
+
+describe('образцы кнопок', () => {
+  it('F46: на заглушке — кнопки трёх видов, «Спросить ещё раз» — обычная из темы', async () => {
+    renderWithProviders(<StubPage />);
+    const { buttons } = words.samples;
+    const names = [buttons.primary, buttons.plain, buttons.link, words.connection.retry];
+    const found = await Promise.all(names.map((name) => screen.findByRole('button', { name })));
+    expect(found.map((button) => button.getAttribute('data-variant'))).toEqual([
+      'filled',
+      'default',
+      'link',
+      'default',
+    ]);
+  });
+});

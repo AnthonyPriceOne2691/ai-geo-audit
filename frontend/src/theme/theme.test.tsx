@@ -6,9 +6,11 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  ActionIcon,
   Button,
   Card,
   Checkbox,
+  CloseButton,
   Container,
   DEFAULT_THEME,
   Paper,
@@ -26,9 +28,10 @@ import { screen } from '@testing-library/react';
 import type { CSSProperties, ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { contrast, inGamut } from '../test/contrast';
+import { contrast, contrastOf, inGamut, over, srgb } from '../test/contrast';
 import { renderWithProviders } from '../test/render';
 
+import classes from './button.module.css';
 import { cssVariablesResolver, neutralStepsResolver, theme, variantColorResolver } from './theme';
 import { SCHEMES, cssVar, parseBlocks, schemeColors, type Scheme } from './tokens';
 
@@ -477,12 +480,38 @@ describe('меньше движения', () => {
 });
 
 describe('числа темы', () => {
-  it('F15: движение токенами — 120, 180 и 260 мс и одна кривая cubic-bezier(.2, .8, .2, 1)', () => {
+  // F15 с чтением F50 (Ч1.4г): переходы — 120, 180 и 260 мс, у кнопок свои длительности; кривая
+  // переходов одна, вторая — пружина, только у отпускания кнопки (button.test.tsx, F42).
+  it('F15, F50: движение токенами — 120, 180 и 260 мс, у кнопок 70, 420, 600 и 650 мс; две кривые', () => {
     const values = Object.values(root);
     const durations = values.filter((value) => /^\d+m?s$/.test(value));
-    expect(durations.sort()).toEqual(['120ms', '180ms', '260ms']);
+    expect(new Set(durations)).toEqual(
+      new Set(['120ms', '180ms', '260ms', '70ms', '420ms', '600ms', '650ms']),
+    );
+    expect(durations).toHaveLength(7);
     const curves = values.filter((value) => value.startsWith('cubic-bezier('));
-    expect(curves.map(byValue)).toEqual([byValue('cubic-bezier(.2, .8, .2, 1)')]);
+    expect(curves.map(byValue).sort()).toEqual(
+      [byValue('cubic-bezier(.2, .8, .2, 1)'), byValue('cubic-bezier(.3, 1.5, .5, 1)')].sort(),
+    );
+    expect(byValue(root['--audit-motion-spring'] ?? '')).toBe(
+      byValue('cubic-bezier(.3, 1.5, .5, 1)'),
+    );
+  });
+
+  it('F50: силы света и блика — числами в :root по схемам, белый — один токен; блоки схем не тронуты', () => {
+    const forces = [
+      '--audit-top-light-light',
+      '--audit-top-light-dark',
+      '--audit-glare-light',
+      '--audit-glare-dark',
+    ].map((name) => root[name]);
+    expect(forces).toEqual(['0.18', '0.18', '0.38', '0.38']);
+    expect(root['--audit-white']).toBe('oklch(100% 0 0)');
+    for (const scheme of SCHEMES) {
+      expect(Object.keys(colors[scheme]).filter((role) => /white|light|glare/i.test(role))).toEqual(
+        [],
+      );
+    }
   });
 
   it('F15: скругления — карточка 16 px, кнопка, поле и метка 10 px; тема — токенами', () => {
@@ -600,5 +629,173 @@ describe('правила интерфейса', () => {
     expect(numbers.map(byValue)).toEqual(
       expect.arrayContaining(['120ms', '180ms', '260ms', byValue('cubic-bezier(.2, .8, .2, 1)')]),
     );
+  });
+});
+
+describe('кнопки темой', () => {
+  it('F40: сдвига нажатия Mantine нет во всей теме — класс нажатия снят', () => {
+    expect(theme.activeClassName).toBe('');
+    renderWithProviders(
+      <>
+        <Button>Обычная</Button>
+        <ActionIcon aria-label="Значок">+</ActionIcon>
+        <CloseButton aria-label="Закрыть" />
+      </>,
+    );
+    const pressed = ['Обычная', 'Значок', 'Закрыть']
+      .map((name) => screen.getByRole('button', { name }))
+      .filter((element) => element.classList.contains('mantine-active'));
+    expect(pressed).toEqual([]);
+  });
+
+  it('F40: по умолчанию — обычная, главная — только явно, кнопка-ссылка — свой вид; стили — темой', () => {
+    renderWithProviders(
+      <>
+        <Button>Обычная</Button>
+        <Button variant="filled">Главная</Button>
+        <Button variant="link">Ссылка</Button>
+      </>,
+    );
+    const buttons = ['Обычная', 'Главная', 'Ссылка'].map((name) =>
+      screen.getByRole('button', { name }),
+    );
+    expect(buttons.map((button) => button.getAttribute('data-variant'))).toEqual([
+      'default',
+      'filled',
+      'link',
+    ]);
+    // Имя класса стилей кнопок — из модуля: нет его — красное, а не пустая проверка.
+    for (const button of buttons) expect(button).toHaveClass(classes.root ?? 'нет класса root');
+  });
+
+  it('F40: кнопка-ссылка — без подложки и кромки, подпись цвета действия; и под курсором тоже', () => {
+    const link = variantColorResolver({ color: P, theme: merged, variant: 'link' });
+    expect(link).toEqual({
+      background: 'transparent',
+      hover: 'transparent',
+      color: cssVar('accent'),
+      hoverColor: cssVar('accent'),
+      border: 'transparent',
+    });
+  });
+
+  it('F45: размеров compact-* тема не даёт — высота, поля и кегль как у обычного той же буквы', () => {
+    renderWithProviders(<Button size="compact-xs">Узкая</Button>);
+    const style = screen.getByRole('button', { name: 'Узкая' }).style;
+    const sizes = ['--button-height', '--button-padding-x', '--button-fz'];
+    expect(sizes.map((name) => style.getPropertyValue(name))).toEqual([
+      'var(--button-height-xs)',
+      'var(--button-padding-x-xs)',
+      'var(--mantine-font-size-xs)',
+    ]);
+  });
+});
+
+// F45: подпись главной у верха букв, в каждом размере темы. Высота и кегль — Mantine 8.3.18
+// (`--button-height-*`, `--mantine-font-size-*`); верх букв — середина подписи минус 0,464 кегля
+// (замер пробы на образце sm 19.11). Полоса блика и рамка верхнего света — из стилей кнопок, силы —
+// из токенов: порча любого из них доходит до расчёта.
+const BUTTON_CSS = parseBlocks(readFileSync(join(dirname(TOKENS), 'button.module.css'), 'utf8'));
+const SIZES: readonly (readonly [string, number, number])[] = [
+  ['xs', 30, 12],
+  ['sm', 36, 14],
+  ['md', 42, 16],
+  ['lg', 50, 18],
+  ['xl', 60, 20],
+];
+const LETTER_TOP = 0.464;
+// Подписанные числа F45, светлая схема, xs–xl.
+const SIGNED_REST = [4.551, 4.571, 4.585, 4.616, 4.652];
+const SIGNED_WAVE = [3.252, 3.263, 3.272, 3.289, 3.31];
+
+/** Доля из стоп-точки градиента: «28%» → 0,28; не нашлось — NaN, и расчёт краснеет. */
+function stop(value: string | undefined, pattern: RegExp): number {
+  const found = pattern.exec(value ?? '');
+  return found ? Number(found[1]) / 100 : Number.NaN;
+}
+
+const glareRule = BUTTON_CSS.get(".root[data-variant='filled']::after") ?? {};
+const lightRule = BUTTON_CSS.get(".root[data-variant='filled'] .inner::before") ?? {};
+const BAND = stop(glareRule['mask-image'], /(\d+(?:\.\d+)?)%\s*,\s*transparent/);
+const LIGHT_SPAN = stop(lightRule['background-image'], /transparent\s+(\d+(?:\.\d+)?)%/);
+
+/** Подпись главной размера: верх букв, край полосы блика, контраст в покое и под волной. Слои
+ *  снизу вверх: заливка, верхний свет, волна, подпись; кромка — 1 px. */
+function primaryLabel(scheme: Scheme, height: number, font: number) {
+  const inner = height - 2;
+  const letters = height / 2 - LETTER_TOP * font;
+  const edge = 1 + BAND * inner;
+  const force = Number(root[`--audit-top-light-${scheme}`]);
+  const light = force * Math.max(0, 1 - (letters - 1) / (LIGHT_SPAN * inner));
+  const fill = over(srgb(colors[scheme].primary ?? ''), srgb(root['--audit-white'] ?? ''), light);
+  const label = srgb(colors[scheme].onPrimary ?? '');
+  const wave = over(fill, label, Number(root['--audit-ripple-strength']));
+  return { gap: letters - edge, rest: contrastOf(label, fill), wave: contrastOf(label, wave) };
+}
+
+const round = (value: number, digits: number): number => Number(value.toFixed(digits));
+
+/** Слои расчёта на месте — полоса блика 28 %, рамка света 60 %, белый токеном: без них расчёт
+ *  краснеет на ожидании, а не броском разбора цвета. */
+function expectLayers(): void {
+  expect({ band: BAND, span: LIGHT_SPAN, white: root['--audit-white'] }).toEqual({
+    band: 0.28,
+    span: 0.6,
+    white: 'oklch(100% 0 0)',
+  });
+}
+
+describe('контраст подписи кнопок', () => {
+  it('F45: полоса блика выше букв в каждом размере xs–xl — запас 0,59 … 3,48 px', () => {
+    expectLayers();
+    const gaps = SIZES.map(([size, height, font]) => [
+      size,
+      round(primaryLabel('light', height, font).gap, 2),
+    ]);
+    expect(gaps).toEqual([
+      ['xs', 0.59],
+      ['sm', 0.98],
+      ['md', 1.38],
+      ['lg', 2.21],
+      ['xl', 3.48],
+    ]);
+  });
+
+  it('F45: подпись главной в покое и под бликом — у верха букв не ниже 4,5 : 1, светлая', () => {
+    expectLayers();
+    const rest = SIZES.map(([, height, font]) => primaryLabel('light', height, font).rest);
+    expect(rest.map((value) => round(value, 3))).toEqual(SIGNED_REST);
+    expect(rest.filter((value) => value < 4.5)).toEqual([]);
+  });
+
+  it('F45: подпись главной под волной — не ниже 3 : 1, светлая', () => {
+    expectLayers();
+    const wave = SIZES.map(([, height, font]) => primaryLabel('light', height, font).wave);
+    expect(wave.map((value) => round(value, 3))).toEqual(SIGNED_WAVE);
+    expect(wave.filter((value) => value < 3)).toEqual([]);
+  });
+
+  it('F45: тёмная схема — в покое 10,0–10,1, под волной 6,74–6,79', () => {
+    expectLayers();
+    const dark = SIZES.map(([, height, font]) => primaryLabel('dark', height, font));
+    for (const { rest, wave } of dark) {
+      expect(rest).toBeGreaterThanOrEqual(10);
+      expect(rest).toBeLessThan(10.1);
+      expect(wave).toBeGreaterThanOrEqual(6.73);
+      expect(wave).toBeLessThan(6.8);
+    }
+  });
+
+  it.each(SCHEMES)('F45: схема %s — подпись обычной и кнопки-ссылки не ниже 4,5 : 1', (scheme) => {
+    const c = colors[scheme];
+    const pairs: readonly (readonly [string | undefined, string | undefined])[] = [
+      [c.ink, c.surface],
+      [c.ink, c.tint],
+      [c.accent, c.bg],
+      [c.accent, c.surface],
+      [c.accent, c.tint],
+    ];
+    const low = pairs.filter(([text, fill]) => contrast(text ?? '', fill ?? '') < 4.5);
+    expect(low).toEqual([]);
   });
 });

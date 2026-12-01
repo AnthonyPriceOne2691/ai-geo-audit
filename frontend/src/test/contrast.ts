@@ -45,3 +45,31 @@ export function contrast(one: string, two: string): number {
   const [x, y] = [luminance(one), luminance(two)];
   return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
 }
+
+// Слои кнопки (F45): браузер смешивает полупрозрачный слой с подложкой в каналах sRGB, а не в
+// линейных. Поэтому смесь считается в sRGB, а яркость — уже из смеси.
+const encode = (channel: number): number =>
+  channel <= 0.0031308 ? 12.92 * channel : 1.055 * channel ** (1 / 2.4) - 0.055;
+const decode = (channel: number): number =>
+  channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+
+/** Каналы sRGB цвета OKLCH, 0…1; за краем охвата — по краю. */
+export function srgb(color: string): Rgb {
+  const [r, g, b] = linearRgb(color);
+  const put = (channel: number): number => encode(Math.min(1, Math.max(0, channel)));
+  return [put(r), put(g), put(b)];
+}
+
+/** Слой `top` силой `alpha` поверх `base` — так его кладёт браузер. */
+export function over(base: Rgb, top: Rgb, alpha: number): Rgb {
+  const mix = (at: 0 | 1 | 2): number => base[at] * (1 - alpha) + top[at] * alpha;
+  return [mix(0), mix(1), mix(2)];
+}
+
+/** Контраст пары смешанных цветов sRGB — та же формула WCAG. */
+export function contrastOf(one: Rgb, two: Rgb): number {
+  const bright = ([r, g, b]: Rgb): number =>
+    0.2126 * decode(r) + 0.7152 * decode(g) + 0.0722 * decode(b);
+  const [x, y] = [bright(one), bright(two)];
+  return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
+}
