@@ -358,6 +358,15 @@ DUMP_REFUSED = (
     'pg_dump: error: connection to server on socket "/var/run/postgresql/.s.PGSQL.5432" failed: '
     'FATAL:  database "nosuchdb" does not exist\n'
 )
+#: Чтение копии целиком `pg_restore -f /dev/null` со входом из файла (проба 2026-12-01T08:52:58Z,
+#: postgres 16.15): целый архив — код 0, вывода нет; обрезок (60 %, 95 %, 99 %, минус 1 байт) —
+#: код 1 и одна строка. `pg_dump --lock-wait-timeout=10s` при чужом замке (08:53:33Z) — код 1
+#: через 10 с, две строки, файл пуст.
+RESTORE_TRUNCATED = "pg_restore: error: could not read from input file: end of file\n"
+DUMP_LOCKED = (
+    "pg_dump: error: query failed: ERROR:  canceling statement due to statement timeout\n"
+    "pg_dump: detail: Query was: LOCK TABLE public.t IN ACCESS SHARE MODE\n"
+)
 #: Ревизия — `psql -X -At` через сокет db (П2, 14:29:38Z): строка и перевод строки; таблицы
 #: ревизий нет — код 1 и три строки stderr (П2, 14:30:13Z, имя таблицы в пробе выдуманное).
 REVISION = "0003\n"

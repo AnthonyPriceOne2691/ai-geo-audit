@@ -715,3 +715,36 @@ def test_runner_streams_binary_output_into_the_descriptor(tmp_path: Path) -> Non
         os.close(fd)
     assert result == (0, "", "")
     assert target.read_bytes() == data
+
+
+def test_runner_feeds_a_file_descriptor_as_the_command_input(tmp_path: Path) -> None:
+    """6в-2а, сверх плана (по разведке 01.12): вход команды — и дескриптор своего файла (копия
+    читается целиком): команда получает все байты файла."""
+    data = bytes(range(256)) * 4096
+    source = tmp_path / "copy.bin"
+    source.write_bytes(data)
+    code = "import sys, hashlib; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())"
+    fd = os.open(source, os.O_RDONLY)
+    try:
+        result = tool.Runner().run([sys.executable, "-I", "-c", code], stdin=fd)
+    finally:
+        os.close(fd)
+    assert (result.code, result.out.strip()) == (0, hashlib.sha256(data).hexdigest())
+
+
+def test_reader_gives_only_own_regular_files(ctx, tmp_path: Path) -> None:
+    """6в-2а, сверх плана: файл на вход команды — только свой обычный и не по ссылке, как у
+    `head`; после — дескриптор закрыт."""
+    own = ctx.paths.backups / "x.dump"
+    own.parent.mkdir(parents=True)
+    own.write_bytes(b"PGDMP")
+    with ctx.files.reader(own) as fd:
+        assert os.read(fd, 5) == b"PGDMP"
+    with pytest.raises(OSError):
+        os.fstat(fd)
+    foreign = tmp_path / "srv" / "nb.dump"
+    foreign.write_bytes(b"x")
+    (ctx.paths.backups / "link.dump").symlink_to(foreign)
+    for path, why in ((foreign, "вне своих корней"), (ctx.paths.backups / "link.dump", "ссылка")):
+        with pytest.raises(Refused, match=why), ctx.files.reader(path):
+            pass

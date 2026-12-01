@@ -22,6 +22,7 @@ import pytest
 from deploy_fakes import (
     DUMP_SH,
     IN_DB,
+    RESTORE_SH,
     ROLES_SH,
     ROOT,
     START_DB,
@@ -148,6 +149,7 @@ def test_a188_temp_file_600_from_creation_renamed_after_code_0(ctx: Any) -> None
         pytest.param((0, b"not a dump\n", ""), "начало файла — не PGDMP", id="not-pgdmp"),
         pytest.param((-9, rec.DUMP, ""), "pg_dump — код -9 — запустить руками", id="signal"),
         pytest.param((2, b"", ""), "pg_dump — код 2 — запустить руками", id="two"),
+        pytest.param((1, b"", rec.DUMP_LOCKED), "pg_dump — код 1 — запустить руками", id="locked"),
         pytest.param(
             tool.TimedOutError("docker compose: не уложилась в 300 с — повторить позже"),
             "docker compose: не уложилась в 300 с — повторить позже",
@@ -807,3 +809,50 @@ def test_inspect_format_asks_for_the_fields_the_records_carry() -> None:
     asked = re.findall(r'"(\w+)":\{\{json', tool.INSPECT_FORMAT)
     record = json.loads(rec.inspect_line("ai-geo-audit-api-1", "ai-geo-audit", image="x"))
     assert asked == list(record) and "image" in asked
+
+
+RESTORE = (*IN_DB, RESTORE_SH)
+
+
+def test_a188_copy_read_whole_before_the_rename(ctx: Any) -> None:
+    """A188, первая строка, сверх плана (решение ведущей 2026-12-01, по разведке 01.12): после кода
+    0 и `PGDMP` копия читается целиком — `pg_restore -f /dev/null` в контейнере db, на входе —
+    файл копии байт в байт; предел 300 с, образы окружением; `pg_dump` ждёт чужой замок не дольше
+    10 с."""
+    code, _log = up(ctx, *GOOD)
+    assert code == 0
+    assert calls_of(ctx, *RESTORE) == [((*head(ctx), *RESTORE), IMAGES, 300.0)]
+    assert ctx.runner.restored == [rec.DUMP]
+    assert "--lock-wait-timeout=10s" in DUMP_SH
+    calls = [argv for argv, _env in ctx.runner.calls]
+    assert calls.index((*head(ctx), *DUMP)) < calls.index((*head(ctx), *RESTORE))
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param((1, "", rec.RESTORE_TRUNCATED), id="truncated"),
+        pytest.param((-9, "", ""), id="signal"),
+        pytest.param((2, "", ""), id="two"),
+    ],
+)
+def test_a188_copy_not_readable_is_a_refusal_before_the_raise(ctx: Any, answer: Any) -> None:
+    """A188, первая строка, сверх плана: копия не читается целиком — отказ «копия не читается» до
+    подъёма, текста ответа в нём нет; каталог копии снят, переименования не было."""
+    ctx.runner.restore = answer
+    said = refusal(ctx, *GOOD, machine=True, allow=STARTS)
+    assert said == f"копия не читается: pg_restore — код {answer[0]} — запустить руками"
+    assert listed(copies(ctx)) == []
+    assert [op for op in ctx.files.ops if op[0] == "rename"] == []
+    assert calls_of(ctx, *UP_BASE) == []
+
+
+def test_a188_copy_read_time_limit_is_named_as_reading(ctx: Any) -> None:
+    """A188, первая строка, сверх плана: чтение копии упёрлось в предел — отказ «копия не
+    читается» с причиной исполнителя, каталог копии снят."""
+    ctx.runner.restore = tool.TimedOutError(
+        "docker compose: не уложилась в 300 с — повторить позже"
+    )
+    said = refusal(ctx, *GOOD, machine=True, allow=STARTS)
+    assert said == "копия не читается: docker compose: не уложилась в 300 с — повторить позже"
+    assert listed(copies(ctx)) == []

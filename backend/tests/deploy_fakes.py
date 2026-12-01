@@ -76,7 +76,8 @@ GIT_READS = {
 ONE_OFF = "ai-geo-audit-up-"
 #: Команды `up` внутри контейнера db (6в-2а, срез 1): копия и ревизия — суперпользователь образа
 #: и база из его окружения, через сокет.
-DUMP_SH = 'exec pg_dump -Fc -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+DUMP_SH = 'exec pg_dump -Fc --lock-wait-timeout=10s -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+RESTORE_SH = "exec pg_restore -f /dev/null"
 REVISION_SH = (
     'exec psql -X -At -U "$POSTGRES_USER" -d "$POSTGRES_DB" '
     '-c "SELECT version_num FROM alembic_version"'
@@ -130,7 +131,8 @@ def answer_key(argv: tuple[str, ...]) -> str | None:
     config = ("config", "--no-interpolate", "--format", "json")
     ours = argv[:4] == ("docker", "compose", "--project-name", "ai-geo-audit")
     if ours and argv[-6:-1] == IN_DB:
-        return {DUMP_SH: "pg_dump", REVISION_SH: "revision", ROLES_SH: "roles"}.get(argv[-1])
+        keys = {DUMP_SH: "pg_dump", RESTORE_SH: "pg_restore", REVISION_SH: "revision"}
+        return (keys | {ROLES_SH: "roles"}).get(argv[-1])
     if ours and argv[-5:] == START_DB:
         return "compose start db"
     if ours and argv[-8:] == UP_BASE:
@@ -194,9 +196,12 @@ class FakeRunner:
         #: в момент команды.
         self.dump: tuple[int, bytes, str] | BaseException = (0, rec.DUMP, "")
         self.stream_modes: list[int] = []
+        #: Чтение копии целиком — (код, stdout, stderr) или отказ исполнителя; что прочитано.
+        self.restore: tuple[int, str, str] | BaseException = (0, "", "")
+        self.restored: list[bytes] = []
         #: Сети, к которым подключено чужое: `docker network rm` их не снимает.
         self.attached: set[str] = set()
-        self.stdins: list[bytes | None] = []
+        self.stdins: list[bytes | int | None] = []
         self.timeouts: list[float] = []
         #: `docker pull` по ссылке — (код, stderr) или отказ исполнителя; ссылки нет — удачен.
         #: `docker image inspect` по ссылке — (код, вывод); ссылки нет — образа на машине нет.
@@ -255,6 +260,8 @@ class FakeRunner:
             return tool.Result(int(bool(lost)), out, err)
         if answer_key(argv) == "pg_dump":
             return self.stream(stdout)
+        if answer_key(argv) == "pg_restore":
+            return self.read_whole(stdin)
         return self.machine(argv)
 
     def stream(self, fd: int | None) -> Any:
@@ -267,6 +274,18 @@ class FakeRunner:
         code, data, err = self.dump
         os.write(fd, data)
         return tool.Result(code, "", err)
+
+    def read_whole(self, fd: Any) -> Any:
+        """`pg_restore -f /dev/null` со входом из файла копии: прочитанное — в `restored`."""
+        if not isinstance(fd, int):
+            raise AssertionError("pg_restore без файла на входе: копию читать целиком из файла")
+        chunks: list[bytes] = []
+        while chunk := os.read(fd, 1 << 16):
+            chunks.append(chunk)
+        self.restored.append(b"".join(chunks))
+        if isinstance(self.restore, BaseException):
+            raise self.restore
+        return tool.Result(*self.restore)
 
     def machine(self, argv: tuple[str, ...]) -> Any:
         """Команды машины `deploy.py check` и `up`: ответ по ключу, сети и тома — по своим
