@@ -87,7 +87,11 @@ class TimedOutError(RefusedError):
 
 class LeftoverError(RefusedError):
     """Шаг оставил след на машине — «стек и файл сервера не тронуты» сказать нельзя (решение
-    ведущей 2026-11-30)."""
+    ведущей 2026-11-30); `container` — свой разовый контейнер, если след — он."""
+
+    def __init__(self, text: str, container: str = "") -> None:
+        super().__init__(text)
+        self.container = container
 
 
 def utc_stamp() -> str:
@@ -1357,13 +1361,28 @@ def one_off(
 ) -> Result:
     """Разовый контейнер `up` по имени `name` с нашей приставкой: не уложился в предел, не
     запустился или оборван (Ctrl-C) — `docker rm -f` по имени, затем то же: имя у повтора `up`
-    свободно (приёмка третьей к срезу 3)."""
+    свободно (приёмка третьей к срезу 3). Не снят — отказ со следом, без «не тронуты»; обрыв
+    уходит как есть: следующий `up` упрётся в имя — известный предел (решение ведущей
+    2026-12-01)."""
     try:
         return ctx.runner.run(argv, timeout=timeout, env=env, stdin=data)
-    except BaseException:
-        with contextlib.suppress(RefusedError):
-            ctx.runner.run(("docker", "rm", "-f", name))
+    except RefusedError as exc:  # предел или не запустилась
+        if left := left_behind(ctx, name):
+            raise LeftoverError(f"{exc}; {left}", name) from None
         raise
+    except BaseException:
+        left_behind(ctx, name)
+        raise
+
+
+def left_behind(ctx: Context, name: str) -> str:
+    """`docker rm -f` по имени: снят — пусто, иначе — что не снято и как снять. У `-f` имени,
+    которого нет, — код 0 без вывода (проба 2026-12-01T11:08:47Z, docker 29.9.3): код не 0 или
+    отказ самого снятия — контейнер мог остаться."""
+    with contextlib.suppress(RefusedError):
+        if ctx.runner.run(("docker", "rm", "-f", name)).code == 0:
+            return ""
+    return f"контейнер {name} не снят — docker rm -f {name}"
 
 
 def prod_rules(ctx: Context, image: str, config: str) -> str:
@@ -1427,7 +1446,8 @@ def project_networks(ctx: Context) -> set[str]:
 def start_and_tidy(ctx: Context, rep: Report, refs: Sequence[str]) -> None:
     """Разовый старт, затем снятие сетей проекта, что он завёл (до этого `up` их не было), — и на
     отказе, и на успехе: `compose run` флага сети не знает (decisions). Сначала разовые
-    контейнеры, потом сети. Сеть не снялась или не сверена — отказ без «не тронуты»."""
+    контейнеры, потом сети. Сеть не снялась или не сверена — отказ без «не тронуты»; не снят свой
+    разовый — отказ называет его и порядок, а не «чужое» (приёмка третьей к `cff4610`)."""
     before = project_networks(ctx)
     failure: RefusedError | None = None
     try:
@@ -1442,6 +1462,8 @@ def start_and_tidy(ctx: Context, rep: Report, refs: Sequence[str]) -> None:
     if left:
         then = f"; до того — {failure}" if failure else ""
         fix = "к ним подключено чужое, снять руками"
+        if isinstance(failure, LeftoverError):  # не снят свой разовый — сеть держит он
+            fix = f"не снят свой контейнер: docker rm -f {failure.container}, затем сеть"
         raise LeftoverError(f"сети проекта не снялись: {', '.join(left)} — {fix}{then}")
     if failure:
         raise failure
@@ -1722,15 +1744,13 @@ def raise_stack(
     except TimedOutError:
         why = f"разовый migrate не уложился в {MIGRATE_TIMEOUT:g} с — контейнер снят"
         raise RefusedError(f"{why}; {MIGRATE_LOG}") from None
-    except RefusedError as exc:  # не запустилась — шаг назван, как у копии
+    except RefusedError as exc:  # не запустилась или не снята — шаг назван, как у копии
         raise RefusedError(f"разовый migrate: {exc}") from None
-    if ran.code < 0:  # сигнал: разовый контейнер мог остаться
-        with contextlib.suppress(RefusedError):
-            ctx.runner.run(("docker", "rm", "-f", MIGRATE_NAME))
+    left = left_behind(ctx, MIGRATE_NAME) if ran.code < 0 else ""  # сигнал: мог остаться
     if ran.code:
         copy = "копия на месте" if copied else "копии нет — первый выкат"
-        why = f"разовый migrate: код {ran.code} — {api_kept(ctx)}, {copy}"
-        raise RefusedError(f"{why}; {MIGRATE_LOG}")
+        why = f"разовый migrate: код {ran.code} — {api_kept(ctx)}, {copy}; {MIGRATE_LOG}"
+        raise RefusedError(f"{why}; {left}" if left else why)
     done.append("разовый migrate")
     rep.line("разовый migrate: код 0")
     done.append("подъём стека")

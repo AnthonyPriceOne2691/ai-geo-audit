@@ -5,4 +5,4 @@
 # Вне обоих списков (в т.ч. любой новый файл) — hard 500/1000.
 [baseline]
 [exemption]
-1885:deploy/deploy.py
+1913:deploy/deploy.py
