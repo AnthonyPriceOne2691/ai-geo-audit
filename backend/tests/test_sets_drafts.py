@@ -96,12 +96,19 @@ async def arrange(setup: str, name: str = NAME) -> tuple[int, dict[int, int]]:
     return set_id, v
 
 
+#: Функции записи по имени — ссылкой, что раскрывается при вызове: нет функции — краснеет тест, а не
+#: сбор файла; гейт мёртвого кода видит вызов по имени.
+OPS: dict[str, Callable[[], Callable[..., Awaitable[writes.Outcome]]]] = {
+    "save_draft": lambda: drafts.save_draft,
+    "discard_draft": lambda: drafts.discard_draft,
+    "publish": lambda: publication.publish,
+}
+
+
 def act(op: str, set_id: int, expected: Sign, **kw: Any) -> Work:
-    """Функция записи `op` набора `set_id` со знаком `expected` — берётся при вызове: нет функции
-    — краснеет тест, а не сбор файла; `save_draft` без `codes` — состав `91`."""
+    """Функция записи `op` набора `set_id` со знаком `expected`; `save_draft` без `codes` — `91`."""
     kw = {"codes": ["91"]} | kw if op == "save_draft" else kw
-    module = publication if op == "publish" else drafts
-    return lambda session: getattr(module, op)(session, set_id, expected=expected, **kw)
+    return lambda session: OPS[op]()(session, set_id, expected=expected, **kw)
 
 
 def version(number: int, saves: int, status: str, models: str, *codes: str) -> tuple[Any, ...]:
