@@ -44,3 +44,10 @@ def test_a185_memo_owner_names_roots_and_floors_are_the_script_ones() -> None:
     assert f"| `{paths.master_key}` | uid {tool.API_UID} | 400 |" in text
     floors = (tool.MEMORY_FLOOR, tool.DISK_FLOOR)
     assert all(f"не меньше {floor} ГБ" in text for floor in floors)
+
+
+def test_memo_names_what_up_does_and_its_end_line() -> None:
+    """6в-2а, срез 3: памятка говорит, что делает `up` этой версии, и строку его конца дословно."""
+    text = " ".join(MEMO.read_text(encoding="utf-8").split())
+    assert "стек поднят; сверки в этой версии нет — 6в-3" in text
+    assert "стек не поднимает" not in text

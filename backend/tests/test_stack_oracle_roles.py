@@ -337,8 +337,9 @@ def test_a85_service_rights_step_stops_when_the_table_is_not_made(
 
 
 RERUN = ("exec", "-T", "db", "sh", "-c")
-RERUN_TEXT = 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
-RERUN_TEXT += " -f /docker-entrypoint-initdb.d/roles.sql"
+RERUN_TEXT = 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f -'
+#: Повтор — скрипт копии на входе, как у выката (6в-2а, проба 9).
+RERUN_IN = SCRIPT_TEXT.encode()
 REFUSED = json.dumps({"connect": "28P01"})
 LOGINS = {"api:login": answer("audit_app", "ok"), "migrate:login": answer("audit_migrate", "ok")}
 SNAP = ["роль audit_app login=true", "право базы =Tc/audit_migrate"]
@@ -358,14 +359,14 @@ def test_a170_script_rerun_keeps_the_snapshot_and_both_roles_log_in(
     monkeypatch: pytest.MonkeyPatch, run: SimpleNamespace
 ) -> None:
     """A170, первая строка: скрипт ролей второй раз — `exec -T db sh -c` с командой выката для
-    поднятого тома, код 0; снимок суперпользователем до и после равен; обе роли входят своими
-    адресами. Итог — строкой целиком."""
+    поднятого тома — скрипт копии на входе, код 0; снимок суперпользователем до и после равен;
+    обе роли входят своими адресами. Итог — строкой целиком."""
     fake = stack(monkeypatch, LOGINS, {roles.SNAPSHOT: SNAP})
     done = roles.step_rerun(run)
     assert done == "скрипт ролей второй раз — код 0; снимок равен, строк 2; обе роли входят"
     assert fake.calls == [
         (DB, roles.SNAPSHOT.encode()),
-        ((*RERUN, RERUN_TEXT), None),
+        ((*RERUN, RERUN_TEXT), RERUN_IN),
         (DB, roles.SNAPSHOT.encode()),
         ((*API, "login"), PROBE_TEXT),
         ((*MIGRATE, "login"), PROBE_TEXT),
@@ -424,10 +425,10 @@ def test_a170_new_service_password_refuses_the_old_address_and_comes_back(
     new = changed_password(fake)
     assert len(new) >= 12 and new != APP_VALUE
     assert fake.calls == [
-        (("exec", "-T", "-e", "POSTGRES_APP_PASSWORD", "db", "sh", "-c", RERUN_TEXT), None),
+        (("exec", "-T", "-e", "POSTGRES_APP_PASSWORD", "db", "sh", "-c", RERUN_TEXT), RERUN_IN),
         ((*API, "login"), PROBE_TEXT),
         (("exec", "-T", "-e", "DATABASE_URL", "api", "python", "-", "login"), PROBE_TEXT),
-        ((*RERUN, RERUN_TEXT), None),
+        ((*RERUN, RERUN_TEXT), RERUN_IN),
         ((*API, "login"), PROBE_TEXT),
     ]
     assert fake.extras[2] == {"DATABASE_URL": f"postgresql+asyncpg://audit_app:{new}@db:5432/audit"}
@@ -479,7 +480,7 @@ def test_a170_new_password_step_returns_the_old_password_after_a_failed_probe(
     возвращён запуском скрипта: вход api не остаётся отнятым."""
     fake = stack(monkeypatch, {"api:login": [REFUSED, FAILED]})
     assert red(roles.step_new_password, run) == "проба login в api — код 1: Traceback | boom"
-    assert fake.calls[-1] == ((*RERUN, RERUN_TEXT), None)
+    assert fake.calls[-1] == ((*RERUN, RERUN_TEXT), RERUN_IN)
 
 
 def test_a170_new_password_step_returns_the_old_password_when_the_change_fails(
@@ -491,7 +492,7 @@ def test_a170_new_password_step_returns_the_old_password_when_the_change_fails(
     late = "docker compose exec не уложился в 120 с"
     fake = stack(monkeypatch, {"api:login": REFUSED}, codes=(late, 0))
     assert red(roles.step_new_password, run) == late
-    assert fake.calls[-1] == ((*RERUN, RERUN_TEXT), None)
+    assert fake.calls[-1] == ((*RERUN, RERUN_TEXT), RERUN_IN)
 
 
 LEGACY_PROBES = {
@@ -519,7 +520,7 @@ def test_a170_legacy_table_goes_to_the_migrate_role(
     )
     assert fake.calls == [
         (DB, roles.LEGACY.encode()),
-        ((*RERUN, RERUN_TEXT), None),
+        ((*RERUN, RERUN_TEXT), RERUN_IN),
         (DB, roles.LEGACY_OWNERS.encode()),
         ((*API, "legacy"), PROBE_TEXT),
         ((*MIGRATE, "legacy-drop"), PROBE_TEXT),
@@ -628,7 +629,7 @@ def test_a170_extra_grants_are_revoked_by_the_script(
     assert fake.calls == [
         ((*MIGRATE, "extra-make"), PROBE_TEXT),
         (DB, roles.EXTRA_GRANTS.encode()),
-        ((*RERUN, RERUN_TEXT), None),
+        ((*RERUN, RERUN_TEXT), RERUN_IN),
         ((*API, "extra-truncate"), PROBE_TEXT),
         (DB, roles.EXTRA_CHECK.encode()),
         ((*MIGRATE, "extra-drop"), PROBE_TEXT),
@@ -707,7 +708,7 @@ def test_a380_passed_extra_is_revoked_and_the_grantor_is_dropped(
     )
     assert fake.calls == [
         (DB, roles.PASSED.encode()),
-        ((*RERUN, RERUN_TEXT), None),
+        ((*RERUN, RERUN_TEXT), RERUN_IN),
         (DB, roles.PASSED_CHECK.encode()),
         (DB, b"DROP ROLE oracle_grantor;\n"),
     ]

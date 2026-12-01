@@ -295,6 +295,46 @@ def test_a182_put_secret_refuses_and_touches_nothing(
     assert why in said(ctx)
 
 
+@pytest.mark.parametrize(
+    ("where", "why"),
+    [
+        pytest.param(
+            "incoming", "входящий файл не в UTF-8 — сохранить в UTF-8 и снова", id="incoming"
+        ),
+        pytest.param("server", "файл окружения не в UTF-8 — поправить руками", id="server"),
+    ],
+)
+def test_a182_put_secret_refuses_bytes_not_utf8_before_writing(
+    ctx: Any, where: str, why: str
+) -> None:
+    """A182, пункт 1 приёмки третьей к `4a85560` (через ведущую 2026-12-01): входящий или файл
+    сервера не в UTF-8 — отказ строгим чтением до записи: значение секрета не портится молча
+    заменой байтов, оба файла побайтно прежние."""
+    env_init(ctx)
+    path = incoming(ctx, OWNER_FILE)
+    spoiled = path if where == "incoming" else ctx.paths.env_file
+    spoiled.write_bytes(spoiled.read_bytes() + b"# \xff\xfe manual edit\n")
+    server, given = ctx.paths.env_file.read_bytes(), path.read_bytes()
+    assert put_secret(ctx, path) == 1
+    assert (ctx.paths.env_file.read_bytes(), path.read_bytes()) == (server, given)
+    assert why in said(ctx)
+
+
+def test_a182_put_secret_keeps_crlf_of_the_server_file(ctx: Any) -> None:
+    """A182, пункт 2 приёмки третьей: файл сервера с концами строк `\r\n` — меняются только строки
+    имён из входящего, их конец строки прежний; прочие строки — побайтно, голого `\n` нет."""
+    env_init(ctx)
+    crlf = ctx.paths.env_file.read_bytes().replace(b"\n", b"\r\n")
+    ctx.paths.env_file.write_bytes(crlf)
+    assert put_secret(ctx, incoming(ctx, OWNER_FILE)) == 0
+    after = ctx.paths.env_file.read_bytes()
+    old, new = crlf.split(b"\r\n"), after.split(b"\r\n")
+    assert len(new) == len(old)
+    changed = {line.split(b"=")[0] for line, was in zip(new, old, strict=True) if line != was}
+    assert changed == {b"ALERT_TELEGRAM_BOT_TOKEN", b"ALERT_TELEGRAM_CHAT_ID"}
+    assert b"\n" not in after.replace(b"\r\n", b"")
+
+
 def test_a182_put_secret_refuses_a_name_missing_in_the_server_file(ctx: Any) -> None:
     """A182, находка 2 третьей проверяющей: в файле сервера нет имени «задаёт владелец» (образец
     вырос после env-init) — отказ с именем; ни файл сервера, ни входящий не тронуты. Порча «без

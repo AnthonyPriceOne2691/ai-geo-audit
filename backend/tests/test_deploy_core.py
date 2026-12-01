@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import fcntl
 import hashlib
 import io
 import os
@@ -12,6 +13,7 @@ import pwd
 import re
 import shutil
 import signal
+import stat
 import sys
 import threading
 import time
@@ -188,6 +190,45 @@ def test_a186_a183_links_are_not_followed(ctx, tmp_path: Path, capsys) -> None:
     ctx.out = io.StringIO()
     assert tool.main(["last"], ctx) == 1
     assert "4242" not in ctx.out.getvalue() + "".join(capsys.readouterr())
+
+
+def test_a188_copy_file_functions_stay_in_own_roots(ctx, tmp_path: Path, monkeypatch) -> None:
+    """A186, A188: поток копии — новый свой файл сразу 600, второй раз тот же — отказ ОС; начало
+    файла — байтами; снятие своего каталога — файлы в нём и он сам, ссылка внутри снимается как
+    ссылка; вложенный каталог — отказ; чужой путь — отказ, чужое цело."""
+    where = ctx.paths.backups / "predeploy" / "c1"
+    where.mkdir(parents=True)
+    synced: list[int] = []
+    real_fsync = os.fsync
+    with monkeypatch.context() as patch:
+        patch.setattr(tool.os, "fsync", lambda fd: synced.append(fd) or real_fsync(fd))
+        with ctx.files.stream(where / ".db.dump.tmp") as fd:
+            assert stat.S_IMODE(os.fstat(fd).st_mode) == 0o600
+            os.write(fd, b"PGDMP\x00\xff")
+    assert synced == [fd]  # поток на диске до закрытия
+    assert ctx.files.head(where / ".db.dump.tmp", 5) == b"PGDMP"
+    with pytest.raises(FileExistsError), ctx.files.stream(where / ".db.dump.tmp"):
+        pass
+    foreign = tmp_path / "srv/nb-alpha"
+    foreign.mkdir()
+    (foreign / "x").write_text("чужое", encoding="utf-8")
+    for act in (
+        lambda: ctx.files.stream(foreign / "y").__enter__(),
+        lambda: ctx.files.remove_dir(foreign),
+        lambda: ctx.files.head(foreign / "x", 5),
+    ):
+        with pytest.raises(Refused, match="вне своих корней"):
+            act()
+    (where / "inner").mkdir()
+    with pytest.raises(Refused, match="c1: внутри каталог inner — разобрать руками"):
+        ctx.files.remove_dir(where)
+    assert sorted(p.name for p in where.iterdir()) == [".db.dump.tmp", "inner"]  # ничего не снято
+    (where / "inner").rmdir()
+    (where / "link").symlink_to(foreign / "x")
+    ctx.files.remove_dir(where)
+    assert not where.exists()
+    assert (foreign / "x").read_text(encoding="utf-8") == "чужое"
+    assert [op[0] for op in ctx.files.ops] == ["stream", "remove_dir"]
 
 
 def test_a186_temp_file_is_600_from_creation_and_crash_keeps_old_file(ctx, monkeypatch) -> None:
@@ -659,3 +700,73 @@ def test_runner_time_limit_kills_the_whole_group(tmp_path: Path) -> None:
     while time.monotonic() < deadline and alive(child):
         time.sleep(0.05)
     assert not alive(child)
+
+
+def test_runner_streams_binary_output_into_the_descriptor(tmp_path: Path) -> None:
+    """6в-2а, срез 1: двоичный вывод (копия базы) — потоком в дескриптор файла, байт в байт:
+    строкой с `errors="replace"` он портится (проба П4 2026-11-30: 101 знак U+FFFD); вывода
+    строкой нет."""
+    data = bytes(range(256)) * 4096
+    code = "import sys; sys.stdout.buffer.write(bytes(range(256)) * 4096)"
+    target = tmp_path / "copy.bin"
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        result = tool.Runner().run([sys.executable, "-I", "-c", code], stdout=fd)
+    finally:
+        os.close(fd)
+    assert result == (0, "", "")
+    assert target.read_bytes() == data
+
+
+def test_runner_feeds_a_file_descriptor_as_the_command_input(tmp_path: Path) -> None:
+    """6в-2а, сверх плана (по разведке 01.12): вход команды — и дескриптор своего файла (копия
+    читается целиком): команда получает все байты файла."""
+    data = bytes(range(256)) * 4096
+    source = tmp_path / "copy.bin"
+    source.write_bytes(data)
+    code = "import sys, hashlib; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())"
+    fd = os.open(source, os.O_RDONLY)
+    try:
+        result = tool.Runner().run([sys.executable, "-I", "-c", code], stdin=fd)
+    finally:
+        os.close(fd)
+    assert (result.code, result.out.strip()) == (0, hashlib.sha256(data).hexdigest())
+
+
+def test_reader_gives_only_own_regular_files(ctx, tmp_path: Path) -> None:
+    """6в-2а, сверх плана: файл на вход команды — только свой обычный и не по ссылке, как у
+    `head`; после — дескриптор закрыт."""
+    own = ctx.paths.backups / "x.dump"
+    own.parent.mkdir(parents=True)
+    own.write_bytes(b"PGDMP")
+    with ctx.files.reader(own) as fd:
+        assert os.read(fd, 5) == b"PGDMP"
+    with pytest.raises(OSError):
+        os.fstat(fd)
+    foreign = tmp_path / "srv" / "nb.dump"
+    foreign.write_bytes(b"x")
+    (ctx.paths.backups / "link.dump").symlink_to(foreign)
+    for path, why in ((foreign, "вне своих корней"), (ctx.paths.backups / "link.dump", "ссылка")):
+        with pytest.raises(Refused, match=why), ctx.files.reader(path):
+            pass
+
+
+def test_reader_opens_through_own_checks_read_only_and_always_closes(ctx) -> None:
+    """Мелочь 3 приёмки третьей к `4a85560`: `Files.reader` открывает своей проверкой обычного
+    файла — каталог отказом, а не дескриптором; только на чтение; дескриптор закрыт и тогда, когда
+    внутри — исключение."""
+    root = ctx.paths.backups
+    root.mkdir(parents=True)
+    (root / "dir.dump").mkdir()
+    with (
+        pytest.raises(Refused, match=r"dir\.dump — не обычный файл"),
+        ctx.files.reader(root / "dir.dump"),
+    ):
+        pass
+    own = root / "x.dump"
+    own.write_bytes(b"PGDMP")
+    with pytest.raises(RuntimeError, match="обрыв"), ctx.files.reader(own) as fd:
+        assert fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
+        raise RuntimeError("обрыв")
+    with pytest.raises(OSError):
+        os.fstat(fd)

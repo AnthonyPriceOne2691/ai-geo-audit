@@ -42,6 +42,7 @@ def inspect_line(
     started: str = "2026-11-18T09:12:09.152063244Z",
     memory: int = 0,
     ports: dict[str, list[dict[str, str]]] | None = None,
+    image: str = "",
 ) -> str:
     """Строка ответа `docker container inspect --format <INSPECT>` — форма раннера: без пробелов,
     у узлов-карт ключи по алфавиту; `health=None` — узла `Health` нет."""
@@ -57,7 +58,9 @@ def inspect_line(
     labels |= {"com.docker.compose.service": service}
     node = {"id": cid(name), "name": "/" + name, "labels": labels if project else {}}
     node |= {"state": dict(sorted(state.items())), "restarts": 0, "memory": memory}
-    return json.dumps(node | {"ports": ports or {}}, separators=(",", ":"))
+    # Образ — `{{json .Config.Image}}`: ссылка, по которой контейнер создан (проба
+    # 2026-12-01T08:44:34Z, docker 29.9.3: «alpine:latest»).
+    return json.dumps(node | {"ports": ports or {}, "image": image}, separators=(",", ":"))
 
 
 def vary(line: str, **changes: object) -> str:
@@ -98,9 +101,14 @@ def server_machine(
     return lines
 
 
+#: Образ api прежнего выката — выдуман по виду ссылки файла сервера.
+PRIOR_API = "ghcr.io/example-owner/ai-geo-audit-backend@sha256:" + "aa" * 32
+
+
 def ours() -> list[str]:
     """Наш стек после выката — в снимок соседа не входит (форма — раннер)."""
-    return [inspect_line(f"ai-geo-audit-{s}-1", "ai-geo-audit") for s in ("api", "db")]
+    api = inspect_line("ai-geo-audit-api-1", "ai-geo-audit", image=PRIOR_API)
+    return [api, inspect_line("ai-geo-audit-db-1", "ai-geo-audit")]
 
 
 def listening(ports: tuple[str, str] = ("9101", "9102")) -> str:
@@ -310,17 +318,238 @@ CONFIG_PLACEHOLDER = (
 NETWORK_BUSY = "Error response from daemon: network {} has active endpoints\n"
 
 
+#: Тома db в итоговом конфиге — проба 2026-11-30T14:21:01Z (compose 5.7.1, наши файлы, тот же
+#: вызов): том данных — `source` ключа тома, его имя — в `volumes` верхнего уровня; скрипт ролей —
+#: `bind` без `source` в этом выводе.
+DB_MOUNTS = [
+    {"source": "db-data", "target": "/var/lib/postgresql/data", "type": "volume", "volume": {}},
+    {
+        "bind": {"create_host_path": True},
+        "read_only": True,
+        "target": "/docker-entrypoint-initdb.d/roles.sql",
+        "type": "bind",
+    },
+]
+
+
 def prod_config(db: str, redis: str) -> str:
     """Ответ `docker compose … --env-file /dev/null --profile '*' config --no-interpolate --format
     json` наших файлов — форма пробы 2026-11-30 (compose 5.7.1 на машине исполнителя): JSON с
-    отступом 2; у db и redis — образ по дайджесту из файла, у migrate, api и web — `${…_IMAGE:?…}`.
-    Прочие ключи ответа шагу не нужны и опущены (в настоящем — абсолютные пути машины)."""
+    отступом 2; у db и redis — образ по дайджесту из файла, у migrate, api и web — `${…_IMAGE:?…}`;
+    у db — тома, у тома данных — имя с именем проекта. Прочие ключи ответа шагу не нужны и
+    опущены (в настоящем — абсолютные пути машины)."""
     own = {"backend": "${BACKEND_IMAGE:?образ бэкенда по дайджесту — пишет выкат}"}
     own["web"] = "${WEB_IMAGE:?образ фронта по дайджесту — пишет выкат}"
-    services = {"db": {"image": db}, "redis": {"image": redis}}
+    services = {"db": {"image": db, "volumes": DB_MOUNTS}, "redis": {"image": redis}}
     services |= {name: {"image": own["backend"]} for name in ("migrate", "api")}
     services["web"] = {"image": own["web"]}
-    return json.dumps({"name": "ai-geo-audit", "services": services}, indent=2) + "\n"
+    volumes = {"db-data": {"name": "ai-geo-audit_db-data"}}
+    config = {"name": "ai-geo-audit", "services": services, "volumes": volumes}
+    return json.dumps(config, indent=2) + "\n"
+
+
+#: Копия базы (6в-2а, срез 1) — проба П4 агента 2026-11-30T14:29:50Z (docker 29.9.3, compose 5.7.1,
+#: образ db из файла compose): `exec -T db pg_dump -Fc` потоком в дескриптор файла 600 — код 0,
+#: начало `PGDMP`; тот же вывод строкой с `errors="replace"` — 101 знак U+FFFD, байты не те.
+#: Начало — запись пробы, хвост выдуман: все 256 значений байта, и CR, и не UTF-8.
+DUMP = b"PGDMP" + bytes(range(256))
+#: Отказ `pg_dump` — код 1, одна строка stderr (П4, 14:29:51Z: база, которой нет).
+DUMP_REFUSED = (
+    'pg_dump: error: connection to server on socket "/var/run/postgresql/.s.PGSQL.5432" failed: '
+    'FATAL:  database "nosuchdb" does not exist\n'
+)
+#: Чтение копии целиком `pg_restore -f /dev/null` со входом из файла (проба 2026-12-01T08:52:58Z,
+#: postgres 16.15): целый архив — код 0, вывода нет; обрезок (60 %, 95 %, 99 %, минус 1 байт) —
+#: код 1 и одна строка. `pg_dump --lock-wait-timeout=10s` при чужом замке (08:53:33Z) — код 1
+#: через 10 с, две строки, файл пуст.
+RESTORE_TRUNCATED = "pg_restore: error: could not read from input file: end of file\n"
+DUMP_LOCKED = (
+    "pg_dump: error: query failed: ERROR:  canceling statement due to statement timeout\n"
+    "pg_dump: detail: Query was: LOCK TABLE public.t IN ACCESS SHARE MODE\n"
+)
+#: Ревизия — `psql -X -At` через сокет db (П2, 14:29:38Z): строка и перевод строки; таблицы
+#: ревизий нет — код 1 и три строки stderr (П2, 14:30:13Z, имя таблицы в пробе выдуманное).
+REVISION = "0003\n"
+REVISION_MISSING = (
+    'ERROR:  relation "alembic_version_probe_missing" does not exist\n'
+    "LINE 1: SELECT version_num FROM alembic_version_probe_missing\n"
+    "                                ^\n"
+)
+#: Запуск прежнего db `compose start --wait --wait-timeout 180 db` у остановленного (П5-д,
+#: 14:33:35Z): код 0, четыре строки stderr — пробел в начале и в конце; имя проекта — наше. Без
+#: контейнера — код 1 и «<проект> is missing dependency db» (14:33:29Z), а простой `start db` —
+#: код 0 и пустой вывод (14:32:53Z): поэтому «том есть, контейнера нет» — отказ до запуска.
+START_DB = "".join(
+    f" Container ai-geo-audit-db-1 {event} \n"
+    for event in ("Starting", "Started", "Waiting", "Healthy")
+)
+#: Подъём db и redis `up -d --no-build --wait` — уже запущенные (П1, 14:33:48Z, compose 5.7.1):
+#: код 0, строки «Running», «Waiting», «Healthy» в stderr; имя проекта — наше.
+UP_BASE = "".join(
+    f" Container ai-geo-audit-{service}-1 {event} \n"
+    for event, services in (
+        ("Running", "db redis"),
+        ("Waiting", "db redis"),
+        ("Healthy", "redis db"),
+    )
+    for service in services.split()
+)
+#: Вызов compose с наложением без BACKEND_IMAGE и WEB_IMAGE в окружении — проба
+#: 2026-11-30T15:12:49Z (compose 5.7.1, наши оба файла, `config --format json` с выдуманным файлом
+#: окружения): код 1, три строки stderr.
+NO_IMAGES = (
+    "error while interpolating services.api.image: required variable BACKEND_IMAGE is missing a "
+    "value: образ бэкенда по дайджесту — пишет выкат\n"
+    "error while interpolating services.migrate.image: required variable BACKEND_IMAGE is missing "
+    "a value: образ бэкенда по дайджесту — пишет выкат\n"
+    "error while interpolating services.web.image: required variable WEB_IMAGE is missing a "
+    "value: образ фронта по дайджесту — пишет выкат\n"
+)
+#: Первый подъём db и redis — контейнеров и тома ещё нет (П5-б, 14:28:56Z, compose 5.7.1):
+#: код 0, сеть, том и оба контейнера заводятся, ждут здоровья; имя проекта — наше.
+UP_BASE_FIRST = "".join(
+    f" {pair} \n"
+    for pair in (
+        "Network ai-geo-audit_data Creating",
+        "Volume ai-geo-audit_db-data Creating",
+        "Volume ai-geo-audit_db-data Created",
+        "Network ai-geo-audit_data Created",
+        *(
+            f"Container ai-geo-audit-{s}-1 {e}"
+            for e in ("Creating", "Created")
+            for s in ("redis", "db")
+        ),
+        *(
+            f"Container ai-geo-audit-{s}-1 {e}"
+            for e in ("Starting", "Started")
+            for s in ("redis", "db")
+        ),
+        *(
+            f"Container ai-geo-audit-{s}-1 {e}"
+            for e in ("Waiting", "Healthy")
+            for s in ("db", "redis")
+        ),
+    )
+)
+
+
+#: Разовый migrate `run --rm --name ai-geo-audit-up-migrate migrate` (срез 3) — пробы агента
+#: 2026-11-30 на наложении с json-file (compose 5.7.1): код 0, stdout пуст, в stderr — пять строк
+#: compose и строки alembic JSON; первый проход — три «Running upgrade» (14:40:02Z), второй — без
+#: них (14:40:05Z). Раннер (Compose v2.38.2, прогон 46440029653) — одна строка compose и две
+#: alembic. Отказ `run` — проба 2026-12-01, у его записи.
+def alembic(*messages: str) -> str:
+    """Строки alembic в JSON боевого режима — вид пробы, время одно."""
+    head = {"ts": "2026-11-30T14:40:05.199+0000", "level": "INFO"}
+    head["logger"] = "alembic.runtime.migration"
+    tail = {"request_id": "", "audit_id": ""}
+    rows = (head | {"message": message} | tail for message in messages)
+    return "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
+
+
+RUN_NOISE = "".join(
+    f" Container ai-geo-audit-{pair} \n"
+    for pair in (
+        "db-1 Running",
+        "db-1 Waiting",
+        "db-1 Healthy",
+        "up-migrate Creating",
+        "up-migrate Created",
+    )
+)
+PASS = ("Context impl PostgresqlImpl.", "Will assume transactional DDL.")
+RUN_MIGRATE_FIRST = RUN_NOISE + alembic(
+    *PASS,
+    "Running upgrade  -> 0001, Начало цепочки ревизий: таблиц ещё нет, первые придут с Частью 3.",
+    "Running upgrade 0001 -> 0002, Таблицы ключей сервисов и версий обычных настроек "
+    "(Ч1.12а, A236).",
+    "Running upgrade 0002 -> 0003, Таблицы справочника — редакции, строки проверок, пороги — и "
+    "триггер их неизменности (Ч2.1, A300).",
+)
+RUN_MIGRATE_EMPTY = RUN_NOISE + alembic(*PASS)
+RUN_MIGRATE_CI = " Container ai-geo-audit-db-1  Running\n" + alembic(*PASS)
+#: Отказ `run` — проба 2026-12-01T10:54:44Z (docker 29.9.3, compose 5.7.1): `docker compose -p
+#: c2a-probe -f docker-compose.yml -f docker-compose.prod.yml` и два файла пробы (журнал json-file,
+#: портов нет) `--env-file /dev/null run --rm --name c2a-probe-up-migrate migrate`, пароль роли
+#: миграций неверный; повтор в 10:54:50Z — те же байты. Код 1, stdout пуст, stderr — 183 строки:
+#: пять compose, три сцепленные трассировки текстом, «Background…» и пустая. Здесь — compose,
+#: первая строка трассировок и три последние (скрипт судит код, A183); имя проекта — наше.
+#: Контейнера по имени после выхода нет: снят до выхода compose.
+RUN_MIGRATE_FAILED = RUN_NOISE + (
+    "Traceback (most recent call last):\n"
+    "sqlalchemy.exc.DBAPIError: (sqlalchemy.dialects.postgresql.asyncpg.Error) password "
+    'authentication failed for user "audit_migrate"\n'
+    "(Background on this error at: https://sqlalche.me/e/21/dbapi)\n\n"
+)
+#: Подъём `up -d --no-build --wait` (срез 3): второй `up` того же — Id прежние, migrate — пустой
+#: проход (П3, 14:35:04Z, compose 5.7.1, 22 строки; так же у раннера, «up 2», прогон 46440029653);
+#: упавший migrate внутри `up` — код 1 (П5-е, 14:35:55Z).
+UP_STACK_SECOND = "".join(
+    f" Container ai-geo-audit-{pair} \n"
+    for pair in (
+        "redis-1 Running",
+        "api-1 Running",
+        "web-1 Running",
+        "db-1 Running",
+        "db-1 Waiting",
+        "db-1 Healthy",
+        "migrate-1 Starting",
+        "migrate-1 Started",
+        "migrate-1 Waiting",
+        "migrate-1 Exited",
+        "api-1 Waiting",
+        "api-1 Healthy",
+        "redis-1 Waiting",
+        "migrate-1 Waiting",
+        "api-1 Waiting",
+        "web-1 Waiting",
+        "db-1 Waiting",
+        "migrate-1 Exited",
+        "api-1 Healthy",
+        "web-1 Healthy",
+        "db-1 Healthy",
+        "redis-1 Healthy",
+    )
+)
+UP_STACK_FAILED = "".join(
+    f" Container ai-geo-audit-{pair} \n"
+    for pair in (
+        "db-1 Running",
+        "redis-1 Running",
+        "api-1 Running",
+        "web-1 Running",
+        "migrate-1 Recreate",
+        "migrate-1 Recreated",
+        "db-1 Waiting",
+        "db-1 Healthy",
+        "migrate-1 Starting",
+        "migrate-1 Started",
+        "migrate-1 Waiting",
+    )
+) + (
+    ' Container ai-geo-audit-migrate-1 Error service "migrate" didn\'t complete successfully: '
+    'exit 1\nservice "migrate" didn\'t complete successfully: exit 1\n'
+)
+#: db не стал здоров — код 1 (текст выдуман: скрипт судит только код).
+UP_BASE_FAILED = " Container ai-geo-audit-db-1 Waiting \ncontainer ai-geo-audit-db-1 is unhealthy\n"
+#: Скрипт ролей командой README на поднятом томе (П5-в, 14:29:16Z): код 0, 30 строк stdout,
+#: stderr пуст; отказ по `lock_timeout` (П7, 14:32:30Z) — код 3, одна строка stderr без значения.
+ROLES_OK = (
+    'You are now connected to database "audit" as user "audit".\n'
+    "SET\nSET\nSET\nBEGIN\nSET\n pg_advisory_xact_lock \n-----------------------\n \n(1 row)\n\n"
+    "ALTER ROLE\nALTER ROLE\nREASSIGN OWNED\nALTER DATABASE\nALTER SCHEMA\n"
+    + "REVOKE\n" * 4
+    + "ALTER DEFAULT PRIVILEGES\n" * 4
+    + "REVOKE\nALTER DEFAULT PRIVILEGES\nALTER DEFAULT PRIVILEGES\nGRANT\nGRANT\nCOMMIT\n"
+)
+#: Скрипт ролей на входе `psql -f -`: приставка ошибки — `psql:<stdin>:N:` (проба
+#: 2026-12-01T10:01:26Z, образ db: код 3 и «psql:<stdin>:2: ERROR:  division by zero»); текст отказа
+#: по замку — проба 7.
+ROLES_LOCK_TIMEOUT = "psql:<stdin>:37: ERROR:  canceling statement due to lock timeout\n"
+#: db не стал здоров за предел — код 1 (текст выдуман: скрипт судит только код).
+START_UNHEALTHY = (
+    " Container ai-geo-audit-db-1 Waiting \ncontainer ai-geo-audit-db-1 is unhealthy\n"
+)
 
 
 def git_answers() -> dict[str, tuple[int, str, str]]:
