@@ -1591,14 +1591,14 @@ def predeploy_copy(
 
 
 #: db и redis — по дайджестам файла compose; скрипт ролей — команда README «Роли базы», как у
-#: оракула (расхождение 9, L146).
+#: оракула (расхождение 9, L146): скрипт дерева на SHA — на входе `psql -f -`, а не путём привязки
+#: в контейнере db: файл, привязанный одним файлом, запущенный контейнер после `git checkout`
+#: видит прежним до перезапуска (проба 9, CI 46612673806).
 #: Предел ролей — выше `lock_timeout` 120 с самого `roles.sql`: отказ по замку отвечает база
 #: (решение ведущей 2026-12-01; план — 60 с).
 BASE_TIMEOUT, ROLES_TIMEOUT = 180.0, 150.0
-ROLES_SH = (
-    'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" '
-    "-f /docker-entrypoint-initdb.d/roles.sql"
-)
+ROLES_SH = 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f -'
+ROLES_SQL = "deploy/db/roles.sql"
 
 
 def write_images(ctx: Context, refs: Sequence[str]) -> None:
@@ -1621,8 +1621,13 @@ def write_images(ctx: Context, refs: Sequence[str]) -> None:
 
 
 def raise_base(ctx: Context, rep: Report, env: Mapping[str, str], done: list[str]) -> None:
-    """Строки образов → db и redis по дайджестам файла compose → скрипт ролей. Подъём db и redis
-    — в списке сделанного до команды: отказ на нём может оставить след; строки и роли — после."""
+    """Скрипт ролей из дерева — до правок; строки образов → db и redis по дайджестам файла
+    compose → скрипт ролей на входе `psql`. Подъём db и redis — в списке сделанного до команды:
+    отказ на нём может оставить след; строки и роли — после."""
+    try:
+        script = ctx.files.read(ctx.paths.service / ROLES_SQL)[0].encode()
+    except FileNotFoundError:
+        raise RefusedError(f"скрипта ролей нет в дереве: {ROLES_SQL}") from None
     write_images(ctx, (env["BACKEND_IMAGE"], env["WEB_IMAGE"]))
     done.append("строки образов в файле сервера")
     rep.line("файл сервера: строки образов backend и web — по дайджесту")
@@ -1640,7 +1645,7 @@ def raise_base(ctx: Context, rep: Report, env: Mapping[str, str], done: list[str
     fix = "запустить руками командой README «Роли базы»"
     roles = (*compose_head(ctx), "exec", "-T", "db", "sh", "-c", ROLES_SH)
     try:
-        said = ctx.runner.run(roles, timeout=ROLES_TIMEOUT, env=env)
+        said = ctx.runner.run(roles, timeout=ROLES_TIMEOUT, env=env, stdin=script)
     except TimedOutError:
         raise RefusedError(f"скрипт ролей не уложился в {ROLES_TIMEOUT:g} с — {fix}") from None
     if said.code:

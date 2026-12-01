@@ -58,10 +58,10 @@ SELECT 'oracle_probe ' || count(*) FROM pg_tables
  WHERE schemaname = 'public' AND tablename = 'oracle_probe';
 """
 LOGIN_REFUSED = "28P01"
-#: Скрипт ролей в копии и в контейнере db; повтор — той же командой, что выкат на поднятом томе.
+#: Скрипт ролей в копии и в контейнере db; повтор — той же командой, что выкат на поднятом томе:
+#: скрипт копии на входе `psql -f -`, а не путь привязки в контейнере (6в-2а, проба 9).
 SCRIPT = "deploy/db/roles.sql"
-RERUN = 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
-RERUN += " -f /docker-entrypoint-initdb.d/roles.sql"
+RERUN = 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f -'
 #: A172, вторая строка: psql с `-e` и копией скрипта на входе; лишнее слово — сразу после пароля
 #: роли сервиса: ошибка разбора внутри транзакции.
 ECHOED = 'psql -X -e -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
@@ -193,10 +193,13 @@ def probe(run: Run, where: str, name: str, url: str | None = None) -> dict[str, 
 
 
 def rerun(run: Run, extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[bytes]:
-    """Скрипт ролей той же командой, что выкат на поднятом томе (A170); `extra` — переменные db на
-    этот запуск: `exec -e ИМЯ`, значение — только в окружении команды (L84)."""
+    """Скрипт ролей той же командой, что выкат на поднятом томе (A170): скрипт копии на входе;
+    `extra` — переменные db на этот запуск: `exec -e ИМЯ`, значение — только в окружении команды
+    (L84)."""
     names = [flag for name in extra or {} for flag in ("-e", name)]
-    return compose_with(run, extra or {}, "exec", "-T", *names, "db", "sh", "-c", RERUN)
+    script = (run.copy / SCRIPT).read_bytes()
+    head = ("exec", "-T", *names, "db", "sh", "-c", RERUN)
+    return compose_with(run, extra or {}, *head, stdin=script)
 
 
 def code_problems(
