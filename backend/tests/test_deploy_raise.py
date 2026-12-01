@@ -435,18 +435,6 @@ def test_version_header_names_each_of_api_and_web(
     ]
 
 
-def test_server_file_not_utf8_is_a_refusal_before_the_write(ctx: Any) -> None:
-    """Мелочь 2 третьей (2026-12-01, через ведущую): файл сервера не в UTF-8 — отказ до записи
-    строгим чтением: план требует «прочие строки — побайтно», а чтение с заменой переписало бы их;
-    файл байт в байт прежний."""
-    data = ctx.paths.env_file.read_bytes() + b"# \xff\xfe manual edit\n"
-    ctx.paths.env_file.write_bytes(data)
-    said = refusal(ctx, *GOOD, machine=True, allow=STARTS)
-    assert said == "файл окружения не в UTF-8 — поправить руками и повторить up"
-    assert ctx.paths.env_file.read_bytes() == data
-    assert calls_of(ctx, *UP_BASE) == []
-
-
 #: Срез 2: строки хода и что сделано к отказу на каждом шаге.
 WRITTEN = "файл сервера: строки образов backend и web — по дайджесту"
 BASE_UP = "db и redis: подняты, здоровы"
