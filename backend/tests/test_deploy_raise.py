@@ -361,7 +361,7 @@ def test_copy_names_the_deploy_sha_and_the_live_images(ctx: Any) -> None:
     assert len(names) == 1
     text = version_of(ctx, names[0])
     assert text == [
-        "# копия перед выкатом UP_SHA; образы — у контейнеров api и web",
+        "# копия перед выкатом UP_SHA; образ — у контейнера api; образ — у контейнера web",
         f"UP_SHA={rec.SHA}",
         f"BACKEND_IMAGE={rec.PRIOR_API}",
         f"WEB_IMAGE={PRIOR_WEB}",
@@ -389,8 +389,56 @@ def test_version_without_api_and_web_says_so(ctx: Any) -> None:
     ctx.runner.become([*rec.server_machine(), rec.ours()[1]])
     assert up(ctx, *GOOD)[0] == 0
     [name] = listed(copies(ctx))
-    assert version_of(ctx, name)[0] == "# копия перед выкатом UP_SHA; контейнеров api и web нет"
+    header = "# копия перед выкатом UP_SHA; контейнера api нет; контейнера web нет"
+    assert version_of(ctx, name)[0] == header
     assert version_of(ctx, name)[2:] == ["BACKEND_IMAGE=", "WEB_IMAGE="]
+
+
+@pytest.mark.parametrize(
+    ("alive", "header", "lines"),
+    [
+        pytest.param(
+            "api",
+            "образ — у контейнера api; контейнера web нет",
+            [f"BACKEND_IMAGE={rec.PRIOR_API}", "WEB_IMAGE="],
+            id="api",
+        ),
+        pytest.param(
+            "web",
+            "контейнера api нет; образ — у контейнера web",
+            ["BACKEND_IMAGE=", f"WEB_IMAGE={PRIOR_WEB}"],
+            id="web",
+        ),
+    ],
+)
+def test_version_header_names_each_of_api_and_web(
+    ctx: Any, alive: str, header: str, lines: list[str]
+) -> None:
+    """Мелочь 1 третьей (2026-12-01, через ведущую): жив один из api и web — заголовок файла
+    версии говорит о каждом: у кого образ, у кого контейнера нет."""
+    web = rec.inspect_line("ai-geo-audit-web-1", "ai-geo-audit", image=PRIOR_WEB)
+    ctx.runner.become(
+        [*rec.server_machine(), *(rec.ours() if alive == "api" else [rec.ours()[1], web])]
+    )
+    assert up(ctx, *GOOD)[0] == 0
+    [name] = listed(copies(ctx))
+    assert version_of(ctx, name) == [
+        f"# копия перед выкатом UP_SHA; {header}",
+        f"UP_SHA={rec.SHA}",
+        *lines,
+    ]
+
+
+def test_server_file_not_utf8_is_a_refusal_before_the_write(ctx: Any) -> None:
+    """Мелочь 2 третьей (2026-12-01, через ведущую): файл сервера не в UTF-8 — отказ до записи
+    строгим чтением: план требует «прочие строки — побайтно», а чтение с заменой переписало бы их;
+    файл байт в байт прежний."""
+    data = ctx.paths.env_file.read_bytes() + b"# \xff\xfe manual edit\n"
+    ctx.paths.env_file.write_bytes(data)
+    said = refusal(ctx, *GOOD, machine=True, allow=STARTS)
+    assert said == "файл окружения не в UTF-8 — поправить руками и повторить up"
+    assert ctx.paths.env_file.read_bytes() == data
+    assert calls_of(ctx, *UP_BASE) == []
 
 
 #: Срез 2: строки хода и что сделано к отказу на каждом шаге.
