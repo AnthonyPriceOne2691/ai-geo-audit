@@ -253,12 +253,14 @@ class Files:
             os.close(fd)
 
     def remove_dir(self, path: Path) -> None:
-        """Свой каталог целиком — файлы в нём и он сам, не по ссылке; вложенный каталог — отказ:
-        у своих каталогов копий его нет."""
+        """Свой каталог целиком — файлы в нём и он сам, не по ссылке; вложенный каталог — отказ
+        до снятия чего-либо: у своих каталогов копий его нет."""
         target = self.own(path)
-        for name in self.names(target):
+        names = self.names(target)
+        for name in names:
             if stat.S_ISDIR(os.lstat(target / name).st_mode):
                 raise RefusedError(f"{target.name}: внутри каталог {name} — разобрать руками")
+        for name in names:
             os.unlink(target / name)
         os.rmdir(target)
         self.ops.append(("remove_dir", str(target)))
@@ -1445,10 +1447,14 @@ def copy_name(sha: str) -> str:
 
 
 def revision(ctx: Context, env: Mapping[str, str]) -> tuple[str, str]:
-    """Ревизия базы рядом с копией — `psql` через сокет db: (текст файла, слова строки хода)."""
-    done = ctx.runner.run(
-        (*compose_head(ctx), "exec", "-T", "db", "sh", "-c", REVISION_SH), env=env
-    )
+    """Ревизия базы рядом с копией — `psql` через сокет db: (текст файла, слова строки хода).
+    Не прочиталась — по коду или по пределу — копия остаётся: migrate заведёт таблицу сам."""
+    try:
+        done = ctx.runner.run(
+            (*compose_head(ctx), "exec", "-T", "db", "sh", "-c", REVISION_SH), env=env
+        )
+    except TimedOutError:
+        return "не прочитана\n", f"ревизия не прочитана — psql, предел {TIMEOUT:g} с"
     found = done.out.split()
     if done.code or not found:
         return "не прочитана\n", f"ревизия не прочитана — psql, код {done.code}"
@@ -1496,12 +1502,16 @@ def take_copy(ctx: Context, sha: str, env: Mapping[str, str]) -> str:
         if isinstance(exc, RefusedError) and not str(exc).startswith("копия не снята"):
             raise RefusedError(f"копия не снята: {exc}") from None
         raise
-    # Новая — вне отбора: при часах назад её имя старше прежних.
-    own = sorted(n for n in ctx.files.names(root) if COPY_RE.fullmatch(n) and n != name)
-    old = own[: -(KEEP_COPIES - 1)]
+    # Новая — вне отбора: при часах назад её имя старше прежних. Копия — каталог с `db.dump`;
+    # свой по имени без него — остаток оборванной копии: не считается и не снимается.
+    mine = [n for n in ctx.files.names(root) if COPY_RE.fullmatch(n) and n != name]
+    whole = sorted(n for n in mine if ctx.files.exists(root / n / "db.dump"))
+    old = whole[: -(KEEP_COPIES - 1)]
     for stale in old:
         ctx.files.remove_dir(root / stale)
-    return f"{name}, {said}; старших копий снято {len(old)}"
+    broken = len(mine) - len(whole)
+    rest = f"; каталогов без копии {broken} — разобрать руками" if broken else ""
+    return f"{name}, {said}; старших копий снято {len(old)}{rest}"
 
 
 def predeploy_copy(
@@ -1528,7 +1538,8 @@ def predeploy_copy(
             "том базы есть, контейнера db нет — поднять прежний db прежней версией и повторить up"
         )
     if not (db.running and db.health == "healthy"):
-        done.append("запуск прежнего db для копии")
+        if not db.running:  # запуск запущенного ничего не меняет
+            done.append("запуск прежнего db для копии")
         start = ("start", "--wait", "--wait-timeout", f"{DB_TIMEOUT:g}", "db")
         try:
             started = ctx.runner.run((*compose_head(ctx), *start), timeout=DB_TIMEOUT + 30, env=env)
@@ -1538,7 +1549,11 @@ def predeploy_copy(
             raise RefusedError(
                 "копию снять нельзя: db не поднимается — docker compose logs db; ход — last"
             )
-        rep.line("db не был здоров — запущен прежний контейнер, здоров")
+        rep.line(
+            "db был остановлен — запущен прежний контейнер, здоров"
+            if not db.running
+            else "db ещё не был здоров — дождались здоровья прежнего контейнера"
+        )
     rep.line(f"копия базы: {take_copy(ctx, sha, env)}")
 
 
@@ -1649,7 +1664,11 @@ COMMANDS: dict[str, tuple[Callable[[Context, argparse.Namespace], int], str]] = 
     "last": (cmd_last, "последний журнал хода и идёт ли выкат"),
     "env-init": (cmd_env_init, "файл окружения сервера, мастер-ключ и каталог входящих"),
     "put-secret": (cmd_put_secret, "секреты владельца из входящего файла в файл сервера"),
-    "up": (cmd_up, "выкат по полному SHA и дайджестам; в этой версии стек не поднимает"),
+    "up": (
+        cmd_up,
+        "выкат по полному SHA и дайджестам: копия базы, строки образов, db и redis; подъёма всего "
+        "стека в этой версии нет",
+    ),
 }
 #: Аргументы команд: имя (`--…` — флаг, без него — позиционный) и что это.
 ARGUMENTS: dict[str, tuple[tuple[str, str], ...]] = {

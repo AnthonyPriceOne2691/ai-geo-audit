@@ -574,6 +574,7 @@ def test_a188_new_copy_kept_when_the_clock_went_back(
     own = [f"202611{day:02d}T000000000000Z-{'0' * 12}" for day in range(1, 6)]
     for name in own:
         (copies(ctx) / name).mkdir(parents=True)
+        (copies(ctx) / name / "db.dump").write_bytes(rec.DUMP)
     early = f"20261001T000000000000Z-{rec.SHA[:12]}"
     monkeypatch.setattr(tool, "copy_name", lambda sha: early)
     code, _log = up(ctx, *GOOD)
