@@ -1,9 +1,149 @@
-/* Кнопки темой (Ч1.4г) — заготовка среза: правила — в зелёном коммите. */
+/* Кнопки темой (Ч1.4г): три вида, отклик под курсором светом, нажатие с пружиной, волна и «меньше
+   движения». Цвет, длительности и кривые — только токены tokens.css (F40). Mantine держит `::before`
+   корня под слой загрузки (`styles.css:3369`), поэтому блик и подчёркивание — на `::after` корня, а
+   верхний свет главной — на `::before` внутреннего ряда: он не позиционирован, и слой ложится в
+   рамку корня внутри кромки. Сила слоя — прозрачностью: `color-mix()` поднял бы нижнюю границу
+   Safari до 16.2 (frontend/UI_RULES.md, «Браузеры»). */
+
 .root {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  transition:
+    background-color var(--audit-motion-base) var(--audit-motion-ease),
+    border-color var(--audit-motion-base) var(--audit-motion-ease),
+    box-shadow var(--audit-motion-base) var(--audit-motion-ease),
+    color var(--audit-motion-base) var(--audit-motion-ease),
+    transform var(--audit-motion-release) var(--audit-motion-spring);
 }
 
-.inner {
+/* Кольцо фокуса с клавиатуры — токен `ring`; под курсором его никто не снимает (F41). */
+.root:focus-visible {
+  outline: 2px solid var(--audit-ring);
+  outline-offset: 2px;
 }
 
+/* Главная: верхний свет — фон кнопки, белый на 0–60 % высоты внутри кромки (F45). */
+.root[data-variant='filled'] .inner::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background-image: linear-gradient(to bottom, var(--audit-white), transparent 60%);
+  opacity: var(--audit-top-light-light);
+}
+
+:root[data-mantine-color-scheme='dark'] .root[data-variant='filled'] .inner::before {
+  opacity: var(--audit-top-light-dark);
+}
+
+/* Блик главной — полоса по верхним 28 % высоты внутри кромки, выше букв (F45). */
+.root[data-variant='filled']::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background-image: linear-gradient(
+    105deg,
+    transparent 32%,
+    var(--audit-white) 50%,
+    transparent 68%
+  );
+  mask-image: linear-gradient(var(--audit-white) 28%, transparent 28%);
+  opacity: var(--audit-glare-light);
+  transform: translateX(-130%);
+}
+
+:root[data-mantine-color-scheme='dark'] .root[data-variant='filled']::after {
+  opacity: var(--audit-glare-dark);
+}
+
+/* Кнопка-ссылка: под курсором — подчёркивание от края к краю (F41). Подложку, кромку и цвет
+   даёт тема — `variantColorResolver` (F40). */
+.root[data-variant='link']::after {
+  content: '';
+  position: absolute;
+  inset-inline: var(--button-padding-x);
+  bottom: 5px;
+  height: 1.5px;
+  border-radius: 2px;
+  pointer-events: none;
+  background-color: currentColor;
+  transform: scaleX(0);
+  transition: transform var(--audit-motion-slow) var(--audit-motion-ease);
+}
+
+/* Свет под курсором — только у кнопки, что откликается, и только с мышью: на телефоне он
+   залипал бы (F41, F42). */
+@media (hover: hover) {
+  .root:not(:disabled, [data-disabled], [data-loading])[data-variant='default']:hover {
+    border-color: var(--audit-accent);
+    background-color: var(--audit-tint);
+    box-shadow: 0 0 0 3px var(--audit-tint);
+  }
+
+  .root:not(:disabled, [data-disabled], [data-loading])[data-variant='filled']:hover {
+    box-shadow:
+      0 0 0 4px var(--audit-tint),
+      0 8px 20px -8px var(--audit-primary);
+  }
+
+  .root:not(:disabled, [data-disabled], [data-loading])[data-variant='filled']:hover::after {
+    transform: translateX(130%);
+    transition: transform var(--audit-motion-glare) var(--audit-motion-ease);
+  }
+
+  .root:not(:disabled, [data-disabled], [data-loading])[data-variant='link']:hover::after {
+    transform: scaleX(1);
+  }
+}
+
+/* Нажатие — вдавливание за 70 мс; отпускание — пружиной за 420 мс правилом корня (F42). */
+.root:not(:disabled, [data-disabled], [data-loading]):active {
+  transform: scale(var(--audit-press-scale));
+  transition-duration:
+    var(--audit-motion-base), var(--audit-motion-base), var(--audit-motion-base),
+    var(--audit-motion-base), var(--audit-motion-press);
+}
+
+/* Волна от точки нажатия — её ставит ripple.ts: цвета подписи, под подписью (F43). */
 .ripple {
+  position: absolute;
+  z-index: -1;
+  border-radius: 50%;
+  pointer-events: none;
+  background-color: currentColor;
+  opacity: var(--audit-ripple-strength);
+  transform: scale(0);
+  animation: ripple var(--audit-motion-ripple) var(--audit-motion-ease) forwards;
+}
+
+@keyframes ripple {
+  to {
+    transform: scale(1);
+    opacity: 0;
+  }
+}
+
+/* «Меньше движения»: не движется ничего — ни своё, ни слой загрузки и подпись Mantine с их
+   150 и 100 мс. Отклик цветом и подложкой остаётся, сразу (F44). */
+@media (prefers-reduced-motion: reduce) {
+  .root,
+  .root::before,
+  .root::after,
+  .inner,
+  .ripple {
+    transition: none;
+    animation: none;
+  }
+
+  .root:not(:disabled, [data-disabled], [data-loading]):active {
+    transform: none;
+  }
+
+  .root:not(:disabled, [data-disabled], [data-loading])[data-variant='filled']:hover::after {
+    transform: translateX(-130%);
+  }
 }

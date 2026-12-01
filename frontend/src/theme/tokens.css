@@ -39,6 +39,21 @@
   --audit-motion-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
   --audit-workspace: 1360px;
   --audit-gutter: 28px;
+  /* Кнопки (Ч1.4г): нажатие, отпускание, волна и блик — свои длительности; пружина — вторая кривая,
+     только у отпускания. Силы света и блика — числами по схемам, белый — один цвет: в блоках схем
+     F11 считает ровно 20 цветов, и число или белый там стали бы 21-м (F50). */
+  --audit-press-scale: 0.96;
+  --audit-motion-press: 70ms;
+  --audit-motion-release: 420ms;
+  --audit-motion-spring: cubic-bezier(0.3, 1.5, 0.5, 1);
+  --audit-motion-ripple: 600ms;
+  --audit-motion-glare: 650ms;
+  --audit-ripple-strength: 0.2;
+  --audit-top-light-light: 0.18;
+  --audit-top-light-dark: 0.18;
+  --audit-glare-light: 0.38;
+  --audit-glare-dark: 0.38;
+  --audit-white: oklch(100% 0 0);
 }
 
 :root[data-mantine-color-scheme='light'] {
@@ -87,12 +102,16 @@
   --audit-ring: oklch(78% 0.114 250);
 }
 
-/* «Меньше движения» в системе: не движется ничего (F14). Отклик цветом остаётся, но сразу. */
+/* «Меньше движения» в системе: не движется ничего (F14, F44). Отклик цветом остаётся, но сразу. */
 @media (prefers-reduced-motion: reduce) {
   :root {
     --audit-motion-fast: 0ms;
     --audit-motion-base: 0ms;
     --audit-motion-slow: 0ms;
+    --audit-motion-press: 0ms;
+    --audit-motion-release: 0ms;
+    --audit-motion-ripple: 0ms;
+    --audit-motion-glare: 0ms;
   }
 }
 

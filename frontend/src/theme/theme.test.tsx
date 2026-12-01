@@ -365,10 +365,12 @@ describe('компоненты на токенах', () => {
 });
 
 describe('тема на странице', () => {
-  it('F11: кнопка, флажок, радио и вкладки без пропсов красятся токенами', () => {
+  // С Ч1.4г кнопка без вида — обычная (F40): главную тест берёт явно.
+  it('F11, F40: кнопка, флажок, радио и вкладки без пропсов красятся токенами', () => {
     const { container } = renderWithProviders(
       <>
         <Button>Новый аудит</Button>
+        <Button variant="filled">Запустить</Button>
         <Checkbox label="Флажок" defaultChecked />
         <Checkbox label="Контурный флажок" variant="outline" defaultChecked />
         <Radio label="Радио" defaultChecked />
@@ -384,8 +386,10 @@ describe('тема на странице', () => {
       container.querySelector<HTMLElement>(selector)?.style.getPropertyValue(name) ?? '';
     // `var(--mantine-…)` → значение этой роли в теме.
     const viaTheme = (value: string) => resolved[/^var\((--[\w-]+)\)$/.exec(value)?.[1] ?? ''];
-    const button = screen.getByRole('button', { name: 'Новый аудит' });
-    expect(button.style.getPropertyValue('--button-color')).toBe(cssVar('onPrimary'));
+    const plain = screen.getByRole('button', { name: 'Новый аудит' });
+    expect(viaTheme(plain.style.getPropertyValue('--button-color'))).toBe(cssVar('ink'));
+    const primary = screen.getByRole('button', { name: 'Запустить' });
+    expect(primary.style.getPropertyValue('--button-color')).toBe(cssVar('onPrimary'));
     expect(viaTheme(read('.mantine-Checkbox-root', '--checkbox-color'))).toBe(cssVar('primary'));
     expect(read('.mantine-Checkbox-root', '--checkbox-icon-color')).toBe(cssVar('onPrimary'));
     expect(read('.mantine-Radio-root', '--radio-icon-color')).toBe(cssVar('onPrimary'));
@@ -688,6 +692,16 @@ describe('кнопки темой', () => {
       'var(--button-padding-x-xs)',
       'var(--mantine-font-size-xs)',
     ]);
+  });
+
+  // Своя строка у каждой ветки условия темы (L40): обычный размер тема не трогает.
+  it('F45: обычные размеры xs–xl — как у Mantine: высоту и поля тема не переписывает', () => {
+    renderWithProviders(<Button size="lg">Обычный размер</Button>);
+    const style = screen.getByRole('button', { name: 'Обычный размер' }).style;
+    expect([
+      style.getPropertyValue('--button-height'),
+      style.getPropertyValue('--button-padding-x'),
+    ]).toEqual(['var(--button-height-lg)', 'var(--button-padding-x-lg)']);
   });
 });
 

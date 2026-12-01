@@ -1,4 +1,5 @@
 import {
+  Button,
   Card,
   Checkbox,
   Container,
@@ -13,7 +14,12 @@ import {
   type VariantColorsResolver,
 } from '@mantine/core';
 
+import buttonStyles from './button.module.css';
 import { cssVar } from './tokens';
+
+// Имена классов есть в файле стилей, а тип модуля стилей у Vite — словарь строк: без приведения
+// каждое имя было бы `string | undefined`.
+const buttonClasses = buttonStyles as Readonly<Record<'root' | 'inner', string>>;
 
 // Переменные схемы Mantine → роль токена. Значения — ссылками на tokens.css: цвет схемы
 // подставляет браузер, а в расчёты цвета Mantine OKLCH не попадает — его darken и lighten читают
@@ -121,13 +127,29 @@ export const appVariablesResolver: CSSVariablesResolver = (theme) => {
   };
 };
 
+/** Кнопка-ссылка (Ч1.4г, F40): без подложки и кромки, подпись цвета действия — и под курсором:
+ *  свой свет под курсором Mantine берёт из `hover`. Подчёркивание рисуют стили кнопок. */
+const LINK = {
+  background: 'transparent',
+  hover: 'transparent',
+  color: cssVar('accent'),
+  hoverColor: cssVar('accent'),
+  border: 'transparent',
+};
+
 /** Подпись на заливке основного цвета — `onPrimary`: умолчание Mantine — белый библиотеки, а он в
- *  тёмной схеме на `primary` даёт 1,99 : 1. Остальные виды и цвета — как у умолчания. */
+ *  тёмной схеме на `primary` даёт 1,99 : 1. Свой вид — кнопка-ссылка. Остальные виды и цвета — как
+ *  у умолчания. */
 export const variantColorResolver: VariantColorsResolver = (input) => {
+  if (input.variant === 'link') return LINK;
   const colors = defaultVariantColorsResolver(input);
   const own = input.variant === 'filled' && input.color === input.theme.primaryColor;
   return own ? { ...colors, color: cssVar('onPrimary') } : colors;
 };
+
+// Размеры `compact-*` тема не даёт: у них полоса блика заходит на буквы на 0,9–1,3 px (F45).
+// Высота, поля и кегль сводятся к обычному размеру той же буквы.
+const COMPACT = /^compact-(xs|sm|md|lg|xl)$/;
 
 /** Значок на заливке флажка и радио — та же подпись; у контурного вида и своего цвета значка —
  *  как у библиотеки. */
@@ -139,6 +161,10 @@ const iconOnFill =
 export const theme = createTheme({
   // Без флага Mantine двигает свои появления и при «меньше движения» в системе (F14).
   respectReducedMotion: true,
+  // Класс нажатия Mantine сдвигает кнопку на 1 px тем же свойством, что наше вдавливание (F40).
+  // Это настройка всей темы: у ActionIcon, CloseButton и кнопок Pagination нажатие — без движения
+  // до их поставок (Ч1.10, Ч1.11).
+  activeClassName: '',
   variantColorResolver,
   fontFamily: cssVar('font'),
   headings: { fontFamily: cssVar('font') },
@@ -153,6 +179,25 @@ export const theme = createTheme({
   },
   defaultRadius: 'md',
   components: {
+    // Кнопки (Ч1.4г, F40): по умолчанию — обычная, главная — `variant="filled"` явно, кнопка-ссылка
+    // — `variant="link"`. Отклик, нажатие и «меньше движения» — button.module.css; волну ставит
+    // ripple.ts из провайдеров.
+    Button: Button.extend({
+      defaultProps: { variant: 'default' },
+      classNames: { root: buttonClasses.root, inner: buttonClasses.inner },
+      vars: (_theme, props) => {
+        const letter = COMPACT.exec(String(props.size ?? ''))?.[1];
+        return {
+          root: letter
+            ? {
+                '--button-height': `var(--button-height-${letter})`,
+                '--button-padding-x': `var(--button-padding-x-${letter})`,
+                '--button-fz': `var(--mantine-font-size-${letter})`,
+              }
+            : {},
+        };
+      },
+    }),
     // Card рисуется через Paper: умолчание здесь даёт карточке её 16 px.
     Paper: Paper.extend({ defaultProps: { radius: 'lg' } }),
     // Фон карточки — `surface` (F11): у Mantine он прямо `white` и `dark-6`, мимо переменных.
