@@ -259,6 +259,14 @@ class Files:
         finally:
             os.close(fd)
 
+    def read_bytes(self, path: Path) -> bytes:
+        """Свой обычный файл целиком байтами, не по ссылке, — вход команды байт в байт."""
+        chunks: list[bytes] = []
+        with self.reader(path) as fd:
+            while chunk := os.read(fd, 1 << 16):
+                chunks.append(chunk)
+        return b"".join(chunks)
+
     def head(self, path: Path, size: int) -> bytes:
         """Начало своего файла байтами, не по ссылке."""
         fd = self._open(self.own(path), os.O_RDONLY)
@@ -1648,14 +1656,21 @@ def write_images(ctx: Context, refs: Sequence[str]) -> None:
     ctx.files.write(ctx.paths.env_file, new.encode())
 
 
-def raise_base(ctx: Context, rep: Report, env: Mapping[str, str], done: list[str]) -> None:
-    """Скрипт ролей из дерева — до правок; строки образов → db и redis по дайджестам файла
-    compose → скрипт ролей на входе `psql`. Подъём db и redis — в списке сделанного до команды:
-    отказ на нём может оставить след; строки и роли — после."""
+def roles_script(ctx: Context) -> bytes:
+    """Скрипт ролей дерева на SHA — байтами, сразу после сверки дерева, до первой команды докера:
+    на входе `psql` ровно байты файла, как у оракула (приёмка третьей к `4a85560`)."""
     try:
-        script = ctx.files.read(ctx.paths.service / ROLES_SQL)[0].encode()
+        return ctx.files.read_bytes(ctx.paths.service / ROLES_SQL)
     except FileNotFoundError:
         raise RefusedError(f"скрипта ролей нет в дереве: {ROLES_SQL}") from None
+
+
+def raise_base(
+    ctx: Context, rep: Report, env: Mapping[str, str], done: list[str], script: bytes
+) -> None:
+    """Строки образов → db и redis по дайджестам файла compose → скрипт ролей `script` на входе
+    `psql`. Подъём db и redis — в списке сделанного до команды: отказ на нём может оставить след;
+    строки и роли — после."""
     write_images(ctx, (env["BACKEND_IMAGE"], env["WEB_IMAGE"]))
     done.append("строки образов в файле сервера")
     rep.line("файл сервера: строки образов backend и web — по дайджесту")
@@ -1767,12 +1782,13 @@ def cmd_up(ctx: Context, args: argparse.Namespace) -> int:
         try:
             up_input(args)
             tree_on(ctx, args.sha)
+            script = roles_script(ctx)
             paths = image_paths(git(ctx, "remote", "get-url", "origin"))  # \n убирает urlsplit
             rep.line("вход сверен: SHA, оба дайджеста, дерево на SHA, адрес origin")
             urls, before, refs, config = checked_images(ctx, rep, args, paths)
             env = images_env(refs)
             predeploy_copy(ctx, rep, args.sha, env, config, done)
-            raise_base(ctx, rep, env, done)
+            raise_base(ctx, rep, env, done, script)
             raise_stack(ctx, rep, env, done)
             after = compare(before, neighbor_snapshot(ctx, urls))
             line = f"снимок соседа за up: {after.line.removeprefix('снимок соседа: ')}"
