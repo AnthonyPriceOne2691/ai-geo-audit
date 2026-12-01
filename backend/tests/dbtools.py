@@ -290,16 +290,39 @@ async def lock_waiters(
 ) -> int:
     """Сколько соединений своей базы ждут advisory-замок `key` (строки `pg_locks` с
     `granted=false`); ждать появления `at_least` не дольше `timeout`, а не «сном на глаз»."""
-    conn = await asyncpg.connect(_raw(own_url()))
     query = (
         "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted"
         " AND database = (SELECT oid FROM pg_database WHERE datname = current_database())"
         " AND classid::bigint = $1 AND objid::bigint = $2 AND objsubid = 1"
     )
-    deadline = time.monotonic() + timeout
+    return await _waiters(query, (key >> 32, key & 0xFFFFFFFF), at_least, timeout)
+
+
+#: Ждущие чужую строку или транзакцию: у `transactionid` и `tuple` в `pg_locks` нет `database` —
+#: своя база по `pid` из `pg_stat_activity`.
+ROW_WAITERS = (
+    "SELECT count(DISTINCT pid) FROM pg_locks WHERE NOT granted"
+    " AND locktype IN ('transactionid', 'tuple')"
+    " AND pid IN (SELECT pid FROM pg_stat_activity WHERE datname = current_database())"
+)
+
+
+async def row_waiters(
+    at_least: int = 1,
+    timeout: float = 10,  # noqa: ASYNC109 -- опрос базы
+) -> int:
+    """Сколько соединений своей базы ждут чужую строку (`ROW_WAITERS`); ждать появления
+    `at_least` не дольше `timeout` — `lock_waiters` видит только advisory-замки."""
+    return await _waiters(ROW_WAITERS, (), at_least, timeout)
+
+
+async def _waiters(query: str, args: tuple[object, ...], at_least: int, limit: float) -> int:
+    """Опрос счёта `query` своей базы до `at_least`, не дольше `limit` с."""
+    conn = await asyncpg.connect(_raw(own_url()))
+    deadline = time.monotonic() + limit
     try:
         while True:
-            found: int = await conn.fetchval(query, key >> 32, key & 0xFFFFFFFF)
+            found: int = await conn.fetchval(query, *args)
             if found >= at_least or time.monotonic() > deadline:
                 return found
             await asyncio.sleep(0.05)
