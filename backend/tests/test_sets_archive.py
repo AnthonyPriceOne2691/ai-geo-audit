@@ -77,8 +77,9 @@ async def test_a331_archive_set_by_the_number_of_the_active(committed: AsyncEngi
 STAYS: dict[str, tuple[str, Any, object]] = {
     "other-active": ("two", 1, "активна уже версия 2 — перечитайте набор"),
     "with-draft": ("with-draft", 2, HAS_DRAFT.format(3)),
+    "with-draft-number-1": ("with-draft", 1, HAS_DRAFT.format(3)),
     "builtin": ("builtin", 1, BUILTIN),
-    # набор в архиве — «уже» при любом знаке; только черновик — отказ черновику (ВОПРОС 2)
+    # набор в архиве — «уже» при любом номере; только черновик — отказ черновику (решение ведущей)
     "archived": ("archived", 1, (ALREADY, False)),
     "only-draft": ("only-draft", 1, HAS_DRAFT.format(1)),
     "missing": ("missing", 1, "набора с id 999 нет — перечитайте наборы"),
@@ -137,7 +138,14 @@ async def sources() -> dict[Any, int]:
     (_, [v1]), (_, [draft]), (_, [builtin]) = [await ids_of(n) for n in (NAME, OTHER, ALL_CHECKS)]
     lite = f"UPDATE check_set_versions SET platform_models = 'lite' WHERE id = {v1}"
     await raw(lite, *(step.replace("$1", str(v1)) for step in (PUBLISH, ARCHIVE)))
-    return {"v1": v1, "draft": draft, "builtin": builtin, 999: 999}
+    return {
+        "v1": v1,
+        "v1-bare": v1,
+        "draft": draft,
+        "builtin": builtin,
+        "builtin-bare": builtin,
+        999: 999,
+    }
 
 
 def copy_of(version_id: int, name: str) -> Callable[[AsyncSession], Awaitable[writes.Outcome]]:
@@ -150,6 +158,8 @@ def copy_of(version_id: int, name: str) -> Callable[[AsyncSession], Awaitable[wr
 #: Источник, имя копии, строка копии `ROW` и её состав.
 COPIES: dict[str, tuple[str, str, tuple[Any, ...], list[Any]]] = {
     "archived-v1": ("v1", COPY, ("custom", OLD, 1, 0, "draft", "lite"), V1_ITEMS),
+    # своя версия — без справочника: состав не сверяется (спека, «Проверки состава»)
+    "own-without-reference": ("v1-bare", COPY, ("custom", OLD, 1, 0, "draft", "lite"), V1_ITEMS),
     "builtin": (
         "builtin",
         f"{ALL_CHECKS} — копия",
@@ -164,8 +174,9 @@ async def test_a333_copy_set_starts_draft_1_of_a_published_version(
     committed: AsyncEngine, source: str, name: str, row: tuple[Any, ...], items: list[Any]
 ) -> None:
     """A333: архивная версия 1 — «скопирован: черновик 1», черновик (1, 0) с её составом, моделями
-    и описанием источника; встроенный при редакции 1 — 6 + 11 + 7 строк состава по видам."""
-    await insert_all(R1)
+    и описанием источника, и без справочника; встроенный при редакции 1 — 6 + 11 + 7 строк."""
+    if not str(source).endswith("-bare"):
+        await insert_all(R1)
     ids = await sources()
     done = await call(committed, copy_of(ids[source], name))
     set_id, [version_id] = await ids_of(name)
@@ -180,8 +191,13 @@ COPY_REFUSED: dict[str, tuple[str, Any, str]] = {
     "name-taken": (" входящий КЛИЕНТ ", "v1", "имя занято: Входящий клиент — выберите другое имя"),
     "draft": (COPY, "draft", UNPUBLISHED),
     "no-version": (COPY, 999, "версии набора с id 999 нет — перечитайте наборы"),
+    "name-201": (
+        "и" * 201,
+        "v1",
+        "имя набора — от 1 до 200 знаков без пробелов по краям — поправьте имя",
+    ),
     # копия встроенного без справочника — снимок `codes_of` не из чего (сверх строки)
-    "builtin-without-reference": (COPY, "builtin", NOT_LOADED),
+    "builtin-without-reference": (COPY, "builtin-bare", NOT_LOADED),
 }
 
 
@@ -189,9 +205,9 @@ COPY_REFUSED: dict[str, tuple[str, Any, str]] = {
     ("name", "source", "end"), list(COPY_REFUSED.values()), ids=list(COPY_REFUSED)
 )
 async def test_a333_copy_refusals(committed: AsyncEngine, name: str, source: Any, end: str) -> None:
-    """A333: занятое имя, копия черновика, версии с id 999 нет — отказ словами; строки с `xmin` те
-    же, сессия не в транзакции, замок снят."""
-    if source != "builtin" or name != COPY:
+    """A333: занятое имя, имя длиннее 200, копия черновика, версии с id 999 нет — отказ словами;
+    строки с `xmin` те же, сессия не в транзакции, замок снят."""
+    if not str(source).endswith("-bare"):
         await insert_all(R1)
     ids = await sources()
     before = await snapshot()

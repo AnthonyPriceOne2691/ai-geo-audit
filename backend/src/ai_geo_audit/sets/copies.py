@@ -20,7 +20,8 @@ COPIED: Final = "скопирован: черновик 1"
 UNPUBLISHED: Final = (
     "копируется опубликованная версия — опубликуйте черновик или возьмите активную версию"
 )
-#: Версия и её набор столбцами, а не объектами: удержанный вызывающим объект прячет чужую правку.
+#: Версия и её набор — столбцами, а не объектами: удержанный вызывающим объект прячет чужую правку;
+#: состав встроенного — `codes_of` (его вид, имя и статус неизменны).
 _SOURCE: Final = select(
     CheckSetVersion.status, CheckSetVersion.platform_models, CheckSet.kind, CheckSet.description
 ).join_from(CheckSetVersion, CheckSet)
