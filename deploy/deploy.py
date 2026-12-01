@@ -51,7 +51,8 @@ PS_ALL = ("docker", "ps", "--all", "--quiet", "--no-trunc")
 INSPECT_FORMAT = (
     '{"id":{{json .Id}},"name":{{json .Name}},"labels":{{json .Config.Labels}},'
     '"state":{{json .State}},"restarts":{{json .RestartCount}},'
-    '"memory":{{json .HostConfig.Memory}},"ports":{{json .HostConfig.PortBindings}}}'
+    '"memory":{{json .HostConfig.Memory}},"ports":{{json .HostConfig.PortBindings}},'
+    '"image":{{json .Config.Image}}}'
 )
 INSPECT = ("docker", "container", "inspect", "--format", INSPECT_FORMAT)
 SNAPSHOT_FIELDS = ("Id", "StartedAt", "RestartCount", "здоровье")
@@ -538,6 +539,7 @@ class Container(NamedTuple):
     memory: int
     ports: dict[str, object]
     running: bool
+    image: str
 
 
 def parse_container(line: str) -> Container:
@@ -554,6 +556,7 @@ def parse_container(line: str) -> Container:
         int(raw["memory"] or 0),
         raw["ports"] or {},
         bool(state["Running"]),
+        str(raw["image"]),
     )
 
 
@@ -1433,13 +1436,14 @@ def db_volume(config: Mapping[str, Any]) -> str:
     return name
 
 
-def our_db(ctx: Context) -> Container | None:
-    """Контейнер db нашего проекта — и остановленный; нет — `None`."""
-    pattern = re.compile(f"{PROJECT}-db-[0-9]+")
-    found = [
-        c for c in containers(ctx.runner) if c.project == PROJECT and pattern.fullmatch(c.name)
-    ]
-    return found[0] if found else None
+def our_containers(ctx: Context) -> dict[str, Container]:
+    """Контейнеры нашего проекта по сервису — и остановленные."""
+    pattern = re.compile(f"{PROJECT}-([a-z]+)-[0-9]+")
+    found: dict[str, Container] = {}
+    for item in containers(ctx.runner):
+        if item.project == PROJECT and (match := pattern.fullmatch(item.name)):
+            found.setdefault(match[1], item)
+    return found
 
 
 def copy_name(sha: str) -> str:
@@ -1461,17 +1465,16 @@ def revision(ctx: Context, env: Mapping[str, str]) -> tuple[str, str]:
     return "".join(f"{rev}\n" for rev in found), f"ревизия {', '.join(found)}"
 
 
-def version_text(ctx: Context, sha: str) -> str:
+def version_text(sha: str, live: Mapping[str, str]) -> str:
     """К какой версии кода копия (по разведке 2026-11-30): SHA выката, перед которым она снята, и
-    прежние строки образов файла сервера — до записи новых; других значений файла в нём нет."""
-    prior = read_env(ctx.files, ctx.paths.env_file).values
-    rows = [f"UP_SHA={sha}", *(f"{name}={prior.get(name, '')}" for name in IMAGES)]
-    return "# копия перед выкатом UP_SHA; образы — прежние строки файла сервера\n" + "".join(
-        f"{row}\n" for row in rows
-    )
+    образы живых api и web — с ними работала эта база; строки файла сервера после прерванного
+    `up` могли уже смениться (решение ведущей 2026-12-01)."""
+    says = "образы — у контейнеров api и web" if any(live.values()) else "контейнеров api и web нет"
+    rows = [f"UP_SHA={sha}", *(f"{name}={live.get(name, '')}" for name in IMAGES)]
+    return f"# копия перед выкатом UP_SHA; {says}\n" + "".join(f"{row}\n" for row in rows)
 
 
-def take_copy(ctx: Context, sha: str, env: Mapping[str, str]) -> str:
+def take_copy(ctx: Context, sha: str, env: Mapping[str, str], live: Mapping[str, str]) -> str:
     """Копия `pg_dump -Fc` потоком во временный файл 600, код 0 и начало `PGDMP` — переименование;
     рядом — ревизия и версия; затем старшие свои копии сверх пяти. Не снялась — каталог копии
     снят."""
@@ -1495,7 +1498,7 @@ def take_copy(ctx: Context, sha: str, env: Mapping[str, str]) -> str:
         ctx.files.rename(temp, where / "db.dump")
         kept, said = revision(ctx, env)
         ctx.files.write(where / "revision", kept.encode())
-        ctx.files.write(where / "version", version_text(ctx, sha).encode())
+        ctx.files.write(where / "version", version_text(sha, live).encode())
     except BaseException as exc:
         with contextlib.suppress(OSError, RefusedError):
             ctx.files.remove_dir(where)
@@ -1532,7 +1535,8 @@ def predeploy_copy(
     ):
         rep.line("копия базы: базы нет — копии нет: первый выкат")
         return
-    db = our_db(ctx)
+    mine = our_containers(ctx)
+    db = mine.get("db")
     if db is None:
         raise RefusedError(
             "том базы есть, контейнера db нет — поднять прежний db прежней версией и повторить up"
@@ -1554,12 +1558,16 @@ def predeploy_copy(
             if not db.running
             else "db ещё не был здоров — дождались здоровья прежнего контейнера"
         )
-    rep.line(f"копия базы: {take_copy(ctx, sha, env)}")
+    images = zip(IMAGES, ("api", "web"), strict=True)
+    live = {name: getattr(mine.get(svc), "image", "") for name, svc in images}
+    rep.line(f"копия базы: {take_copy(ctx, sha, env, live)}")
 
 
 #: db и redis — по дайджестам файла compose; скрипт ролей — команда README «Роли базы», как у
 #: оракула (расхождение 9, L146).
-BASE_TIMEOUT, ROLES_TIMEOUT = 180.0, 60.0
+#: Предел ролей — выше `lock_timeout` 120 с самого `roles.sql`: отказ по замку отвечает база
+#: (решение ведущей 2026-12-01; план — 60 с).
+BASE_TIMEOUT, ROLES_TIMEOUT = 180.0, 150.0
 ROLES_SH = (
     'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" '
     "-f /docker-entrypoint-initdb.d/roles.sql"
@@ -1568,11 +1576,21 @@ ROLES_SH = (
 
 def write_images(ctx: Context, refs: Sequence[str]) -> None:
     """Строки «пишет выкат» файла сервера — `<путь>@<дайджест>` backend и web; прочие строки —
-    побайтно; запись — функцией файлов, 600. Имён нет — отказ «env-init»."""
-    current = ctx.files.read(ctx.paths.env_file)[0]
+    побайтно; запись — функцией файлов, 600. Имён или файла нет — отказ «env-init»; строку с
+    отступом или иного вида замена не берёт — новый текст сверяется разбором до записи."""
+    try:
+        current = ctx.files.read(ctx.paths.env_file)[0]
+    except FileNotFoundError:
+        raise RefusedError("файла окружения нет — сначала env-init") from None
     if missing := [n for n in IMAGES if n not in parse_env(current, "файл окружения")]:
         raise RefusedError(f"в файле окружения нет имён: {', '.join(missing)} — env-init")
-    ctx.files.write(ctx.paths.env_file, replaced(current, images_env(refs)).encode())
+    lines = images_env(refs)
+    new = replaced(current, lines)
+    written = parse_env(new, "файл окружения")
+    if odd := [name for name in IMAGES if written[name] != lines[name]]:
+        why = "не заменились — отступ или иной вид строки: поправить руками и повторить up"
+        raise RefusedError(f"строки {', '.join(odd)} в файле окружения {why}")
+    ctx.files.write(ctx.paths.env_file, new.encode())
 
 
 def raise_base(ctx: Context, rep: Report, env: Mapping[str, str], done: list[str]) -> None:
