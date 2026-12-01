@@ -42,6 +42,7 @@ def inspect_line(
     started: str = "2026-11-18T09:12:09.152063244Z",
     memory: int = 0,
     ports: dict[str, list[dict[str, str]]] | None = None,
+    image: str = "",
 ) -> str:
     """Строка ответа `docker container inspect --format <INSPECT>` — форма раннера: без пробелов,
     у узлов-карт ключи по алфавиту; `health=None` — узла `Health` нет."""
@@ -57,7 +58,9 @@ def inspect_line(
     labels |= {"com.docker.compose.service": service}
     node = {"id": cid(name), "name": "/" + name, "labels": labels if project else {}}
     node |= {"state": dict(sorted(state.items())), "restarts": 0, "memory": memory}
-    return json.dumps(node | {"ports": ports or {}}, separators=(",", ":"))
+    # Образ — `{{json .Config.Image}}`: ссылка, по которой контейнер создан (проба
+    # 2026-12-01T08:44:34Z, docker 29.9.3: «alpine:latest»).
+    return json.dumps(node | {"ports": ports or {}, "image": image}, separators=(",", ":"))
 
 
 def vary(line: str, **changes: object) -> str:
@@ -98,9 +101,14 @@ def server_machine(
     return lines
 
 
+#: Образ api прежнего выката — выдуман по виду ссылки файла сервера.
+PRIOR_API = "ghcr.io/example-owner/ai-geo-audit-backend@sha256:" + "aa" * 32
+
+
 def ours() -> list[str]:
     """Наш стек после выката — в снимок соседа не входит (форма — раннер)."""
-    return [inspect_line(f"ai-geo-audit-{s}-1", "ai-geo-audit") for s in ("api", "db")]
+    api = inspect_line("ai-geo-audit-api-1", "ai-geo-audit", image=PRIOR_API)
+    return [api, inspect_line("ai-geo-audit-db-1", "ai-geo-audit")]
 
 
 def listening(ports: tuple[str, str] = ("9101", "9102")) -> str:
@@ -387,6 +395,32 @@ NO_IMAGES = (
     "a value: образ бэкенда по дайджесту — пишет выкат\n"
     "error while interpolating services.web.image: required variable WEB_IMAGE is missing a "
     "value: образ фронта по дайджесту — пишет выкат\n"
+)
+#: Первый подъём db и redis — контейнеров и тома ещё нет (П5-б, 14:28:56Z, compose 5.7.1):
+#: код 0, сеть, том и оба контейнера заводятся, ждут здоровья; имя проекта — наше.
+UP_BASE_FIRST = "".join(
+    f" {pair} \n"
+    for pair in (
+        "Network ai-geo-audit_data Creating",
+        "Volume ai-geo-audit_db-data Creating",
+        "Volume ai-geo-audit_db-data Created",
+        "Network ai-geo-audit_data Created",
+        *(
+            f"Container ai-geo-audit-{s}-1 {e}"
+            for e in ("Creating", "Created")
+            for s in ("redis", "db")
+        ),
+        *(
+            f"Container ai-geo-audit-{s}-1 {e}"
+            for e in ("Starting", "Started")
+            for s in ("redis", "db")
+        ),
+        *(
+            f"Container ai-geo-audit-{s}-1 {e}"
+            for e in ("Waiting", "Healthy")
+            for s in ("db", "redis")
+        ),
+    )
 )
 #: db не стал здоров — код 1 (текст выдуман: скрипт судит только код).
 UP_BASE_FAILED = " Container ai-geo-audit-db-1 Waiting \ncontainer ai-geo-audit-db-1 is unhealthy\n"

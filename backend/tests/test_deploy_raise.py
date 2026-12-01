@@ -147,6 +147,7 @@ def test_a188_temp_file_600_from_creation_renamed_after_code_0(ctx: Any) -> None
         pytest.param((1, b"", rec.DUMP_REFUSED), "pg_dump — код 1 — запустить руками", id="code"),
         pytest.param((0, b"not a dump\n", ""), "начало файла — не PGDMP", id="not-pgdmp"),
         pytest.param((-9, rec.DUMP, ""), "pg_dump — код -9 — запустить руками", id="signal"),
+        pytest.param((2, b"", ""), "pg_dump — код 2 — запустить руками", id="two"),
         pytest.param(
             tool.TimedOutError("docker compose: не уложилась в 300 с — повторить позже"),
             "docker compose: не уложилась в 300 с — повторить позже",
@@ -334,30 +335,57 @@ def test_a188_revision_not_read_is_named_and_the_copy_stays(ctx: Any, answer: An
     assert line in rows(log)
 
 
-def test_copy_names_the_deploy_sha_and_the_previous_image_lines(ctx: Any) -> None:
-    """Сверх плана (решение ведущей 2026-11-30, по разведке 2026-11-30): рядом с копией — файл
-    версии: SHA выката целиком и прежние строки образов файла сервера, к какой версии кода
-    копия; 600; других значений файла сервера в нём нет."""
-    prior = {
-        "BACKEND_IMAGE": f"{PATH}-backend@sha256:{'11' * 32}",
-        "WEB_IMAGE": f"{PATH}-web@sha256:{'22' * 32}",
-    }
-    write_env(ctx, server_values(**prior))
+PRIOR_WEB = f"{PATH}-web@sha256:{'bb' * 32}"
+
+
+def version_of(ctx: Any, name: str) -> list[str]:
+    kept = copies(ctx) / name / "version"
+    return kept.read_text(encoding="utf-8").splitlines() if kept.is_file() else []
+
+
+def test_copy_names_the_deploy_sha_and_the_live_images(ctx: Any) -> None:
+    """Сверх плана (решение ведущей 2026-11-30, по разведке 2026-11-30; пункт 8 приёмки
+    2026-12-01): рядом с копией — файл версии: SHA выката целиком и образы живых контейнеров api
+    и web — с ними работала база; 600; значений файла сервера в нём нет."""
+    web = rec.inspect_line("ai-geo-audit-web-1", "ai-geo-audit", image=PRIOR_WEB)
+    ctx.runner.become([*rec.server_machine(), *rec.ours(), web])
+    write_env(ctx, server_values(BACKEND_IMAGE=PINNED["backend"], WEB_IMAGE=PINNED["web"]))
     code, _log = up(ctx, *GOOD)
     assert code == 0
     names = listed(copies(ctx))
     assert len(names) == 1
-    kept = copies(ctx) / names[0] / "version"
-    text = kept.read_text(encoding="utf-8") if kept.is_file() else ""
-    assert text.splitlines()[1:] == [
+    text = version_of(ctx, names[0])
+    assert text == [
+        "# копия перед выкатом UP_SHA; образы — у контейнеров api и web",
         f"UP_SHA={rec.SHA}",
-        f"BACKEND_IMAGE={prior['BACKEND_IMAGE']}",
-        f"WEB_IMAGE={prior['WEB_IMAGE']}",
+        f"BACKEND_IMAGE={rec.PRIOR_API}",
+        f"WEB_IMAGE={PRIOR_WEB}",
     ]
-    assert text.startswith("# ")
-    assert stat.S_IMODE(kept.stat().st_mode) == 0o600
-    others = [v for k, v in server_values().items() if k not in prior and len(v) > 6]
-    assert [value for value in others if value in text] == []
+    assert stat.S_IMODE((copies(ctx) / names[0] / "version").stat().st_mode) == 0o600
+    others = [v for k, v in server_values().items() if len(v) > 6]
+    assert [value for value in others if value in "\n".join(text)] == []
+
+
+def test_version_after_an_interrupted_up_names_the_live_images(ctx: Any) -> None:
+    """Пункт 8 приёмки (решение ведущей 2026-12-01): отказ после записи строк образов — новые
+    дайджесты уже в файле сервера, а api прежний; следующий `up` пишет в файл версии образ живого
+    api, а не строку файла сервера. Контейнера web нет — пусто."""
+    ctx.runner.answers["compose up db redis"] = (1, "", rec.UP_BASE_FAILED)
+    assert up(ctx, *GOOD)[0] == 1
+    assert f"BACKEND_IMAGE={PINNED['backend']}" in ctx.paths.env_file.read_text(encoding="utf-8")
+    ctx.runner.answers["compose up db redis"] = None
+    assert up(ctx, *GOOD)[0] == 0
+    newest = listed(copies(ctx))[-1]
+    assert version_of(ctx, newest)[2:] == [f"BACKEND_IMAGE={rec.PRIOR_API}", "WEB_IMAGE="]
+
+
+def test_version_without_api_and_web_says_so(ctx: Any) -> None:
+    """Пункт 8 приёмки: контейнеров api и web нет (том и db есть) — так и сказано, строки пусты."""
+    ctx.runner.become([*rec.server_machine(), rec.ours()[1]])
+    assert up(ctx, *GOOD)[0] == 0
+    [name] = listed(copies(ctx))
+    assert version_of(ctx, name)[0] == "# копия перед выкатом UP_SHA; контейнеров api и web нет"
+    assert version_of(ctx, name)[2:] == ["BACKEND_IMAGE=", "WEB_IMAGE="]
 
 
 #: Срез 2: строки хода и что сделано к отказу на каждом шаге.
@@ -380,11 +408,11 @@ def last_log(ctx: Any) -> str:
 
 def test_image_lines_by_digest_written_after_the_copy_before_db_and_redis(ctx: Any) -> None:
     """Срез 2 (план, «пишет выкат»): строки BACKEND_IMAGE и WEB_IMAGE — `<путь>@<дайджест>`
-    флагов, прочие строки файла сервера — побайтно, и заметка с пробелами в конце, и пустая
-    строка; права 600; запись — после копии и до подъёма db и redis: на копии файл прежний, на
-    подъёме — новый."""
+    флагов, прочие строки файла сервера — побайтно: заметка с пробелами в конце, пустая строка и
+    соседнее имя с той же приставкой; права 600; запись — после копии и до подъёма db и redis: на
+    копии файл прежний, на подъёме — новый."""
     with ctx.paths.env_file.open("a", encoding="utf-8") as tail:
-        tail.write("# заметка владельца  \n\n")
+        tail.write("# заметка владельца  \n\nBACKEND_IMAGE_OLD=ссылка владельца\n")
     before = ctx.paths.env_file.read_text(encoding="utf-8")
     ctx.runner.watch = ctx.paths.env_file
     code, _log = up(ctx, *GOOD)
@@ -399,14 +427,65 @@ def test_image_lines_by_digest_written_after_the_copy_before_db_and_redis(ctx: A
     assert after(ctx, "копия базы: 2") < after(ctx, WRITTEN) < after(ctx, BASE_UP)
 
 
-def test_server_file_without_image_names_is_a_refusal_before_changes(ctx: Any) -> None:
-    """Срез 2: в файле сервера нет строк «пишет выкат» — отказ «env-init», файл не тронут; копия
-    уже снята — она не изменение стека и файла сервера."""
-    values = {k: v for k, v in server_values().items() if k not in IMAGES}
-    write_env(ctx, values)
-    said = refusal(ctx, *GOOD, machine=True, allow=STARTS)
-    assert said == "в файле окружения нет имён: BACKEND_IMAGE, WEB_IMAGE — env-init"
+@pytest.mark.parametrize(
+    ("drop", "tail", "said"),
+    [
+        pytest.param(
+            ("BACKEND_IMAGE", "WEB_IMAGE"),
+            "",
+            "в файле окружения нет имён: BACKEND_IMAGE, WEB_IMAGE — env-init",
+            id="both",
+        ),
+        pytest.param(
+            ("WEB_IMAGE",), "", "в файле окружения нет имён: WEB_IMAGE — env-init", id="one"
+        ),
+        pytest.param(
+            ("BACKEND_IMAGE",),
+            "# BACKEND_IMAGE=в заметке\n",
+            "в файле окружения нет имён: BACKEND_IMAGE — env-init",
+            id="only-in-a-note",
+        ),
+        pytest.param(
+            ("BACKEND_IMAGE",),
+            "  BACKEND_IMAGE=\n",
+            "строки BACKEND_IMAGE в файле окружения не заменились — отступ или иной вид строки: "
+            "поправить руками и повторить up",
+            id="indented",
+        ),
+    ],
+)
+def test_server_file_lines_not_writable_are_a_refusal_before_changes(
+    ctx: Any, drop: tuple[str, ...], tail: str, said: str
+) -> None:
+    """Срез 2 (находка 7, мелочи 2, 3 и 6 третьей 2026-12-01): в файле сервера нет строк «пишет
+    выкат», одной из двух, имя есть только в заметке, или строка с отступом, которую замена не
+    берёт, — отказ до записи, в отказе только недостающие имена; файл побайтно прежний; строки
+    «строки образов … по дайджесту» нет."""
+    write_env(ctx, {k: v for k, v in server_values().items() if k not in drop})
+    with ctx.paths.env_file.open("a", encoding="utf-8") as end:
+        end.write(tail)
+    before = ctx.paths.env_file.read_bytes()
+    assert refusal(ctx, *GOOD, machine=True, allow=STARTS) == said
+    assert ctx.paths.env_file.read_bytes() == before
+    assert WRITTEN not in rows(last_log(ctx))
     assert calls_of(ctx, *UP_BASE) == []
+
+
+def test_server_file_gone_before_the_write_is_an_env_init_refusal(
+    ctx: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Срез 2 (мелочь 8 третьей 2026-12-01): файл сервера снят между `check` и записью строк —
+    отказ «env-init», как у `put-secret`, а не «сбой скрипта»."""
+    real = tool.predeploy_copy
+
+    def copy_then_lose(*args: Any) -> None:
+        real(*args)
+        ctx.paths.env_file.unlink()
+
+    monkeypatch.setattr(tool, "predeploy_copy", copy_then_lose)
+    code, log = up(ctx, *GOOD)
+    assert code == 1
+    assert rows(log)[-1] == "итог: отказ — файла окружения нет — сначала env-init"
 
 
 def test_db_and_redis_by_compose_digests_with_their_limit(ctx: Any) -> None:
@@ -427,6 +506,21 @@ def test_db_and_redis_by_compose_digests_with_their_limit(ctx: Any) -> None:
             id="code",
         ),
         pytest.param(
+            (-9, "", ""),
+            "db и redis не поднялись — код -9: docker compose ps и logs db redis",
+            id="signal",
+        ),
+        pytest.param(
+            (2, "", ""),
+            "db и redis не поднялись — код 2: docker compose ps и logs db redis",
+            id="two",
+        ),
+        pytest.param(
+            tool.RefusedError("docker compose: не запустилась (выдумано)"),
+            "docker compose: не запустилась (выдумано)",
+            id="not-started",
+        ),
+        pytest.param(
             tool.TimedOutError("docker compose: не уложилась в 210 с — повторить позже"),
             "db и redis не поднялись за 180 с — docker compose ps и logs db redis",
             id="time-limit",
@@ -436,8 +530,9 @@ def test_db_and_redis_by_compose_digests_with_their_limit(ctx: Any) -> None:
 def test_db_and_redis_not_up_is_a_refusal_naming_what_is_done(
     ctx: Any, answer: Any, reason: str
 ) -> None:
-    """Срез 2: db и redis не поднялись — отказ словами и что смотреть; строки образов и подъём
-    названы сделанным (L205); скрипт ролей не зовётся."""
+    """Срез 2: db и redis не поднялись — отказ словами и что смотреть, на любом коде не 0 и на
+    сигнале; иной отказ исполнителя — своими словами, не «предел»; строки образов и подъём
+    названы сделанным (L205), строки «подняты, здоровы» нет; скрипт ролей не зовётся."""
     ctx.runner.answers["compose up db redis"] = answer
     code, log = up(ctx, *GOOD)
     assert code == 1
@@ -446,15 +541,17 @@ def test_db_and_redis_not_up_is_a_refusal_naming_what_is_done(
         f"отказ после изменений: сделано — {BASE_DONE}",
         f"итог: отказ — {reason}",
     ]
+    assert BASE_UP not in rows(log)
     assert calls_of(ctx, *IN_DB, ROLES_SH) == []
 
 
 def test_roles_script_by_the_readme_command_with_its_limit(ctx: Any) -> None:
     """Срез 2, расхождение 9: скрипт ролей — та же команда, что README «Роли базы» (L146), после
-    подъёма db и redis; предел 60 с."""
+    подъёма db и redis; предел 150 с — выше `lock_timeout` 120 с самого скрипта (решение ведущей
+    2026-12-01)."""
     code, _log = up(ctx, *GOOD)
     assert code == 0
-    assert calls_of(ctx, *IN_DB, ROLES_SH) == [((*head(ctx), *IN_DB, ROLES_SH), IMAGES, 60.0)]
+    assert calls_of(ctx, *IN_DB, ROLES_SH) == [((*head(ctx), *IN_DB, ROLES_SH), IMAGES, 150.0)]
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     block = readme.split("  docker compose exec -T db sh -c \\\n", 1)[1].split("  ```", 1)[0]
     script = re.sub(r"\\\n\s*", "", block).strip().strip("'")
@@ -471,9 +568,24 @@ def test_roles_script_by_the_readme_command_with_its_limit(ctx: Any) -> None:
             id="code",
         ),
         pytest.param(
-            tool.TimedOutError("docker compose: не уложилась в 60 с — повторить позже"),
-            "скрипт ролей не уложился в 60 с — запустить руками командой README «Роли базы»",
+            (-9, "", ""),
+            "скрипт ролей: код -9 — запустить руками командой README «Роли базы»",
+            id="signal",
+        ),
+        pytest.param(
+            (2, "", ""),
+            "скрипт ролей: код 2 — запустить руками командой README «Роли базы»",
+            id="two",
+        ),
+        pytest.param(
+            tool.TimedOutError("docker compose: не уложилась в 150 с — повторить позже"),
+            "скрипт ролей не уложился в 150 с — запустить руками командой README «Роли базы»",
             id="time-limit",
+        ),
+        pytest.param(
+            tool.RefusedError("docker compose: не запустилась (выдумано)"),
+            "docker compose: не запустилась (выдумано)",
+            id="not-started",
         ),
     ],
 )
@@ -489,6 +601,7 @@ def test_roles_refusal_names_the_code_not_the_output(ctx: Any, answer: Any, reas
         f"итог: отказ — {reason}",
     ]
     assert "canceling statement" not in log
+    assert ROLES_DONE not in rows(log)
 
 
 def test_first_deploy_writes_the_lines_and_raises_db_and_redis(ctx: Any) -> None:
@@ -501,6 +614,8 @@ def test_first_deploy_writes_the_lines_and_raises_db_and_redis(ctx: Any) -> None
     found = rows(log)
     assert FIRST in found and WRITTEN in found and BASE_UP in found and ROLES_DONE in found
     assert UNTOUCHED not in found
+    names = {json.loads(line)["name"] for line in ctx.runner.lines.values()}
+    assert {"/ai-geo-audit-db-1", "/ai-geo-audit-redis-1"} <= names  # подъём их завёл
 
 
 def test_a188_copy_dir_removed_on_a_script_failure(
@@ -660,7 +775,7 @@ def test_a188_refusal_inside_the_copy_is_named_as_such(
     """A188, первая строка (мелочь третьей 2026-11-30): любой свой отказ внутри копии — с приставкой
     «копия не снята:», каталог копии снят."""
 
-    def fail(made: Any, sha: str) -> str:
+    def fail(*_args: Any) -> str:
         raise tool.RefusedError("иной отказ внутри копии (выдуман)")
 
     monkeypatch.setattr(tool, "version_text", fail)
@@ -683,3 +798,12 @@ def test_up_help_names_what_this_version_does() -> None:
     """Мелочь третьей 2026-11-30: справка `up` — что выкат делает в этой версии."""
     said = tool.COMMANDS["up"][1]
     assert "копия базы" in said and "db и redis" in said and "стек не поднимает" not in said
+
+
+def test_inspect_format_asks_for_the_fields_the_records_carry() -> None:
+    """Пункт 8 приёмки (решение ведущей 2026-12-01): формат `docker container inspect` скрипта
+    просит ровно те поля, что несут записи снимка, и образ контейнера среди них (проба
+    2026-12-01T08:44:34Z): иначе подставка отвечала бы полем, которого настоящий docker не даст."""
+    asked = re.findall(r'"(\w+)":\{\{json', tool.INSPECT_FORMAT)
+    record = json.loads(rec.inspect_line("ai-geo-audit-api-1", "ai-geo-audit", image="x"))
+    assert asked == list(record) and "image" in asked

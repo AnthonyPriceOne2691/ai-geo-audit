@@ -181,7 +181,9 @@ class FakeRunner:
             "start api": (0, rec.config_good("api", 35)),
             "revision": (0, rec.REVISION),
             "compose start db": (0, "", rec.START_DB),
-            "compose up db redis": (0, "", rec.UP_BASE),
+            # По машине (`raise_base_on_machine`): нет db и redis — заводит их, запись первого
+            # подъёма; есть — запись запущенных.
+            "compose up db redis": None,
             "roles": (0, rec.ROLES_OK),
         }
         #: Файл, чьё содержимое снимается в момент каждой команды (`seen`): порядок записи файла
@@ -280,6 +282,8 @@ class FakeRunner:
         if argv[:3] == ("docker", "network", "rm"):
             return self.drop_network(argv[3])
         key = answer_key(argv)
+        if key == "compose up db redis" and self.answers[key] is None:
+            return self.raise_base_on_machine()
         if key and key.startswith("start "):
             self.start_networks(key.removeprefix("start "))
         if key in self.answers:
@@ -299,6 +303,18 @@ class FakeRunner:
             found = [v for v in self.volumes if part in json.loads(v)["name"]]
             return tool.Result(0, "".join(f"{v}\n" for v in found), "")
         raise AssertionError("команда без записи: " + " ".join(argv[:3]))
+
+    def raise_base_on_machine(self) -> Any:
+        """`up -d --wait db redis`: недостающие db и redis появляются запущенными и здоровыми, с
+        образами файла compose; запись — первого подъёма или запущенных (П5-б и П1)."""
+        have = {json.loads(line)["name"].lstrip("/") for line in self.lines.values()}
+        new = [
+            rec.inspect_line(name, "ai-geo-audit", image=base_images()[service])
+            for service in ("db", "redis")
+            if (name := f"ai-geo-audit-{service}-1") not in have
+        ]
+        self.become([*self.lines.values(), *new])
+        return tool.Result(0, "", rec.UP_BASE_FIRST if new else rec.UP_BASE)
 
     def start_networks(self, service: str) -> None:
         """`compose run` заводит сети сервиса из файла compose, которых нет (compose 5.7.1: флага
