@@ -377,6 +377,17 @@ UP_BASE = "".join(
     )
     for service in services.split()
 )
+#: Вызов compose с наложением без BACKEND_IMAGE и WEB_IMAGE в окружении — проба
+#: 2026-11-30T15:12:49Z (compose 5.7.1, наши оба файла, `config --format json` с выдуманным файлом
+#: окружения): код 1, три строки stderr.
+NO_IMAGES = (
+    "error while interpolating services.api.image: required variable BACKEND_IMAGE is missing a "
+    "value: образ бэкенда по дайджесту — пишет выкат\n"
+    "error while interpolating services.migrate.image: required variable BACKEND_IMAGE is missing "
+    "a value: образ бэкенда по дайджесту — пишет выкат\n"
+    "error while interpolating services.web.image: required variable WEB_IMAGE is missing a "
+    "value: образ фронта по дайджесту — пишет выкат\n"
+)
 #: db не стал здоров — код 1 (текст выдуман: скрипт судит только код).
 UP_BASE_FAILED = " Container ai-geo-audit-db-1 Waiting \ncontainer ai-geo-audit-db-1 is unhealthy\n"
 #: Скрипт ролей командой README на поднятом томе (П5-в, 14:29:16Z): код 0, 30 строк stdout,

@@ -191,15 +191,20 @@ def test_a186_a183_links_are_not_followed(ctx, tmp_path: Path, capsys) -> None:
     assert "4242" not in ctx.out.getvalue() + "".join(capsys.readouterr())
 
 
-def test_a188_copy_file_functions_stay_in_own_roots(ctx, tmp_path: Path) -> None:
+def test_a188_copy_file_functions_stay_in_own_roots(ctx, tmp_path: Path, monkeypatch) -> None:
     """A186, A188: поток копии — новый свой файл сразу 600, второй раз тот же — отказ ОС; начало
     файла — байтами; снятие своего каталога — файлы в нём и он сам, ссылка внутри снимается как
     ссылка; вложенный каталог — отказ; чужой путь — отказ, чужое цело."""
     where = ctx.paths.backups / "predeploy" / "c1"
     where.mkdir(parents=True)
-    with ctx.files.stream(where / ".db.dump.tmp") as fd:
-        assert stat.S_IMODE(os.fstat(fd).st_mode) == 0o600
-        os.write(fd, b"PGDMP\x00\xff")
+    synced: list[int] = []
+    real_fsync = os.fsync
+    with monkeypatch.context() as patch:
+        patch.setattr(tool.os, "fsync", lambda fd: synced.append(fd) or real_fsync(fd))
+        with ctx.files.stream(where / ".db.dump.tmp") as fd:
+            assert stat.S_IMODE(os.fstat(fd).st_mode) == 0o600
+            os.write(fd, b"PGDMP\x00\xff")
+    assert synced == [fd]  # поток на диске до закрытия
     assert ctx.files.head(where / ".db.dump.tmp", 5) == b"PGDMP"
     with pytest.raises(FileExistsError), ctx.files.stream(where / ".db.dump.tmp"):
         pass
@@ -209,12 +214,14 @@ def test_a188_copy_file_functions_stay_in_own_roots(ctx, tmp_path: Path) -> None
     for act in (
         lambda: ctx.files.stream(foreign / "y").__enter__(),
         lambda: ctx.files.remove_dir(foreign),
+        lambda: ctx.files.head(foreign / "x", 5),
     ):
         with pytest.raises(Refused, match="вне своих корней"):
             act()
     (where / "inner").mkdir()
     with pytest.raises(Refused, match="c1: внутри каталог inner — разобрать руками"):
         ctx.files.remove_dir(where)
+    assert sorted(p.name for p in where.iterdir()) == [".db.dump.tmp", "inner"]  # ничего не снято
     (where / "inner").rmdir()
     (where / "link").symlink_to(foreign / "x")
     ctx.files.remove_dir(where)

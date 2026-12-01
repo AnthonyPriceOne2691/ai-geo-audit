@@ -108,6 +108,16 @@ def forbidden(argv: tuple[str, ...], ours: set[str]) -> str | None:
     return None
 
 
+def without_images(argv: tuple[str, ...], env: dict[str, str] | None) -> bool:
+    """Вызов compose нашего стека с подстановками, а образов в окружении нет: compose откажет на
+    `${BACKEND_IMAGE:?…}` наложения (проба 2026-11-30T15:12:49Z); `config --no-interpolate` —
+    без подстановок."""
+    ours = argv[:4] == ("docker", "compose", "--project-name", "ai-geo-audit")
+    given = env or {}
+    has = bool(given.get("BACKEND_IMAGE")) and bool(given.get("WEB_IMAGE"))
+    return ours and "--no-interpolate" not in argv and not has
+
+
 def answer_key(argv: tuple[str, ...]) -> str | None:
     """Ключ ответа подставного исполнителя для команд машины `deploy.py check`; чужая форма
     команды — без ключа, то есть «команда без записи»."""
@@ -180,7 +190,7 @@ class FakeRunner:
         self.seen: list[bytes | None] = []
         #: Поток `pg_dump -Fc` — (код, байты, stderr) или отказ исполнителя; права файла потока —
         #: в момент команды.
-        self.dump: tuple[int, bytes, str] | Exception = (0, rec.DUMP, "")
+        self.dump: tuple[int, bytes, str] | BaseException = (0, rec.DUMP, "")
         self.stream_modes: list[int] = []
         #: Сети, к которым подключено чужое: `docker network rm` их не снимает.
         self.attached: set[str] = set()
@@ -208,6 +218,8 @@ class FakeRunner:
         self.timeouts.append(timeout)
         if rule := forbidden(argv, self.ours):
             raise AssertionError(f"запрещённая команда ({rule}): {' '.join(argv[:3])}")
+        if without_images(argv, env):
+            return tool.Result(1, "", rec.NO_IMAGES)
         if argv[:1] == ("git",):
             key = (
                 GIT_READS.get(argv[4:])
@@ -248,7 +260,7 @@ class FakeRunner:
         if fd is None:
             raise AssertionError("pg_dump без потока в файл: вывод строкой портит двоичную копию")
         self.stream_modes.append(stat.S_IMODE(os.fstat(fd).st_mode))
-        if isinstance(self.dump, Exception):
+        if isinstance(self.dump, BaseException):  # и обрыв: KeyboardInterrupt — не Exception
             raise self.dump
         code, data, err = self.dump
         os.write(fd, data)

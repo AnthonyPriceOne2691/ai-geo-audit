@@ -13,6 +13,7 @@ import json
 import os
 import re
 import stat
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +56,8 @@ NAME_RE = re.compile(r"\d{8}T\d{12}Z-" + rec.SHA[:12])
 FIRST = "копия базы: базы нет — копии нет: первый выкат"
 NO_DB = "том базы есть, контейнера db нет — поднять прежний db прежней версией и повторить up"
 DOWN = "копию снять нельзя: db не поднимается — docker compose logs db; ход — last"
+STOPPED = "db был остановлен — запущен прежний контейнер, здоров"
+WAITED = "db ещё не был здоров — дождались здоровья прежнего контейнера"
 
 
 def db_line(**state: Any) -> str:
@@ -143,6 +146,7 @@ def test_a188_temp_file_600_from_creation_renamed_after_code_0(ctx: Any) -> None
     [
         pytest.param((1, b"", rec.DUMP_REFUSED), "pg_dump — код 1 — запустить руками", id="code"),
         pytest.param((0, b"not a dump\n", ""), "начало файла — не PGDMP", id="not-pgdmp"),
+        pytest.param((-9, rec.DUMP, ""), "pg_dump — код -9 — запустить руками", id="signal"),
         pytest.param(
             tool.TimedOutError("docker compose: не уложилась в 300 с — повторить позже"),
             "docker compose: не уложилась в 300 с — повторить позже",
@@ -155,7 +159,8 @@ def test_a188_copy_not_taken_is_a_refusal_and_the_temp_file_removed(
 ) -> None:
     """A188, первая строка: копия не снялась — отказ до подъёма; временный файл и каталог копии
     сняты, старшие копии — их шесть — не тронуты: ротация только после удачной новой; db был
-    запущен — стек и файл сервера не тронуты."""
+    запущен — стек и файл сервера не тронуты. Код сигнала (−9) с началом `PGDMP` — тоже отказ:
+    обрезанная копия годной не считается (находка третьей 2026-11-30)."""
     old = [f"202611{day:02d}T000000000000Z-{'0' * 12}" for day in range(1, 7)]
     for name in old:
         (copies(ctx) / name).mkdir(parents=True)
@@ -174,10 +179,16 @@ def test_a188_more_than_five_copies_the_oldest_removed_only_own(ctx: Any) -> Non
     for name in own:
         (copies(ctx) / name).mkdir(parents=True)
         (copies(ctx) / name / "db.dump").write_bytes(rec.DUMP)
-    foreign = ["manual-2026-11-01", f"20261101T000000000000Z-{'0' * 12}-keep", "notes.txt"]
-    for name in foreign[:2]:
+    foreign = [
+        "manual-2026-11-01",
+        f"20261101T000000000000Z-{'0' * 12}-keep",
+        f"20261101T000000000000Z-{'a' * 40}",
+        "20261101T000000000000Z-abc",
+        "notes.txt",
+    ]
+    for name in foreign[:4]:
         (copies(ctx) / name).mkdir()
-    (copies(ctx) / foreign[2]).write_text("чужое\n", encoding="utf-8")
+    (copies(ctx) / foreign[4]).write_text("чужое\n", encoding="utf-8")
     code, log = up(ctx, *GOOD)
     assert code == 0
     left = sorted(listed(copies(ctx)))
@@ -231,23 +242,32 @@ def test_a188_stopped_db_started_as_the_same_container_then_copied(
     ctx: Any, state: dict[str, Any]
 ) -> None:
     """A188, третья строка: db не здоров — `compose start --wait` прежнего контейнера тем же
-    файлом сервера и прежними образами (без `up`: тот пересоздал бы db), предел 180 с; затем
-    копия."""
+    файлом сервера; образ db — у контейнера прежний, окружение новых образов — для разбора
+    наложения (без `up`: тот пересоздал бы db), предел 180 с; затем копия. Строка — по
+    состоянию: остановленный запущен, запущенный дождался здоровья."""
     ctx.runner.become([*rec.server_machine(), db_line(**state)])
     code, log = up(ctx, *GOOD)
     assert code == 0
     assert calls_of(ctx, *START) == [((*head(ctx), *START), IMAGES, 210.0)]
     found = rows(log)
-    started = found.index("db не был здоров — запущен прежний контейнер, здоров")
+    said = STOPPED if state["status"] == "exited" else WAITED
+    started = found.index(said)
     assert started < next(i for i, row in enumerate(found) if row.startswith("копия базы: 2"))
     assert not any(argv[-2:] == ("up", "db") for argv, _env in ctx.runner.calls)
 
 
-def test_a188_db_not_starting_is_a_refusal_naming_what_to_look_at(ctx: Any) -> None:
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param((1, "", rec.START_UNHEALTHY), id="code"),
+        pytest.param((-9, "", ""), id="signal"),
+    ],
+)
+def test_a188_db_not_starting_is_a_refusal_naming_what_to_look_at(ctx: Any, answer: Any) -> None:
     """A188, третья строка: db не поднялся — отказ «копию снять нельзя: db не поднимается» и что
-    смотреть; копии нет; запуск прежнего db назван сделанным."""
+    смотреть, и на коде сигнала; копии нет; запуск прежнего db назван сделанным."""
     ctx.runner.become([*rec.server_machine(), db_line(status="exited", health="unhealthy")])
-    ctx.runner.answers["compose start db"] = (1, "", rec.START_UNHEALTHY)
+    ctx.runner.answers["compose start db"] = answer
     code, log = up(ctx, *GOOD)
     assert code == 1
     found = rows(log)
@@ -269,15 +289,26 @@ def test_a188_volume_without_a_db_container_is_a_refusal_before_changes(ctx: Any
     assert calls_of(ctx, *START) == []
 
 
-def test_a188_copy_dir_name_taken_is_a_refusal(ctx: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    """L183: имя каталога копии занято — отказ до копии, чужой каталог не тронут."""
+@pytest.mark.parametrize(
+    ("inside", "data"),
+    [
+        pytest.param("db.dump", b"PGDMP prior\n", id="copy"),
+        pytest.param("notes.txt", "чужое\n".encode(), id="no-copy"),
+    ],
+)
+def test_a188_copy_dir_name_taken_is_a_refusal(
+    ctx: Any, monkeypatch: pytest.MonkeyPatch, inside: str, data: bytes
+) -> None:
+    """L183: имя каталога копии занято — отказ до копии, и с копией внутри, и без неё; чужой
+    каталог не тронут."""
     name = f"20261130T120000000000Z-{rec.SHA[:12]}"
     monkeypatch.setattr(tool, "copy_name", lambda sha: name, raising=False)
     (copies(ctx) / name).mkdir(parents=True)
-    (copies(ctx) / name / "db.dump").write_bytes(b"PGDMP prior\n")
+    (copies(ctx) / name / inside).write_bytes(data)
     said = refusal(ctx, *GOOD, machine=True, allow=STARTS)
     assert said == f"каталог копии уже есть: {name} — повторить up"
-    assert (copies(ctx) / name / "db.dump").read_bytes() == b"PGDMP prior\n"
+    assert listed(copies(ctx) / name) == [inside]
+    assert (copies(ctx) / name / inside).read_bytes() == data
 
 
 @pytest.mark.parametrize(
@@ -548,3 +579,106 @@ def test_a188_new_copy_kept_when_the_clock_went_back(
     code, _log = up(ctx, *GOOD)
     assert code == 0
     assert listed(copies(ctx)) == sorted([early, *own[1:]])
+
+
+def test_fake_refuses_compose_without_images_like_compose(ctx: Any) -> None:
+    """Находка третьей 2026-11-30: подставка судит окружение — вызов compose нашего стека с
+    подстановками без образов в окружении получает отказ compose (проба 2026-11-30T15:12:49Z), а
+    разбор без подстановок — нет; так держится и `revision`, и шаги будущих срезов."""
+    exec_db = (*head(ctx), *IN_DB, DUMP_SH)
+    assert ctx.runner.run(exec_db) == tool.Result(1, "", rec.NO_IMAGES)
+    assert ctx.runner.run(exec_db, env={"BACKEND_IMAGE": "x"}) == tool.Result(1, "", rec.NO_IMAGES)
+    plain = (*head(ctx), "config", "--no-interpolate", "--format", "json")
+    assert ctx.runner.run(plain).code == 0
+
+
+def test_a188_copy_dir_removed_on_an_interrupt(ctx: Any) -> None:
+    """A188, первая строка (находка третьей 2026-11-30): обрыв `KeyboardInterrupt` во время копии
+    — каталог копии снят, обрыв идёт дальше."""
+    ctx.runner.dump = KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        up(ctx, *GOOD)
+    assert listed(copies(ctx)) == []
+
+
+def test_a188_broken_copy_dir_is_not_counted_and_is_named(ctx: Any) -> None:
+    """A188, первая строка (мелочь третьей 2026-11-30): каталог своего вида без `db.dump` —
+    остаток оборванной копии — копией не считается: ротация его не считает и не снимает, строка
+    хода его называет; копий с `db.dump` после новой — пять."""
+    broken = f"20261031T000000000000Z-{'0' * 12}"
+    (copies(ctx) / broken).mkdir(parents=True)
+    (copies(ctx) / broken / ".db.dump.tmp").write_bytes(b"PGDMP half")
+    own = [f"202611{day:02d}T000000000000Z-{'0' * 12}" for day in range(1, 6)]
+    for name in own:
+        (copies(ctx) / name).mkdir()
+        (copies(ctx) / name / "db.dump").write_bytes(rec.DUMP)
+    code, log = up(ctx, *GOOD)
+    assert code == 0
+    left = listed(copies(ctx))
+    whole = [n for n in left if (copies(ctx) / n / "db.dump").is_file()]
+    assert broken in left and len(whole) == 5 and own[0] not in left
+    tail = "; старших копий снято 1; каталогов без копии 1 — разобрать руками"
+    assert any(row.endswith(tail) for row in rows(log))
+
+
+class Clock(datetime):
+    """Часы с разным UTC и местным временем: UTC — 12:00, местное — на три часа позже."""
+
+    @classmethod
+    def now(cls, tz: Any = None) -> Any:
+        moment = datetime(2026, 11, 30, 12, 0, 0, 1, tzinfo=UTC)
+        local = moment.astimezone(timezone(timedelta(hours=3))).replace(tzinfo=None)
+        return moment if tz is UTC else local
+
+
+def test_a188_copy_name_in_utc(ctx: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A188 (мелочь третьей 2026-11-30): имя каталога копии — время UTC до микросекунд, а не
+    местное; каталог копий `predeploy` — 700."""
+    monkeypatch.setattr(tool, "datetime", Clock)
+    code, _log = up(ctx, *GOOD)
+    assert code == 0
+    assert listed(copies(ctx)) == [f"20261130T120000000001Z-{rec.SHA[:12]}"]
+    assert stat.S_IMODE(copies(ctx).stat().st_mode) == 0o700
+
+
+def test_a188_revision_time_limit_is_not_read_and_the_copy_stays(ctx: Any) -> None:
+    """A188, первая строка (мелочь третьей 2026-11-30): предел ревизии — тот же исход, что код не
+    0: «ревизия не прочитана», копия остаётся, выкат идёт."""
+    ctx.runner.answers["revision"] = tool.TimedOutError("docker compose: не уложилась в 30 с")
+    code, log = up(ctx, *GOOD)
+    assert code == 0
+    names = listed(copies(ctx))
+    assert len(names) == 1
+    assert (copies(ctx) / names[0] / "revision").read_text(encoding="utf-8") == "не прочитана\n"
+    assert any("ревизия не прочитана — psql, предел 30 с" in row for row in rows(log))
+
+
+def test_a188_refusal_inside_the_copy_is_named_as_such(
+    ctx: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A188, первая строка (мелочь третьей 2026-11-30): любой свой отказ внутри копии — с приставкой
+    «копия не снята:», каталог копии снят."""
+
+    def fail(made: Any, sha: str) -> str:
+        raise tool.RefusedError("иной отказ внутри копии (выдуман)")
+
+    monkeypatch.setattr(tool, "version_text", fail)
+    said = refusal(ctx, *GOOD, machine=True, allow=STARTS)
+    assert said == "копия не снята: иной отказ внутри копии (выдуман)"
+    assert listed(copies(ctx)) == []
+
+
+def test_a188_running_db_not_yet_healthy_is_no_change(ctx: Any) -> None:
+    """A188, третья строка (мелочь третьей 2026-11-30): db запущен, но ещё не здоров — `start
+    --wait` ничего не меняет: не здоров и за предел — отказ до изменений, без «запуск прежнего
+    db»."""
+    ctx.runner.become([*rec.server_machine(), db_line(status="running", health="starting")])
+    ctx.runner.answers["compose start db"] = (1, "", rec.START_UNHEALTHY)
+    said = refusal(ctx, *GOOD, machine=True, allow=STARTS)
+    assert said == DOWN
+
+
+def test_up_help_names_what_this_version_does() -> None:
+    """Мелочь третьей 2026-11-30: справка `up` — что выкат делает в этой версии."""
+    said = tool.COMMANDS["up"][1]
+    assert "копия базы" in said and "db и redis" in said and "стек не поднимает" not in said
