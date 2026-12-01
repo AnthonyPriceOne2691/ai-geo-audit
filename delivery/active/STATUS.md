@@ -19,9 +19,13 @@
        необратимого вносит ведущая. Код — после подписи. -->
 - **builder:** agent:front-session
 - **verifier:** agent:reviewer2-session
-- **human_ok_spec:** pending
-- **human_ok_plan:** pending
-  <!-- Новых пакетов нет — строк `new_dependency` нет. -->
+- **human_ok_spec:** yes (by=human:owner at=2026-12-01T15:24Z)
+- **human_ok_plan:** yes (by=human:owner at=2026-12-01T15:24Z)
+  <!-- Слово владельца 2026-12-01T15:24:01Z — подпись 4г на показ ведущей
+       (`docs/deliveries/ch1-04d-sign-show.md`, `2f66ca12a940`), вершина `db33644`: спека
+       `07e075230db9` (212 строк), план `d03263e65a34` (269 строк); примеры F40–F46, F50 и A23,
+       чтение F15 и F11 Ч1.4б (F50) — этой же подписью. Новых пакетов нет — строк
+       `new_dependency` нет. Окно подписи необратимого — тем же словом, запускает ведущая. -->
 - **shape-oracles:** cqg-deployed
   <!-- TS-половины гейтов — с В1б: она в main раньше этой поставки. -->
 - **behavior-oracles:** tests-present — Vitest и jsdom: стили кнопок текстом, волна, тема (F40, F45 по размерам xs–xl, F15 и F50); проба рамки, нажатия и волны в Chrome без окна, доказанная порчей (F41–F43); снимки в обеих схемах (F46)
