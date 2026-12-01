@@ -688,6 +688,20 @@ def test_first_start_refusal_names_the_variable(
     assert project_nets(ctx) == []
 
 
+def test_first_start_interrupt_removes_the_container_by_name(ctx: Any) -> None:
+    """Находка 5 приёмки третьей к срезу 3 (решение ведущей 2026-12-01): Ctrl-C во время
+    разового старта — разовый контейнер снят по имени сразу после команды: имя у разового migrate
+    и у следующего `up` свободно; обрыв идёт дальше; изменений ещё не было — строки «обрыв после
+    изменений» нет."""
+    ctx.runner.answers["start migrate"] = KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        up(ctx, *GOOD)
+    calls = [argv for argv, _env in ctx.runner.calls]
+    at = next(i for i, argv in enumerate(calls) if "ai_geo_audit.ops.config_check" in argv)
+    assert calls[at + 1] == ("docker", "rm", "-f", "ai-geo-audit-up-migrate")
+    assert not [row for row in rows(ctx.out.getvalue()) if row.startswith("обрыв после")]
+
+
 def test_first_start_time_limit_removes_the_container_then_networks(ctx: Any) -> None:
     """Порядок уборки (решение ведущей 2026-11-30): сначала разовый контейнер — `docker rm -f` по
     имени с нашей приставкой, потом сети старта; затем отказ предела."""

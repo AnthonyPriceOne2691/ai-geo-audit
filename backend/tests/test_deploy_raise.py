@@ -861,7 +861,7 @@ def test_up_help_names_what_this_version_does() -> None:
     """Мелочь третьей 2026-11-30: справка `up` — что выкат делает в этой версии."""
     said = tool.COMMANDS["up"][1]
     assert "копия базы" in said and "db и redis" in said and "стек не поднимает" not in said
-    assert "migrate и подъём стека" in said
+    assert "migrate и подъём стека" in said and "сверки в этой версии нет" in said
 
 
 def test_inspect_format_asks_for_the_fields_the_records_carry() -> None:

@@ -20,7 +20,7 @@ MIGRATE = "ai-geo-audit-up-migrate"
 LIST_ROLES = "строки образов в файле сервера; подъём db и redis; скрипт ролей"
 LIST_STACK = f"{LIST_ROLES}; разовый migrate; подъём стека"
 MIGRATED, RAISED = "разовый migrate: код 0", "стек: поднят, здоров"
-LOOK = "docker compose logs migrate"
+LOOK = "journalctl -t ai-geo-audit-migrate"
 
 
 @pytest.fixture
@@ -65,8 +65,8 @@ def test_a190_a194_migrate_once_then_the_stack_up(ctx: Any, noise: str) -> None:
 
 @pytest.mark.parametrize(
     "answer",
-    [(1, "", rec.RUN_MIGRATE_FAILED), (2, "", ""), (125, "", ""), (-9, "", "")],
-    ids=["code", "two", "docker", "signal"],
+    [(1, "", rec.RUN_MIGRATE_FAILED), (2, "", ""), (125, "", ""), (-9, "", ""), (-15, "", "")],
+    ids=["code", "two", "docker", "signal", "sigterm"],
 )
 def test_a190_migrate_failed_is_a_refusal_api_not_recreated(ctx: Any, answer: Any) -> None:
     """A190, вторая строка (тестовая часть): разовый migrate упал — вывод называет migrate и его
@@ -87,6 +87,7 @@ def test_a190_migrate_failed_is_a_refusal_api_not_recreated(ctx: Any, answer: An
     removed = [argv for argv in verbs(ctx) if argv[:2] == ("docker", "rm")]
     assert removed == ([("docker", "rm", "-f", MIGRATE)] if answer[0] < 0 else [])
     assert "password authentication" not in log + ctx.out.getvalue()
+    assert MIGRATED not in rows(log)  # строка успеха — только после проверки кода
 
 
 @pytest.mark.parametrize(
@@ -99,7 +100,7 @@ def test_a190_migrate_failed_is_a_refusal_api_not_recreated(ctx: Any, answer: An
         ),
         pytest.param(
             tool.RefusedError("docker compose: не запустилась (No such file or directory)"),
-            "docker compose: не запустилась (No such file or directory)",
+            "разовый migrate: docker compose: не запустилась (No such file or directory)",
             id="not-started",
         ),
     ],
@@ -118,6 +119,9 @@ def test_a190_migrate_cut_off_removes_the_container_by_name(
     removed = [(i, argv) for i, argv in enumerate(calls) if argv[:2] == ("docker", "rm")]
     assert removed == [(ran + 1, ("docker", "rm", "-f", MIGRATE))]
     assert calls_of(ctx, *UP_STACK) == []
+    # Транзакция migrate откатилась — в «сделано» его нет (L205); строки успеха нет.
+    assert rows(log)[-2] == f"отказ после изменений: сделано — {LIST_ROLES}"
+    assert MIGRATED not in rows(log)
 
 
 def test_a190_migrate_script_failure_is_not_a_refusal(ctx: Any) -> None:
@@ -218,6 +222,19 @@ def inspect_fails(ctx: Any) -> None:
             id="code-no-api",
         ),
         pytest.param(
+            (1, "", ""),
+            {"status": "exited", "health": "unhealthy"},
+            f"стек не поднялся — код 1: api не запущен — {SEE}",
+            id="code-api-exited-with-health",
+        ),
+        pytest.param(
+            tool.RefusedError("docker compose: не запустилась (выдумано)"),
+            None,
+            "стек не поднялся: docker compose: не запустилась (выдумано): api запущен, здоровье —"
+            f" healthy — {SEE}",
+            id="not-started",
+        ),
+        pytest.param(
             (2, "", ""),
             "unread",
             f"стек не поднялся — код 2: состояние api не прочитано — {SEE}",
@@ -251,3 +268,78 @@ def test_a194_stack_not_up_is_a_refusal_naming_what_is_done(
     ]
     assert [argv for argv in verbs(ctx) if argv[:2] == ("docker", "rm")] == []
     assert "didn't complete" not in log
+    assert RAISED not in rows(log)  # строка успеха — только после проверки кода
+
+
+def test_a190_first_deploy_migrate_failed_names_no_api_and_no_copy(ctx: Any) -> None:
+    """Находка 1 приёмки третьей к срезу 3: первый выкат — тома базы и api нет, migrate упал —
+    строка отказа по факту: «api нет, копии нет — первый выкат», а не «api не пересоздан, копия на
+    месте»."""
+    ctx.runner.become(rec.server_machine())
+    ctx.runner.volumes = []
+    ctx.runner.answers["run migrate"] = (1, "", rec.RUN_MIGRATE_FAILED)
+    code, log = up(ctx, *GOOD)
+    assert code == 1
+    why = f"разовый migrate: код 1 — api нет, копии нет — первый выкат; {LOOK}"
+    assert rows(log)[-1] == f"итог: отказ — {why}"
+
+
+def test_a190_migrate_interrupt_removes_the_container_by_name(ctx: Any) -> None:
+    """Находка 5 приёмки третьей к срезу 3: Ctrl-C во время migrate — разовый контейнер снят по
+    имени сразу после команды: имя у разового старта следующего `up` то же; обрыв идёт дальше."""
+    ctx.runner.answers["run migrate"] = KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        up(ctx, *GOOD)
+    calls = verbs(ctx)
+    ran = calls.index((*head(ctx), *RUN_MIGRATE))
+    assert calls[ran + 1 :] == [("docker", "rm", "-f", MIGRATE)]
+    # Решение ведущей 2026-12-01: на обрыве после изменений — что сделано; «итога» у сессии нет.
+    assert rows(ctx.out.getvalue())[-1] == f"обрыв после изменений: сделано — {LIST_ROLES}"
+
+
+def test_a190_migrate_failed_with_the_snapshot_unread_says_so(
+    ctx: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Находка 1 приёмки третьей к срезу 3: migrate упал, а снимок контейнеров после него не
+    прочитан — строка так и говорит, а не «api не пересоздан» наугад; копия на месте."""
+    real = tool.one_off
+
+    def run_then_break(*args: Any, **kwargs: Any) -> Any:
+        done = real(*args, **kwargs)
+        if tuple(args[2][-5:]) == RUN_MIGRATE:  # не разовый старт 6в-1: имя то же
+            ctx.runner.inspect_err = "Error response from daemon: (выдумано)"
+        return done
+
+    monkeypatch.setattr(tool, "one_off", run_then_break)
+    ctx.runner.answers["run migrate"] = (1, "", rec.RUN_MIGRATE_FAILED)
+    code, log = up(ctx, *GOOD)
+    assert code == 1
+    why = f"разовый migrate: код 1 — состояние api не прочитано, копия на месте; {LOOK}"
+    assert rows(log)[-1] == f"итог: отказ — {why}"
+
+
+def test_a190_signal_with_removal_failing_still_names_the_migrate_code(ctx: Any) -> None:
+    """Мелочь 2 приёмки третьей к срезу 3: на сигнале снятие по имени само отказало — отказ
+    называет migrate и его код, а не ошибку снятия."""
+    ctx.runner.answers["run migrate"] = (-9, "", "")
+    ctx.runner.answers["docker rm"] = tool.RefusedError("docker rm: не запустилась (выдумано)")
+    code, log = up(ctx, *GOOD)
+    assert code == 1
+    why = f"разовый migrate: код -9 — api не пересоздан, копия на месте; {LOOK}"
+    assert rows(log)[-1] == f"итог: отказ — {why}"
+
+
+def test_a194_api_snapshot_crash_is_a_script_failure(
+    ctx: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Мелочь 3 приёмки третьей к срезу 3: снимок api после отказа подъёма упал не отказом, а
+    ошибкой ОС — «сбой скрипта», а не «состояние api не прочитано»."""
+
+    def boom(*_args: Any) -> Any:
+        raise OSError("диск (выдуман)")
+
+    ctx.runner.answers["compose up"] = (1, "", rec.UP_STACK_FAILED)
+    ctx.runner.on_up = lambda: monkeypatch.setattr(tool, "containers", boom)
+    code, log = up(ctx, *GOOD)
+    assert code == 1
+    assert rows(log)[-1] == "итог: сбой скрипта — OSError"

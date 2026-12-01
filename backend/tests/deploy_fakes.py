@@ -320,7 +320,7 @@ class FakeRunner:
             self.on_up()
         if key in self.answers:
             answer = self.answers[key]
-            if isinstance(answer, Exception):
+            if isinstance(answer, BaseException):  # и обрыв: KeyboardInterrupt
                 raise answer
             code, out, *err = answer
             return tool.Result(code, out, err[0] if err else "")
