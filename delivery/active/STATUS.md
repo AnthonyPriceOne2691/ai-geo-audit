@@ -70,6 +70,11 @@
 - **rule_enforcers:** n/a reason=model_surface не объявлена
 - **canon_drift_waiver:** no
 - **baseline_growth_waiver:** no
+- **deps_audit_waiver:** reason=cross-spawn 7.0.6 GHSA-ghv9-86vm-4v8m до 2026-12-13 by=human:owner
+  <!-- Слово владельца 2026-12-01T09:40:08Z «cross-spawn — исключение до 13.12» на список ведущей
+       (08:44:02Z): critical в `cross-spawn` 7.0.6 — только Windows, оснастка `eslint` и Stryker,
+       в сборку не входит; исправления 7.1.0–7.1.2 вышли 28–29.11 — моложе 14 суток (F17).
+       13.12 — обновление пакета отдельной правкой. Строку вносит ведущая. -->
 - **observability:** 1
 - **observe_signal:** первый прогон CI после слияния — джоба `frontend` зелёная, `npm audit` — 0, снимок JS-аудита — 0; на первом выкате — заглушка через web говорит «Сервер отвечает», в панели сети запрос `/api/health` без `Authorization` от клиента и с `no-store`; api остановлен — текст образца `proxy-bad-gateway`
 - **observe_until:** pending — назначается на сдаче
