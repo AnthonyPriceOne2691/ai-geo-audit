@@ -45,7 +45,7 @@ TAGGED = {role: f"{PATH}-{role}:{rec.SHA}" for role in ("backend", "web")}
 PINNED = {"backend": f"{PATH}-backend@{BACKEND}", "web": f"{PATH}-web@{WEB}"}
 #: Скачивание — изменение машины, что отказ `up` допускает: образы остаются, в стек не идут.
 PULLS = (("docker", "pull"),)
-END = "вход и образы сверены; подъёма в этой версии нет — 6в-2"
+END = "стек поднят; сверки в этой версии нет — 6в-3"
 
 
 @pytest.fixture
@@ -264,7 +264,7 @@ def test_origin_not_github_https_refused(ctx: Any, url: str, reason: str) -> Non
 def test_up_checks_entry_and_touches_nothing(ctx: Any) -> None:
     """Вход годен: первыми — три читающие команды `git` в каталоге копии, дальше машину только
     читает, кроме скачивания образов, разовых контейнеров (`--rm`) и снятия сетей, что завёл
-    разовый старт; конец — «вход и образы сверены; подъёма в этой версии нет — 6в-2», код 0; в файле
+    разовый старт; конец — «стек поднят; сверки в этой версии нет — 6в-3», код 0; в файле
     сервера — только строки образов по дайджесту (6в-2а, срез 2), прочие строки как до."""
     before = ctx.paths.env_file.read_bytes()
     code, log = up(ctx, *GOOD)
@@ -574,7 +574,7 @@ def starts(ctx: Any) -> list[tuple[tuple[str, ...], dict[str, str], float]]:
     return [
         (argv, env, limit)
         for (argv, env), limit in calls
-        if argv[:2] == ("docker", "compose") and "run" in argv
+        if argv[:2] == ("docker", "compose") and "ai_geo_audit.ops.config_check" in argv
     ]
 
 
@@ -608,9 +608,7 @@ def test_first_start_of_migrate_and_api_then_its_networks_dropped(ctx: Any) -> N
     assert f"сети разового старта: сняты: {', '.join(OURS)}" in found
     assert project_nets(ctx) == []
     seen = zip(calls, ctx.runner.seen, strict=True)
-    runs = [
-        file for (argv, _env), file in seen if argv[:2] == ("docker", "compose") and "run" in argv
-    ]
+    runs = [file for (argv, _env), file in seen if "ai_geo_audit.ops.config_check" in argv]
     assert runs == [before, before]
 
 
@@ -768,7 +766,11 @@ def test_neighbor_snapshot_around_the_whole_up(ctx: Any) -> None:
     shots = [i for i, argv in enumerate(calls) if argv[:2] == ("docker", "ps")]
     pulls = [i for i, argv in enumerate(calls) if argv[:2] == ("docker", "pull")]
     tidy = [i for i, argv in enumerate(calls) if argv[:3] == ("docker", "network", "rm")]
-    assert shots[-2] < pulls[0] and shots[-1] > tidy[-1]  # до первого изменения и после уборки
+    stack = ("up", "-d", "--no-build", "--wait", "--wait-timeout", "300")
+    raised = max((i for i, argv in enumerate(calls) if argv[-6:] == stack), default=len(calls))
+    assert shots[-2] < pulls[0] and shots[-1] > max(
+        tidy[-1], raised
+    )  # до изменений и после подъёма
 
 
 def test_neighbor_changed_during_up_is_a_refusal(ctx: Any, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -786,7 +788,8 @@ def test_neighbor_changed_during_up_is_a_refusal(ctx: Any, monkeypatch: pytest.M
     code, log = up(ctx, *GOOD)
     assert code == 1
     line = "общих 35, перезапусков 1, коды прежние; пропало 0, новых 0 — красное: RestartCount 1"
-    done = "строки образов в файле сервера; подъём db и redis; скрипт ролей"
+    done = "строки образов в файле сервера; подъём db и redis; скрипт ролей; разовый migrate; "
+    done += "подъём стека"
     assert rows(log)[-3:] == [
         NO_PREVIOUS,
         f"отказ после изменений: сделано — {done}",

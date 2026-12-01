@@ -86,6 +86,9 @@ IN_DB = ("exec", "-T", "db", "sh", "-c")
 START_DB = ("start", "--wait", "--wait-timeout", "180", "db")
 #: Срез 2: db и redis — по дайджестам файла compose; скрипт ролей — команда README «Роли базы».
 UP_BASE = ("up", "-d", "--no-build", "--wait", "--wait-timeout", "180", "db", "redis")
+#: Срез 3: разовый migrate по имени — как в пробе, без `-T` и `--no-deps`; подъём всего стека.
+RUN_MIGRATE = ("run", "--rm", "--name", "ai-geo-audit-up-migrate", "migrate")
+UP_STACK = ("up", "-d", "--no-build", "--wait", "--wait-timeout", "300")
 #: Скрипт ролей — из дерева клона на входе `psql -f -` (проба 9 6в-2а).
 ROLES_SH = 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f -'
 ROLES_SQL = "deploy/db/roles.sql"
@@ -136,6 +139,11 @@ def answer_key(argv: tuple[str, ...]) -> str | None:
         return "compose start db"
     if ours and argv[-8:] == UP_BASE:
         return "compose up db redis"
+    if ours and argv[-6:] == UP_STACK:
+        return "compose up"
+    if ours and "run" in argv and "ai_geo_audit.ops.config_check" not in argv:
+        # Разовый старт 6в-1 и разовый migrate кончаются одним словом: различие — по составу.
+        return "run migrate" if argv[-5:] == RUN_MIGRATE else None
     if argv[:4] == ("docker", "compose", "--project-name", "ai-geo-audit") and "run" in argv:
         return f"start {argv[-1]}"
     if argv[:4] == ("docker", "compose", "--project-name", "ai-geo-audit") and argv[-4:] == config:
@@ -186,6 +194,8 @@ class FakeRunner:
             # подъёма; есть — запись запущенных.
             "compose up db redis": None,
             "roles": (0, rec.ROLES_OK),
+            "run migrate": (0, "", rec.RUN_MIGRATE_EMPTY),
+            "compose up": (0, "", rec.UP_STACK_SECOND),
         }
         #: Файл, чьё содержимое снимается в момент каждой команды (`seen`): порядок записи файла
         #: сервера против команд.
@@ -201,6 +211,8 @@ class FakeRunner:
         #: Сети, к которым подключено чужое: `docker network rm` их не снимает.
         self.attached: set[str] = set()
         self.stdins: list[bytes | int | None] = []
+        #: Что меняется на машине при `up -d --wait` всего стека (срез 3) — снимок api после отказа.
+        self.on_up: Any = None
         self.timeouts: list[float] = []
         #: `docker pull` по ссылке — (код, stderr) или отказ исполнителя; ссылки нет — удачен.
         #: `docker image inspect` по ссылке — (код, вывод); ссылки нет — образа на машине нет.
@@ -304,6 +316,8 @@ class FakeRunner:
             return self.raise_base_on_machine()
         if key and key.startswith("start "):
             self.start_networks(key.removeprefix("start "))
+        if key == "compose up" and self.on_up is not None:
+            self.on_up()
         if key in self.answers:
             answer = self.answers[key]
             if isinstance(answer, Exception):

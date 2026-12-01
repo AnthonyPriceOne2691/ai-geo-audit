@@ -26,8 +26,10 @@ from deploy_fakes import (
     ROLES_SH,
     ROLES_SQL,
     ROOT,
+    RUN_MIGRATE,
     START_DB,
     UP_BASE,
+    UP_STACK,
     base_images,
     make_ctx,
     server_values,
@@ -69,6 +71,10 @@ def db_line(**state: Any) -> str:
 
 @pytest.fixture
 def ctx(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    return stack_ctx(tmp_path, monkeypatch)
+
+
+def stack_ctx(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     """Сервер с нашим стеком: том базы есть, db запущен и здоров, api тоже; файл сервера после
     прежнего выката; реестр отдаёт образы флагов."""
     made = make_ctx(tmp_path, monkeypatch)
@@ -595,7 +601,7 @@ def test_db_and_redis_not_up_is_a_refusal_naming_what_is_done(
         f"итог: отказ — {reason}",
     ]
     assert BASE_UP not in rows(log)
-    assert calls_of(ctx, *IN_DB, ROLES_SH) == []
+    assert calls_of(ctx, *IN_DB, ROLES_SH) == calls_of(ctx, *RUN_MIGRATE) == []
 
 
 def test_roles_script_by_the_readme_command_with_its_limit(ctx: Any) -> None:
@@ -668,6 +674,7 @@ def test_roles_refusal_names_the_code_not_the_output(ctx: Any, answer: Any, reas
         f"итог: отказ — {reason}",
     ]
     assert "canceling statement" not in log
+    assert calls_of(ctx, *RUN_MIGRATE) == calls_of(ctx, *UP_STACK) == []
     assert ROLES_DONE not in rows(log)
 
 
@@ -681,6 +688,8 @@ def test_first_deploy_writes_the_lines_and_raises_db_and_redis(ctx: Any) -> None
     found = rows(log)
     assert FIRST in found and WRITTEN in found and BASE_UP in found and ROLES_DONE in found
     assert UNTOUCHED not in found
+    assert len(calls_of(ctx, *RUN_MIGRATE)) == len(calls_of(ctx, *UP_STACK)) == 1
+    assert found[-2:] == [END, "итог: ок"]
     names = {json.loads(line)["name"] for line in ctx.runner.lines.values()}
     assert {"/ai-geo-audit-db-1", "/ai-geo-audit-redis-1"} <= names  # подъём их завёл
 
@@ -865,6 +874,7 @@ def test_up_help_names_what_this_version_does() -> None:
     """Мелочь третьей 2026-11-30: справка `up` — что выкат делает в этой версии."""
     said = tool.COMMANDS["up"][1]
     assert "копия базы" in said and "db и redis" in said and "стек не поднимает" not in said
+    assert "migrate и подъём стека" in said
 
 
 def test_inspect_format_asks_for_the_fields_the_records_carry() -> None:

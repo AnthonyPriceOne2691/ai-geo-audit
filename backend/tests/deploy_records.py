@@ -431,6 +431,97 @@ UP_BASE_FIRST = "".join(
         ),
     )
 )
+
+
+#: Разовый migrate `run --rm --name ai-geo-audit-up-migrate migrate` (срез 3) — пробы агента
+#: 2026-11-30 на наложении с json-file (compose 5.7.1): код 0, stdout пуст, в stderr — пять строк
+#: compose и строки alembic JSON; первый проход — три «Running upgrade» (14:40:02Z), второй — без
+#: них (14:40:05Z). Раннер (Compose v2.38.2, прогон 46440029653) — одна строка compose и две
+#: alembic. Отказа `run` пробы нет: код и хвост выдуманы, хвост — строка `logs migrate` пробы П5-е
+#: (14:35:58Z).
+def alembic(*messages: str) -> str:
+    """Строки alembic в JSON боевого режима — вид пробы, время одно."""
+    head = {"ts": "2026-11-30T14:40:05.199+0000", "level": "INFO"}
+    head["logger"] = "alembic.runtime.migration"
+    tail = {"request_id": "", "audit_id": ""}
+    rows = (head | {"message": message} | tail for message in messages)
+    return "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
+
+
+RUN_NOISE = "".join(
+    f" Container ai-geo-audit-{pair} \n"
+    for pair in (
+        "db-1 Running",
+        "db-1 Waiting",
+        "db-1 Healthy",
+        "up-migrate Creating",
+        "up-migrate Created",
+    )
+)
+PASS = ("Context impl PostgresqlImpl.", "Will assume transactional DDL.")
+RUN_MIGRATE_FIRST = RUN_NOISE + alembic(
+    *PASS,
+    "Running upgrade  -> 0001, Начало цепочки ревизий: таблиц ещё нет, первые придут с Частью 3.",
+    "Running upgrade 0001 -> 0002, Таблицы ключей сервисов и версий обычных настроек "
+    "(Ч1.12а, A236).",
+    "Running upgrade 0002 -> 0003, Таблицы справочника — редакции, строки проверок, пороги — и "
+    "триггер их неизменности (Ч2.1, A300).",
+)
+RUN_MIGRATE_EMPTY = RUN_NOISE + alembic(*PASS)
+RUN_MIGRATE_CI = " Container ai-geo-audit-db-1  Running\n" + alembic(*PASS)
+RUN_MIGRATE_FAILED = RUN_NOISE + (
+    "sqlalchemy.exc.DBAPIError: (sqlalchemy.dialects.postgresql.asyncpg.Error) password "
+    'authentication failed for user "audit_migrate"\n'
+)
+#: Подъём `up -d --no-build --wait` (срез 3): второй `up` того же — Id прежние, migrate — пустой
+#: проход (П3, 14:35:04Z, compose 5.7.1, 22 строки; так же у раннера, «up 2», прогон 46440029653);
+#: упавший migrate внутри `up` — код 1 (П5-е, 14:35:55Z).
+UP_STACK_SECOND = "".join(
+    f" Container ai-geo-audit-{pair} \n"
+    for pair in (
+        "redis-1 Running",
+        "api-1 Running",
+        "web-1 Running",
+        "db-1 Running",
+        "db-1 Waiting",
+        "db-1 Healthy",
+        "migrate-1 Starting",
+        "migrate-1 Started",
+        "migrate-1 Waiting",
+        "migrate-1 Exited",
+        "api-1 Waiting",
+        "api-1 Healthy",
+        "redis-1 Waiting",
+        "migrate-1 Waiting",
+        "api-1 Waiting",
+        "web-1 Waiting",
+        "db-1 Waiting",
+        "migrate-1 Exited",
+        "api-1 Healthy",
+        "web-1 Healthy",
+        "db-1 Healthy",
+        "redis-1 Healthy",
+    )
+)
+UP_STACK_FAILED = "".join(
+    f" Container ai-geo-audit-{pair} \n"
+    for pair in (
+        "db-1 Running",
+        "redis-1 Running",
+        "api-1 Running",
+        "web-1 Running",
+        "migrate-1 Recreate",
+        "migrate-1 Recreated",
+        "db-1 Waiting",
+        "db-1 Healthy",
+        "migrate-1 Starting",
+        "migrate-1 Started",
+        "migrate-1 Waiting",
+    )
+) + (
+    ' Container ai-geo-audit-migrate-1 Error service "migrate" didn\'t complete successfully: '
+    'exit 1\nservice "migrate" didn\'t complete successfully: exit 1\n'
+)
 #: db не стал здоров — код 1 (текст выдуман: скрипт судит только код).
 UP_BASE_FAILED = " Container ai-geo-audit-db-1 Waiting \ncontainer ai-geo-audit-db-1 is unhealthy\n"
 #: Скрипт ролей командой README на поднятом томе (П5-в, 14:29:16Z): код 0, 30 строк stdout,
