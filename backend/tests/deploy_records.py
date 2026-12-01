@@ -437,8 +437,7 @@ UP_BASE_FIRST = "".join(
 #: 2026-11-30 на наложении с json-file (compose 5.7.1): код 0, stdout пуст, в stderr — пять строк
 #: compose и строки alembic JSON; первый проход — три «Running upgrade» (14:40:02Z), второй — без
 #: них (14:40:05Z). Раннер (Compose v2.38.2, прогон 46440029653) — одна строка compose и две
-#: alembic. Отказа `run` пробы нет: код и хвост выдуманы, хвост — строка `logs migrate` пробы П5-е
-#: (14:35:58Z).
+#: alembic. Отказ `run` — проба 2026-12-01, у его записи.
 def alembic(*messages: str) -> str:
     """Строки alembic в JSON боевого режима — вид пробы, время одно."""
     head = {"ts": "2026-11-30T14:40:05.199+0000", "level": "INFO"}
@@ -469,9 +468,18 @@ RUN_MIGRATE_FIRST = RUN_NOISE + alembic(
 )
 RUN_MIGRATE_EMPTY = RUN_NOISE + alembic(*PASS)
 RUN_MIGRATE_CI = " Container ai-geo-audit-db-1  Running\n" + alembic(*PASS)
+#: Отказ `run` — проба 2026-12-01T10:54:44Z (docker 29.9.3, compose 5.7.1): `docker compose -p
+#: c2a-probe -f docker-compose.yml -f docker-compose.prod.yml` и два файла пробы (журнал json-file,
+#: портов нет) `--env-file /dev/null run --rm --name c2a-probe-up-migrate migrate`, пароль роли
+#: миграций неверный; повтор в 10:54:50Z — те же байты. Код 1, stdout пуст, stderr — 183 строки:
+#: пять compose, три сцепленные трассировки текстом, «Background…» и пустая. Здесь — compose,
+#: первая строка трассировок и три последние (скрипт судит код, A183); имя проекта — наше.
+#: Контейнера по имени после выхода нет: снят до выхода compose.
 RUN_MIGRATE_FAILED = RUN_NOISE + (
+    "Traceback (most recent call last):\n"
     "sqlalchemy.exc.DBAPIError: (sqlalchemy.dialects.postgresql.asyncpg.Error) password "
     'authentication failed for user "audit_migrate"\n'
+    "(Background on this error at: https://sqlalche.me/e/21/dbapi)\n\n"
 )
 #: Подъём `up -d --no-build --wait` (срез 3): второй `up` того же — Id прежние, migrate — пустой
 #: проход (П3, 14:35:04Z, compose 5.7.1, 22 строки; так же у раннера, «up 2», прогон 46440029653);

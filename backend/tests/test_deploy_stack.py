@@ -12,7 +12,7 @@ from typing import Any
 import deploy_records as rec
 import pytest
 from deploy_fakes import IN_DB, ROLES_SH, RUN_MIGRATE, UP_BASE, UP_STACK, base_images, tool
-from test_deploy_raise import IMAGES, calls_of, copies, head, listed, stack_ctx
+from test_deploy_raise import FIRST, IMAGES, calls_of, copies, head, listed, stack_ctx
 from test_deploy_up import END, GOOD, NO_PREVIOUS, rows, up
 
 MIGRATE = "ai-geo-audit-up-migrate"
@@ -295,6 +295,22 @@ def test_a190_migrate_interrupt_removes_the_container_by_name(ctx: Any) -> None:
     assert calls[ran + 1 :] == [("docker", "rm", "-f", MIGRATE)]
     # Решение ведущей 2026-12-01: на обрыве после изменений — что сделано; «итога» у сессии нет.
     assert rows(ctx.out.getvalue())[-1] == f"обрыв после изменений: сделано — {LIST_ROLES}"
+
+
+@pytest.mark.parametrize("first", [True, False], ids=["first", "previous"])
+def test_interrupt_after_changes_gives_the_refusal_hint(ctx: Any, first: bool) -> None:
+    """Мелочь приёмки третьей к `cff4610` (решение ведущей 2026-12-01): обрыв после изменений даёт
+    ту же подсказку, что отказ, тем же кодом — куда вернуть дерево (истории выкатов до 6в-2б нет:
+    «прежнего выката нет») и что сделано; у первого выката и у выката с прежним."""
+    if first:
+        ctx.runner.become(rec.server_machine())
+        ctx.runner.volumes = []
+    ctx.runner.answers["run migrate"] = KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        up(ctx, *GOOD)
+    said = rows(ctx.out.getvalue())
+    assert (FIRST in said) is first
+    assert said[-2:] == [NO_PREVIOUS, f"обрыв после изменений: сделано — {LIST_ROLES}"]
 
 
 def test_a190_migrate_failed_with_the_snapshot_unread_says_so(
