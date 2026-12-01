@@ -1457,7 +1457,7 @@ def images_env(refs: Sequence[str]) -> dict[str, str]:
 PREDEPLOY, KEEP_COPIES = "predeploy", 5
 COPY_RE = re.compile(r"\d{8}T\d{12}Z-[0-9a-f]{12}")
 COPY_TIMEOUT, DB_TIMEOUT = 300.0, 180.0
-COPY_REFUSALS = ("копия не снята", "копия не читается")
+COPY_REFUSALS = ("копия не снята", "копия не читается", "копия снята, не прочитана")
 DATA_DIR = "/var/lib/postgresql/data"
 #: Суперпользователь образа и база — из окружения контейнера db, через сокет (без `-h`), как
 #: команда README «Роли базы». Чужой замок — отказ `pg_dump` через 10 с, а не ожидание до предела
@@ -1552,8 +1552,8 @@ def take_copy(ctx: Context, sha: str, env: Mapping[str, str], live: Mapping[str,
         with ctx.files.reader(temp) as fd:
             try:
                 got = ctx.runner.run(restore, timeout=COPY_TIMEOUT, env=env, stdin=fd)
-            except TimedOutError as exc:
-                raise RefusedError(f"копия не читается: {exc}") from None
+            except RefusedError as exc:  # предел или не запустилась: прочесть не удалось
+                raise RefusedError(f"копия снята, не прочитана: {exc}") from None
         if got.code:
             raise RefusedError(f"копия не читается: pg_restore — код {got.code} — запустить руками")
         ctx.files.rename(temp, where / "db.dump")
