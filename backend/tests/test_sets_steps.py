@@ -16,12 +16,15 @@ import pytest
 from dbtools import version
 from test_sets_models import FROZEN, connect, fetch, frozen, rows_of
 
+#: Отказ триггера: код `restrict_violation`, ограничение, текст.
 STEPS = (
+    "23001",
     "check_set_frozen",
     "версия набора идёт только вперёд: черновик → активна → в архиве — правка идёт новым"
     " черновиком",
 )
 BUILTIN = (
+    "23001",
     "check_set_frozen",
     "встроенный набор не правится и не уходит в архив — сделайте копию",
 )
@@ -85,6 +88,13 @@ CASES: dict[str, tuple[tuple[str, ...], str, object]] = {
         "UPDATE check_set_versions SET status = 'active', published_at = now() WHERE id = 11",
         "UPDATE 1",
     ),
+    # черновик удаляется: строки, затем версия (порчи S3, S4 — удаление не судил ни один случай)
+    "draft-deleted": (
+        WITH_DRAFT,
+        "DELETE FROM check_set_items WHERE version_id = 11;"
+        " DELETE FROM check_set_versions WHERE id = 11",
+        "DELETE 1",
+    ),
     # годный сосед встроенного (L53): своя активная в архив уходит
     "active-to-archived": (
         ACTIVE,
@@ -96,7 +106,7 @@ CASES: dict[str, tuple[tuple[str, ...], str, object]] = {
 
 async def attempt(setup: tuple[str, ...], statement: str) -> tuple[object, bool]:
     """`setup` в транзакции с откатом, затем `statement` в точке сохранения: итог — строка статуса
-    или (ограничение, текст) отказа любого ограничения базы, а не только триггера, — и те же ли
+    или (код, ограничение, текст) отказа любого ограничения базы, а не только триггера, — и те же ли
     после него строки наборов, версий и состава."""
     conn = await connect()
     outer = conn.transaction()
@@ -109,7 +119,7 @@ async def attempt(setup: tuple[str, ...], statement: str) -> tuple[object, bool]
             async with conn.transaction():
                 done: object = await conn.execute(statement)
         except asyncpg.IntegrityConstraintViolationError as refused:
-            done = (refused.constraint_name, str(refused))
+            done = (refused.sqlstate, refused.constraint_name, str(refused))
         return done, await rows_of(conn) == before
     finally:
         await outer.rollback()

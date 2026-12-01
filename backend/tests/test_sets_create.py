@@ -87,7 +87,8 @@ async def raw_set(name: str, *versions: Version, description: str = "") -> int:
         )
         for number, status, saves, codes in versions:
             version = await conn.fetchval(draft, set_id, number, saves)
-            rows = [(version, code, "check") for code in codes]
+            # «код:вид» — строка вида не по каталогу; без вида — проверка
+            rows = [(version, *f"{code}:check".split(":")[:2]) for code in codes]
             await conn.executemany("INSERT INTO check_set_items VALUES ($1, $2, $3)", rows)
             if status != "draft":
                 await conn.execute(PUBLISH, version)
@@ -217,6 +218,8 @@ REFUSALS: dict[str, tuple[dict[str, Any], str]] = {
     # порядок причин — предложение: сначала коды вне справочника и каталогов, затем повторы — как
     # в строке A324 и как у `codes_of` Ч2.2 (сначала то, чего нет, по строке на каждую)
     "77-and-91-twice": ({"codes": ["77", "91", "91"]}, f"{UNKNOWN.format('77')}\n{TWICE}"),
+    # чужой код дважды — назван один раз и повтором (порча V12)
+    "77-twice": ({"codes": ["77", "77"]}, f"{UNKNOWN.format('77')}\nкод 77 дважды — оставьте один"),
 }
 
 
@@ -235,7 +238,12 @@ async def test_a324_create_set_refuses_in_words_and_writes_nothing(
     assert (done, await snapshot()) == ((expected, False, 0), before)
 
 
-WITHOUT_REFERENCE = {"with-checks": FOUR, "metrics-only": ["visibility_score", "share_of_voice"]}
+WITHOUT_REFERENCE = {
+    "with-checks": FOUR,
+    "metrics-only": ["visibility_score", "share_of_voice"],
+    # «при любом составе»: и пустой — справочник раньше (порча V7)
+    "empty": [],
+}
 
 
 @pytest.mark.parametrize("codes", list(WITHOUT_REFERENCE.values()), ids=list(WITHOUT_REFERENCE))
@@ -323,6 +331,15 @@ async def test_a335_describe_refuses_without_reference_and_in_a_started_transact
     assert started == [(IN_TRANSACTION, True)] * 2
 
 
+async def test_a335_describe_counts_only_known_codes(committed: AsyncEngine) -> None:
+    """A335 (сверх строки, порчи R4 и R5): сырые коды вне активной редакции и каталогов —
+    проверка `96` и метрика `magic_metric` — в счёт не идут."""
+    await insert_all(R2)
+    own = await raw_set(NAME, (1, "active", 0, ["91", "92", "96", "magic_metric:metric"]))
+    found, _, _ = await call(committed, read(own))
+    assert found.versions[0][4:6] == ("проверок 2 из 7", "метрик 0 из 11")
+
+
 OLD = "Для входящих лидов"
 NEW = "Для лидов с сайта и из рекламы"
 SAVED = "описание сохранено"
@@ -408,9 +425,26 @@ async def test_a335_a339_a_held_set_is_read_from_the_base(committed: AsyncEngine
         await fetch("UPDATE check_sets SET description = $1 WHERE id = $2", OLD, set_id)
         done = await publication.set_description(session, set_id, description=NEW)
     saved = writes.Outcome(set_id, None, None, None, SAVED, True)
-    found = (seen.description, [v.saves for v in seen.versions], done, len(held))
-    assert found == (NEW, [0, 2], saved, 3)
+    found = (seen.description, seen.status, [v.saves for v in seen.versions], done, len(held))
+    assert found == (NEW, "активен, есть черновик правки 2", [0, 2], saved, 3)
     assert await fetch("SELECT description FROM check_sets WHERE id = $1", set_id) == [(NEW,)]
+
+
+async def test_a335_describe_reads_one_snapshot(committed: AsyncEngine, monkeypatch: MP) -> None:
+    """A335 (сверх строк, порча R2): между чтением набора и версий другая сессия фиксирует `saves`
+    черновика 2 — `describe` отдаёт прежний: всё — одним снимком `REPEATABLE READ`."""
+    await insert_all(R1)
+    set_id, real = (await a339_sets())["own"], describe.active_revision
+
+    async def edited_meanwhile(session: AsyncSession) -> object:
+        await fetch(
+            "UPDATE check_set_versions SET saves = 5 WHERE set_id = $1 AND number = 2", set_id
+        )
+        return await real(session)
+
+    monkeypatch.setattr(describe, "active_revision", edited_meanwhile)
+    found, _, _ = await call(committed, read(set_id))
+    assert [v.saves for v in found.versions] == [0, 1]
 
 
 BUSY = "наборы сейчас пишет другая запись: ждали 1 с — повторите позже"
