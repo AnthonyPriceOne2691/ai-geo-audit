@@ -51,7 +51,8 @@ PS_ALL = ("docker", "ps", "--all", "--quiet", "--no-trunc")
 INSPECT_FORMAT = (
     '{"id":{{json .Id}},"name":{{json .Name}},"labels":{{json .Config.Labels}},'
     '"state":{{json .State}},"restarts":{{json .RestartCount}},'
-    '"memory":{{json .HostConfig.Memory}},"ports":{{json .HostConfig.PortBindings}}}'
+    '"memory":{{json .HostConfig.Memory}},"ports":{{json .HostConfig.PortBindings}},'
+    '"image":{{json .Config.Image}}}'
 )
 INSPECT = ("docker", "container", "inspect", "--format", INSPECT_FORMAT)
 SNAPSHOT_FIELDS = ("Id", "StartedAt", "RestartCount", "здоровье")
@@ -86,7 +87,11 @@ class TimedOutError(RefusedError):
 
 class LeftoverError(RefusedError):
     """Шаг оставил след на машине — «стек и файл сервера не тронуты» сказать нельзя (решение
-    ведущей 2026-11-30)."""
+    ведущей 2026-11-30); `container` — свой разовый контейнер, если след — он."""
+
+    def __init__(self, text: str, container: str = "") -> None:
+        super().__init__(text)
+        self.container = container
 
 
 def utc_stamp() -> str:
@@ -139,7 +144,9 @@ class Runner:
     (не терминал оператора), своя сессия — по пределу гаснет вся группа; значения — только
     окружением (`env`) или данными stdin, аргументы видны всем. Окружение оператора командам не
     передаётся: HOME — из учётной записи пользователя процесса, иначе docker под root читал бы
-    настройки и плагины из чужого `$HOME/.docker`."""
+    настройки и плагины из чужого `$HOME/.docker`. Вывод — строкой или, двоичный (копия базы),
+    потоком в дескриптор файла от `Files.stream`: строка его перекодировала бы. Вход — и
+    дескриптор своего файла от `Files.reader`: копия читается целиком."""
 
     def run(
         self,
@@ -147,16 +154,21 @@ class Runner:
         *,
         timeout: float = TIMEOUT,
         env: Mapping[str, str] | None = None,
-        stdin: bytes | None = None,
+        stdin: bytes | int | None = None,
+        stdout: int | None = None,
     ) -> Result:
         what = " ".join(argv[:2])
         home = pwd.getpwuid(os.geteuid()).pw_dir
         child = {"PATH": SAFE_PATH, "LC_ALL": "C.UTF-8", "HOME": home}
+        data = stdin if isinstance(stdin, bytes) else None
+        feed = subprocess.PIPE if data is not None else subprocess.DEVNULL
+        if isinstance(stdin, int):  # дескриптор своего файла: копия читается целиком
+            feed = stdin
         try:
             proc = subprocess.Popen(  # noqa: S603 — список без шелла, значения окружением (A183)
                 list(argv),
-                stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
-                stdout=subprocess.PIPE,
+                stdin=feed,
+                stdout=subprocess.PIPE if stdout is None else stdout,
                 stderr=subprocess.PIPE,
                 env=child | dict(env or {}),
                 start_new_session=True,
@@ -164,14 +176,15 @@ class Runner:
         except OSError as exc:
             raise RefusedError(f"{what}: не запустилась ({exc.strerror})") from None
         try:
-            out, err = proc.communicate(stdin, timeout=timeout)
+            out, err = proc.communicate(data, timeout=timeout)
         except subprocess.TimeoutExpired:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.communicate(timeout=5)
             raise TimedOutError(f"{what}: не уложилась в {timeout:g} с — повторить позже") from None
-        return Result(proc.returncode, out.decode(errors="replace"), err.decode(errors="replace"))
+        said = (out or b"").decode(errors="replace")
+        return Result(proc.returncode, said, err.decode(errors="replace"))
 
 
 class Files:
@@ -228,6 +241,57 @@ class Files:
         os.set_blocking(fd, True)
         return fd
 
+    @contextlib.contextmanager
+    def stream(self, path: Path) -> Iterator[int]:
+        """Новый свой файл, сразу 600, — дескриптор для вывода команды потоком; файл уже есть —
+        отказ ОС; после — fsync и закрытие."""
+        target = self.own(path)
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        self.ops.append(("stream", str(target)))
+        try:
+            yield fd
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    @contextlib.contextmanager
+    def reader(self, path: Path) -> Iterator[int]:
+        """Свой обычный файл на чтение, не по ссылке, — дескриптор для входа команды."""
+        fd = self._open(self.own(path), os.O_RDONLY)
+        try:
+            yield fd
+        finally:
+            os.close(fd)
+
+    def read_bytes(self, path: Path) -> bytes:
+        """Свой обычный файл целиком байтами, не по ссылке, — вход команды байт в байт."""
+        chunks: list[bytes] = []
+        with self.reader(path) as fd:
+            while chunk := os.read(fd, 1 << 16):
+                chunks.append(chunk)
+        return b"".join(chunks)
+
+    def head(self, path: Path, size: int) -> bytes:
+        """Начало своего файла байтами, не по ссылке."""
+        fd = self._open(self.own(path), os.O_RDONLY)
+        try:
+            return os.read(fd, size)
+        finally:
+            os.close(fd)
+
+    def remove_dir(self, path: Path) -> None:
+        """Свой каталог целиком — файлы в нём и он сам, не по ссылке; вложенный каталог — отказ
+        до снятия чего-либо: у своих каталогов копий его нет."""
+        target = self.own(path)
+        names = self.names(target)
+        for name in names:
+            if stat.S_ISDIR(os.lstat(target / name).st_mode):
+                raise RefusedError(f"{target.name}: внутри каталог {name} — разобрать руками")
+        for name in names:
+            os.unlink(target / name)
+        os.rmdir(target)
+        self.ops.append(("remove_dir", str(target)))
+
     def append(self, path: Path, text: str) -> None:
         target = self.own(path)
         fd = self._open(target, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
@@ -251,10 +315,12 @@ class Files:
             os.close(fd)
 
     def read(self, path: Path) -> tuple[str, os.stat_result]:
-        """Свой файл целиком, не по ссылке, — с правами и владельцем того же открытого файла."""
+        """Свой файл целиком, не по ссылке, — с правами и владельцем того же открытого файла. UTF-8
+        строго и без перевода строк: байты не UTF-8 — `UnicodeDecodeError`, а не замена, `\r\n`
+        остаётся — запись строк файла сервера держит прочие строки побайтно."""
         fd = self._open(self.own(path), os.O_RDONLY)
         info = os.fstat(fd)
-        with os.fdopen(fd, encoding="utf-8", errors="replace") as source:
+        with os.fdopen(fd, encoding="utf-8", newline="") as source:
             return source.read(), info
 
     def names(self, path: Path) -> list[str]:
@@ -438,12 +504,18 @@ def parse_env(text: str, what: str) -> dict[str, str]:
     return values
 
 
+#: Файл сервера не в UTF-8 — отказ до записи: замена битых байтов переписала бы прочие строки.
+NOT_UTF8 = "файл окружения не в UTF-8 — поправить руками"
+
+
 def read_env(files: Files, path: Path) -> EnvFile:
     """Файл окружения сервера с правами и владельцем; нет файла — отказ «сначала env-init»."""
     try:
         text, info = files.read(path)
     except FileNotFoundError:
         raise RefusedError("файла окружения нет — сначала env-init") from None
+    except UnicodeDecodeError:
+        raise RefusedError(NOT_UTF8) from None
     return EnvFile(parse_env(text, "файл окружения"), stat.S_IMODE(info.st_mode), info.st_uid)
 
 
@@ -501,6 +573,7 @@ class Container(NamedTuple):
     memory: int
     ports: dict[str, object]
     running: bool
+    image: str
 
 
 def parse_container(line: str) -> Container:
@@ -517,6 +590,7 @@ def parse_container(line: str) -> Container:
         int(raw["memory"] or 0),
         raw["ports"] or {},
         bool(state["Running"]),
+        str(raw["image"]),
     )
 
 
@@ -698,6 +772,21 @@ def cmd_env_init(ctx: Context, _args: argparse.Namespace) -> int:
     return 0
 
 
+def replaced(text: str, given: Mapping[str, str]) -> str:
+    """Файл сервера, где у строк с этими именами — новые значения и прежний конец строки (`\r\n`
+    остаётся); прочие строки — побайтно."""
+    rows = text.splitlines(keepends=True)
+    return "".join(
+        f"{n}={given[n]}{line_end(row)}" if (n := row.partition("=")[0]) in given else row
+        for row in rows
+    )
+
+
+def line_end(row: str) -> str:
+    """Конец строки, как в файле: `\n`, `\r\n` — или ничего у последней строки без него."""
+    return row[len(row.rstrip("\r\n")) :]
+
+
 def cmd_put_secret(ctx: Context, args: argparse.Namespace) -> int:
     """Секреты владельца файлом (A182): только имена «задаёт владелец», замена своих строк файла
     сервера, права 600, входящий удаляется. Отказ — ни файл сервера, ни входящий не тронуты."""
@@ -709,6 +798,8 @@ def cmd_put_secret(ctx: Context, args: argparse.Namespace) -> int:
             text, info = ctx.files.read(source)
         except FileNotFoundError:
             raise RefusedError("входящего файла нет — положить его в каталог входящих") from None
+        except UnicodeDecodeError:
+            raise RefusedError("входящий файл не в UTF-8 — сохранить в UTF-8 и снова") from None
         if stat.S_IMODE(info.st_mode) & 0o077:
             raise RefusedError("права входящего файла шире 600 — chmod 600 и снова")
         given = parse_env(text, "входящий файл")
@@ -721,13 +812,11 @@ def cmd_put_secret(ctx: Context, args: argparse.Namespace) -> int:
             current = ctx.files.read(ctx.paths.env_file)[0]
         except FileNotFoundError:
             raise RefusedError("файла окружения нет — сначала env-init") from None
+        except UnicodeDecodeError:
+            raise RefusedError(NOT_UTF8) from None
         if missing := [name for name in given if name not in parse_env(current, "файл окружения")]:
             raise RefusedError(f"в файле окружения нет имён: {', '.join(missing)} — env-init")
-        rows = current.splitlines(keepends=True)
-        new = [
-            f"{n}={given[n]}\n" if (n := row.partition("=")[0]) in given else row for row in rows
-        ]
-        ctx.files.write(ctx.paths.env_file, "".join(new).encode())
+        ctx.files.write(ctx.paths.env_file, replaced(current, given).encode())
         ctx.files.remove(source)
         rep.line(f"внесено: {len(given)} — {', '.join(given)}")
     return 0
@@ -737,6 +826,8 @@ def cmd_put_secret(ctx: Context, args: argparse.Namespace) -> int:
 #: места — 20 ГБ (срез 0); образы — по дайджесту (A181, третья строка).
 GB, MEMORY_FLOOR, DISK_FLOOR = 1 << 30, 10, 20
 IMAGES = ("BACKEND_IMAGE", "WEB_IMAGE")
+#: Сервис образа: файл версии копии — образы живых api и web.
+SERVICES = dict(zip(IMAGES, ("api", "web"), strict=True))
 IMAGE_RE = re.compile(r"[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}")
 PORT_RE, LIMIT_RE = re.compile(r"[0-9]{1,5}"), re.compile(r"([0-9]+)([kmg]?)b?")
 #: Переменная compose: `${VAR}`, `${VAR:-умолчание}`, `${VAR-умолчание}`, `${VAR:?…}`, `$VAR`.
@@ -1266,15 +1357,32 @@ def one_off(
     argv: Sequence[str],
     data: bytes | None = None,
     env: Mapping[str, str] | None = None,
+    timeout: float = START_TIMEOUT,
 ) -> Result:
-    """Разовый контейнер `up` по имени `name` с нашей приставкой: не уложился в предел или не
-    запустился — `docker rm -f` по имени, затем тот же отказ."""
+    """Разовый контейнер `up` по имени `name` с нашей приставкой: не уложился в предел, не
+    запустился или оборван (Ctrl-C) — `docker rm -f` по имени, затем то же: имя у повтора `up`
+    свободно (приёмка третьей к срезу 3). Не снят — отказ со следом, без «не тронуты»; обрыв
+    уходит как есть: следующий `up` упрётся в имя — известный предел (решение ведущей
+    2026-12-01)."""
     try:
-        return ctx.runner.run(argv, timeout=START_TIMEOUT, env=env, stdin=data)
-    except RefusedError:
-        with contextlib.suppress(RefusedError):
-            ctx.runner.run(("docker", "rm", "-f", name))
+        return ctx.runner.run(argv, timeout=timeout, env=env, stdin=data)
+    except RefusedError as exc:  # предел или не запустилась
+        if left := left_behind(ctx, name):
+            raise LeftoverError(f"{exc}; {left}", name) from None
         raise
+    except BaseException:
+        left_behind(ctx, name)
+        raise
+
+
+def left_behind(ctx: Context, name: str) -> str:
+    """`docker rm -f` по имени: снят — пусто, иначе — что не снято и как снять. У `-f` имени,
+    которого нет, — код 0 без вывода (проба 2026-12-01T11:08:47Z, docker 29.9.3): код не 0 или
+    отказ самого снятия — контейнер мог остаться."""
+    with contextlib.suppress(RefusedError):
+        if ctx.runner.run(("docker", "rm", "-f", name)).code == 0:
+            return ""
+    return f"контейнер {name} не снят — docker rm -f {name}"
 
 
 def prod_rules(ctx: Context, image: str, config: str) -> str:
@@ -1317,7 +1425,7 @@ def first_start(ctx: Context, refs: Sequence[str]) -> str:
     """Разовый старт migrate и api с новыми образами и файлом сервера (A187, строка 5): разбор
     конфига процесса без старта разовым контейнером compose; образы — окружением процесса compose,
     файл сервера не тронут; годность — по stdout (L184)."""
-    env = {"BACKEND_IMAGE": refs[0], "WEB_IMAGE": refs[1]}
+    env = images_env(refs)
     said = []
     for service in ("migrate", "api"):
         name = ONE_OFF + service
@@ -1338,7 +1446,8 @@ def project_networks(ctx: Context) -> set[str]:
 def start_and_tidy(ctx: Context, rep: Report, refs: Sequence[str]) -> None:
     """Разовый старт, затем снятие сетей проекта, что он завёл (до этого `up` их не было), — и на
     отказе, и на успехе: `compose run` флага сети не знает (decisions). Сначала разовые
-    контейнеры, потом сети. Сеть не снялась или не сверена — отказ без «не тронуты»."""
+    контейнеры, потом сети. Сеть не снялась или не сверена — отказ без «не тронуты»; не снят свой
+    разовый — отказ называет его и порядок, а не «чужое» (приёмка третьей к `cff4610`)."""
     before = project_networks(ctx)
     failure: RefusedError | None = None
     try:
@@ -1353,18 +1462,341 @@ def start_and_tidy(ctx: Context, rep: Report, refs: Sequence[str]) -> None:
     if left:
         then = f"; до того — {failure}" if failure else ""
         fix = "к ним подключено чужое, снять руками"
+        if isinstance(failure, LeftoverError):  # не снят свой разовый — сеть держит он
+            fix = f"не снят свой контейнер: docker rm -f {failure.container}, затем сеть"
         raise LeftoverError(f"сети проекта не снялись: {', '.join(left)} — {fix}{then}")
     if failure:
         raise failure
     rep.line(f"сети разового старта: {'сняты: ' + ', '.join(new) if new else 'новых нет'}")
 
 
+def images_env(refs: Sequence[str]) -> dict[str, str]:
+    """Образы новых команд compose — окружением процесса, до записи строк в файл сервера."""
+    return {"BACKEND_IMAGE": refs[0], "WEB_IMAGE": refs[1]}
+
+
+#: Копия перед подъёмом (A188): каталог `predeploy` корня копий; имя — время UTC до микросекунд и
+#: 12 знаков SHA (L183); своё — по виду имени, пять последних; чужое не трогается.
+PREDEPLOY, KEEP_COPIES = "predeploy", 5
+COPY_RE = re.compile(r"\d{8}T\d{12}Z-[0-9a-f]{12}")
+COPY_TIMEOUT, DB_TIMEOUT = 300.0, 180.0
+COPY_REFUSALS = ("копия не снята", "копия не читается", "копия снята, не прочитана")
+DATA_DIR = "/var/lib/postgresql/data"
+#: Суперпользователь образа и база — из окружения контейнера db, через сокет (без `-h`), как
+#: команда README «Роли базы». Чужой замок — отказ `pg_dump` через 10 с, а не ожидание до предела
+#: копии (по разведке 01.12; проба 2026-12-01T08:53:33Z — код 1, «statement timeout»).
+DUMP_SH = 'exec pg_dump -Fc --lock-wait-timeout=10s -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+#: Копия читается целиком: обрыв посреди данных ни подпись `PGDMP`, ни `pg_restore -l` не ловят
+#: (проба 2026-12-01T08:52:58Z: обрезки от 60 % до «минус 1 байт» — у `-l` код 0, здесь код 1).
+RESTORE_SH = "exec pg_restore -f /dev/null"
+REVISION_SH = (
+    'exec psql -X -At -U "$POSTGRES_USER" -d "$POSTGRES_DB" '
+    '-c "SELECT version_num FROM alembic_version"'
+)
+
+
+def db_volume(config: Mapping[str, Any]) -> str:
+    """Том базы — из итогового конфига compose: том сервиса db на каталоге данных Postgres."""
+    try:
+        mounts = config["services"]["db"].get("volumes") or []
+        source = next(m["source"] for m in mounts if m.get("target") == DATA_DIR)
+        name = config["volumes"][source]["name"]
+    except (KeyError, StopIteration, TypeError, AttributeError):
+        raise RefusedError("том базы в конфиге compose не найден — сверить файл") from None
+    if not isinstance(name, str) or not name:
+        raise RefusedError("том базы в конфиге compose не найден — сверить файл")
+    return name
+
+
+def our_containers(ctx: Context) -> dict[str, Container]:
+    """Контейнеры нашего проекта по сервису — и остановленные."""
+    pattern = re.compile(f"{PROJECT}-([a-z]+)-[0-9]+")
+    found: dict[str, Container] = {}
+    for item in containers(ctx.runner):
+        if item.project == PROJECT and (match := pattern.fullmatch(item.name)):
+            found.setdefault(match[1], item)
+    return found
+
+
+def copy_name(sha: str) -> str:
+    return f"{datetime.now(UTC):%Y%m%dT%H%M%S%fZ}-{sha[:12]}"
+
+
+def revision(ctx: Context, env: Mapping[str, str]) -> tuple[str, str]:
+    """Ревизия базы рядом с копией — `psql` через сокет db: (текст файла, слова строки хода).
+    Не прочиталась — по коду или по пределу — копия остаётся: migrate заведёт таблицу сам."""
+    try:
+        done = ctx.runner.run(
+            (*compose_head(ctx), "exec", "-T", "db", "sh", "-c", REVISION_SH), env=env
+        )
+    except TimedOutError:
+        return "не прочитана\n", f"ревизия не прочитана — psql, предел {TIMEOUT:g} с"
+    found = done.out.split()
+    if done.code or not found:
+        return "не прочитана\n", f"ревизия не прочитана — psql, код {done.code}"
+    return "".join(f"{rev}\n" for rev in found), f"ревизия {', '.join(found)}"
+
+
+def version_text(sha: str, live: Mapping[str, str]) -> str:
+    """К какой версии кода копия (по разведке 2026-11-30): SHA выката, перед которым она снята, и
+    образы живых api и web — с ними работала эта база; строки файла сервера после прерванного
+    `up` могли уже смениться (решение ведущей 2026-12-01). Заголовок — о каждом из api и web: у
+    кого образ, у кого контейнера нет (мелочь третьей 2026-12-01)."""
+    says = "; ".join(
+        f"образ — у контейнера {svc}" if live.get(name) else f"контейнера {svc} нет"
+        for name, svc in SERVICES.items()
+    )
+    rows = [f"UP_SHA={sha}", *(f"{name}={live.get(name, '')}" for name in IMAGES)]
+    return f"# копия перед выкатом UP_SHA; {says}\n" + "".join(f"{row}\n" for row in rows)
+
+
+def take_copy(ctx: Context, sha: str, env: Mapping[str, str], live: Mapping[str, str]) -> str:
+    """Копия `pg_dump -Fc` потоком во временный файл 600; код 0, начало `PGDMP` и чтение целиком
+    (`pg_restore`) — переименование; рядом — ревизия и версия; затем старшие свои копии сверх
+    пяти. Не снялась или не читается — каталог копии снят."""
+    root = ctx.paths.backups / PREDEPLOY
+    ctx.files.mkdir(ctx.paths.backups)
+    ctx.files.mkdir(root)
+    name = copy_name(sha)
+    where = root / name
+    if ctx.files.exists(where):
+        raise RefusedError(f"каталог копии уже есть: {name} — повторить up")
+    ctx.files.mkdir(where)
+    temp = where / ".db.dump.tmp"
+    try:
+        dump = (*compose_head(ctx), "exec", "-T", "db", "sh", "-c", DUMP_SH)
+        with ctx.files.stream(temp) as fd:
+            done = ctx.runner.run(dump, timeout=COPY_TIMEOUT, env=env, stdout=fd)
+        if done.code:
+            raise RefusedError(f"копия не снята: pg_dump — код {done.code} — запустить руками")
+        if ctx.files.head(temp, 5) != b"PGDMP":
+            raise RefusedError("копия не снята: начало файла — не PGDMP")
+        restore = (*compose_head(ctx), "exec", "-T", "db", "sh", "-c", RESTORE_SH)
+        with ctx.files.reader(temp) as fd:
+            try:
+                got = ctx.runner.run(restore, timeout=COPY_TIMEOUT, env=env, stdin=fd)
+            except RefusedError as exc:  # предел или не запустилась: прочесть не удалось
+                raise RefusedError(f"копия снята, не прочитана: {exc}") from None
+        if got.code:
+            raise RefusedError(f"копия не читается: pg_restore — код {got.code} — запустить руками")
+        ctx.files.rename(temp, where / "db.dump")
+        kept, said = revision(ctx, env)
+        ctx.files.write(where / "revision", kept.encode())
+        ctx.files.write(where / "version", version_text(sha, live).encode())
+    except BaseException as exc:
+        with contextlib.suppress(OSError, RefusedError):
+            ctx.files.remove_dir(where)
+        if isinstance(exc, RefusedError) and not str(exc).startswith(COPY_REFUSALS):
+            raise RefusedError(f"копия не снята: {exc}") from None
+        raise
+    # Новая — вне отбора: при часах назад её имя старше прежних. Копия — каталог с `db.dump`;
+    # свой по имени без него — остаток оборванной копии: не считается и не снимается.
+    mine = [n for n in ctx.files.names(root) if COPY_RE.fullmatch(n) and n != name]
+    whole = sorted(n for n in mine if ctx.files.exists(root / n / "db.dump"))
+    old = whole[: -(KEEP_COPIES - 1)]
+    for stale in old:
+        ctx.files.remove_dir(root / stale)
+    broken = len(mine) - len(whole)
+    rest = f"; каталогов без копии {broken} — разобрать руками" if broken else ""
+    return f"{name}, {said}; старших копий снято {len(old)}{rest}"
+
+
+def predeploy_copy(
+    ctx: Context,
+    rep: Report,
+    sha: str,
+    env: Mapping[str, str],
+    config: Mapping[str, Any],
+    done: list[str],
+) -> bool:
+    """A188: тома нет — первый выкат; том есть, контейнера db нет — отказ до изменений; db не
+    здоров — `compose start --wait` прежнего контейнера (без `up`: тот пересоздал бы db деревом
+    нового SHA); затем копия."""
+    name = db_volume(config)
+    volumes = ("docker", "volume", "ls", "--filter", f"name={name}", "--format", VOLUME_FORMAT)
+    if not any(
+        row.get("name") == name for row in docker_json(ctx.runner, volumes, "docker volume ls")
+    ):
+        rep.line("копия базы: базы нет — копии нет: первый выкат")
+        return False
+    mine = our_containers(ctx)
+    db = mine.get("db")
+    if db is None:
+        raise RefusedError(
+            "том базы есть, контейнера db нет — поднять прежний db прежней версией и повторить up"
+        )
+    if not (db.running and db.health == "healthy"):
+        if not db.running:  # запуск запущенного ничего не меняет
+            done.append("запуск прежнего db для копии")
+        start = ("start", "--wait", "--wait-timeout", f"{DB_TIMEOUT:g}", "db")
+        try:
+            started = ctx.runner.run((*compose_head(ctx), *start), timeout=DB_TIMEOUT + 30, env=env)
+        except TimedOutError:
+            started = Result(-1, "", "")
+        if started.code:
+            raise RefusedError(
+                "копию снять нельзя: db не поднимается — docker compose logs db; ход — last"
+            )
+        rep.line(
+            "db был остановлен — запущен прежний контейнер, здоров"
+            if not db.running
+            else "db ещё не был здоров — дождались здоровья прежнего контейнера"
+        )
+    live = {name: getattr(mine.get(svc), "image", "") for name, svc in SERVICES.items()}
+    rep.line(f"копия базы: {take_copy(ctx, sha, env, live)}")
+    return True
+
+
+#: db и redis — по дайджестам файла compose; скрипт ролей — команда README «Роли базы», как у
+#: оракула (расхождение 9, L146): скрипт дерева на SHA — на входе `psql -f -`, а не путём привязки
+#: в контейнере db: файл, привязанный одним файлом, запущенный контейнер после `git checkout`
+#: видит прежним до перезапуска (проба 9, CI 46612673806).
+#: Предел ролей — выше `lock_timeout` 120 с самого `roles.sql`: отказ по замку отвечает база
+#: (решение ведущей 2026-12-01; план — 60 с).
+BASE_TIMEOUT, ROLES_TIMEOUT = 180.0, 150.0
+ROLES_SH = 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f -'
+ROLES_SQL = "deploy/db/roles.sql"
+
+
+def write_images(ctx: Context, refs: Sequence[str]) -> None:
+    """Строки «пишет выкат» файла сервера — `<путь>@<дайджест>` backend и web; прочие строки —
+    побайтно; запись — функцией файлов, 600. Имён или файла нет — отказ «env-init»; строку с
+    отступом или иного вида замена не берёт — новый текст сверяется разбором до записи; файл не в
+    UTF-8 — отказ до записи: чтение с заменой переписало бы прочие строки."""
+    try:
+        current = ctx.files.read(ctx.paths.env_file)[0]
+    except FileNotFoundError:
+        raise RefusedError("файла окружения нет — сначала env-init") from None
+    except UnicodeDecodeError:
+        raise RefusedError(f"{NOT_UTF8} и повторить up") from None
+    if missing := [n for n in IMAGES if n not in parse_env(current, "файл окружения")]:
+        raise RefusedError(f"в файле окружения нет имён: {', '.join(missing)} — env-init")
+    lines = images_env(refs)
+    new = replaced(current, lines)
+    written = parse_env(new, "файл окружения")
+    if odd := [name for name in IMAGES if written[name] != lines[name]]:
+        why = "не заменились — отступ или иной вид строки: поправить руками и повторить up"
+        raise RefusedError(f"строки {', '.join(odd)} в файле окружения {why}")
+    ctx.files.write(ctx.paths.env_file, new.encode())
+
+
+def roles_script(ctx: Context) -> bytes:
+    """Скрипт ролей дерева на SHA — байтами, сразу после сверки дерева, до первой команды докера:
+    на входе `psql` ровно байты файла, как у оракула (приёмка третьей к `4a85560`)."""
+    try:
+        return ctx.files.read_bytes(ctx.paths.service / ROLES_SQL)
+    except FileNotFoundError:
+        raise RefusedError(f"скрипта ролей нет в дереве: {ROLES_SQL}") from None
+
+
+def raise_base(
+    ctx: Context, rep: Report, env: Mapping[str, str], done: list[str], script: bytes
+) -> None:
+    """Строки образов → db и redis по дайджестам файла compose → скрипт ролей `script` на входе
+    `psql`. Подъём db и redis — в списке сделанного до команды: отказ на нём может оставить след;
+    строки и роли — после."""
+    write_images(ctx, (env["BACKEND_IMAGE"], env["WEB_IMAGE"]))
+    done.append("строки образов в файле сервера")
+    rep.line("файл сервера: строки образов backend и web — по дайджесту")
+    done.append("подъём db и redis")
+    look = "docker compose ps и logs db redis"
+    wait = ("up", "-d", "--no-build", "--wait", "--wait-timeout", f"{BASE_TIMEOUT:g}", "db")
+    try:
+        argv = (*compose_head(ctx), *wait, "redis")
+        base = ctx.runner.run(argv, timeout=BASE_TIMEOUT + 30, env=env)
+    except TimedOutError:
+        raise RefusedError(f"db и redis не поднялись за {BASE_TIMEOUT:g} с — {look}") from None
+    if base.code:
+        raise RefusedError(f"db и redis не поднялись — код {base.code}: {look}")
+    rep.line("db и redis: подняты, здоровы")
+    fix = "запустить руками командой README «Роли базы»"
+    roles = (*compose_head(ctx), "exec", "-T", "db", "sh", "-c", ROLES_SH)
+    try:
+        said = ctx.runner.run(roles, timeout=ROLES_TIMEOUT, env=env, stdin=script)
+    except TimedOutError:
+        raise RefusedError(f"скрипт ролей не уложился в {ROLES_TIMEOUT:g} с — {fix}") from None
+    if said.code:
+        raise RefusedError(f"скрипт ролей: код {said.code} — {fix}")
+    done.append("скрипт ролей")
+    rep.line("роли базы: сведены скриптом ролей")
+
+
+#: Разовый migrate — тем же образом до пересоздания api, по имени с нашей приставкой; подъём —
+#: `--wait` по проверкам здоровья compose. Пределы — план 6в-2а, срез 3. Журнал migrate на
+#: сервере — journald с меткой наложения (`docker-compose.prod.yml`): после `run --rm` контейнера
+#: нет, `docker compose logs migrate` его не покажет (приёмка третьей, решение ведущей 2026-12-01).
+MIGRATE_NAME, MIGRATE_TIMEOUT, WAIT_TIMEOUT = ONE_OFF + "migrate", 300.0, 300.0
+MIGRATE_LOG = "journalctl -t ai-geo-audit-migrate"
+
+
+def raise_stack(
+    ctx: Context, rep: Report, env: Mapping[str, str], done: list[str], copied: bool
+) -> None:
+    """A190 (вторая строка): разовый migrate до пересоздания api — отказ называет migrate и код,
+    подъёма нет: api прежний, копия на месте; на сигнале и пределе разовый контейнер снимается по
+    имени. A194 (первая строка): `up -d --no-build --wait` без пересоздания того, что не менялось;
+    migrate внутри — второй, пустой проход. В «сделано» — migrate после успеха (одна транзакция),
+    подъём — до команды: её отказ может оставить след. Отказ migrate — по факту: есть ли прежний
+    api и копия (`copied`; у первого выката нет ни того, ни другого)."""
+    run = (*compose_head(ctx), "run", "--rm", "--name", MIGRATE_NAME, "migrate")
+    try:
+        ran = one_off(ctx, MIGRATE_NAME, run, env=env, timeout=MIGRATE_TIMEOUT)
+    except TimedOutError:
+        why = f"разовый migrate не уложился в {MIGRATE_TIMEOUT:g} с — контейнер снят"
+        raise RefusedError(f"{why}; {MIGRATE_LOG}") from None
+    except RefusedError as exc:  # не запустилась или не снята — шаг назван, как у копии
+        raise RefusedError(f"разовый migrate: {exc}") from None
+    left = left_behind(ctx, MIGRATE_NAME) if ran.code < 0 else ""  # сигнал: мог остаться
+    if ran.code:
+        copy = "копия на месте" if copied else "копии нет — первый выкат"
+        why = f"разовый migrate: код {ran.code} — {api_kept(ctx)}, {copy}; {MIGRATE_LOG}"
+        raise RefusedError(f"{why}; {left}" if left else why)
+    done.append("разовый migrate")
+    rep.line("разовый migrate: код 0")
+    done.append("подъём стека")
+    look = "docker compose ps и logs"
+    wait = ("up", "-d", "--no-build", "--wait", "--wait-timeout", f"{WAIT_TIMEOUT:g}")
+    try:
+        raised = ctx.runner.run((*compose_head(ctx), *wait), timeout=WAIT_TIMEOUT + 30, env=env)
+    except TimedOutError:
+        why = f"стек не поднялся за {WAIT_TIMEOUT:g} с"
+    except RefusedError as exc:  # не запустилась — шаг назван
+        why = f"стек не поднялся: {exc}"
+    else:
+        why = f"стек не поднялся — код {raised.code}" if raised.code else ""
+    if why:
+        raise RefusedError(f"{why}: {api_state(ctx)} — {look}")
+    rep.line("стек: поднят, здоров")
+
+
+def api_kept(ctx: Context) -> str:
+    """Прежний api после отказа migrate — по снимку: migrate падает до пересоздания api, а у
+    первого выката api ещё нет."""
+    try:
+        api = our_containers(ctx).get("api")
+    except RefusedError:
+        return "состояние api не прочитано"
+    return "api нет" if api is None else "api не пересоздан"
+
+
+def api_state(ctx: Context) -> str:
+    """Что с api после отказа подъёма — по снимку контейнеров, а не догадкой: при новом образе
+    прежний api снят до прохода migrate, но упасть может и web при здоровом api (разведка 01.12)."""
+    try:
+        api = our_containers(ctx).get("api")
+    except RefusedError:
+        return "состояние api не прочитано"
+    if api is None or not api.running:
+        return "api не запущен"
+    return f"api запущен, здоровье — {api.health}"
+
+
 def checked_images(
     ctx: Context, rep: Report, args: argparse.Namespace, paths: Sequence[str]
-) -> None:
+) -> tuple[str, Snapshot, list[str], dict[str, Any]]:
     """Порядок A187 до копии: `deploy.py check` → снимок соседа → backend и web по метке SHA со
     сверкой дайджестов → db и redis, только если их нет → правила `--prod` в образе → разовый
-    старт; в конце — снимок соседа после и сверка (A186)."""
+    старт. Снимок соседа после — в конце `up` (A186): адреса, снимок до, ссылки и конфиг."""
     urls = preflight(ctx, rep).values.get("NEIGHBOR_HEALTH_URLS", "")
     before = neighbor_snapshot(ctx, urls)
     digests = (args.backend_digest, args.web_digest)
@@ -1377,32 +1809,54 @@ def checked_images(
     rep.line(f"образы db и redis: {base_images(ctx, config)}")
     rep.line(f"правила --prod в образе: {prod_rules(ctx, refs[0], raw)}")
     start_and_tidy(ctx, rep, refs)
-    after = compare(before, neighbor_snapshot(ctx, urls))
-    line = f"снимок соседа за up: {after.line.removeprefix('снимок соседа: ')}"
-    if after.red:
-        raise RefusedError(line)
-    rep.line(line)
+    return urls, before, refs, config
+
+
+def stop_lines(rep: Report, done: list[str], stop: str) -> None:
+    """Подсказка отказа и обрыва `up` после изменений — одним кодом (приёмка третьей, решение
+    ведущей 2026-12-01): куда вернуть дерево — прежний выкат из истории, до 6в-2б её нет, — и что
+    сделано."""
+    rep.line("прежнего выката нет")
+    if done:
+        rep.line(f"{stop} после изменений: сделано — {'; '.join(done)}")
 
 
 def cmd_up(ctx: Context, args: argparse.Namespace) -> int:
     """Выкат по полному SHA и дайджестам (A187): вход, дерево и адрес `origin` — до первой
-    команды докера; затем `deploy.py check`, образы, правила и разовый старт. Стек и файл сервера
-    скрипт не трогает; подъёма в этой версии нет. Отказ шагов говорит, куда вернуть дерево
-    (истории выкатов до 6в-2 нет), и что до изменений, — блок знает, где стоит, а сбой скрипта не
-    знает (L205); след на машине — без «не тронуты»."""
+    команды докера; затем `deploy.py check`, образы, правила, разовый старт, копия базы (A188),
+    строки образов в файле сервера, db и redis, скрипт ролей, разовый migrate (A190) и подъём
+    стека (A194); сверки в этой версии нет — 6в-3. Отказ шагов и обрыв после изменений говорят,
+    куда вернуть дерево (истории выкатов до 6в-2б нет), и что сделано, отказ до изменений — что
+    до изменений, — блок знает, где стоит, а сбой скрипта не знает (L205); след на машине — без
+    «не тронуты»."""
     with session(ctx, "up") as rep:
+        done: list[str] = []
         try:
             up_input(args)
             tree_on(ctx, args.sha)
+            script = roles_script(ctx)
             paths = image_paths(git(ctx, "remote", "get-url", "origin"))  # \n убирает urlsplit
             rep.line("вход сверен: SHA, оба дайджеста, дерево на SHA, адрес origin")
-            checked_images(ctx, rep, args, paths)
+            urls, before, refs, config = checked_images(ctx, rep, args, paths)
+            env = images_env(refs)
+            copied = predeploy_copy(ctx, rep, args.sha, env, config, done)
+            raise_base(ctx, rep, env, done, script)
+            raise_stack(ctx, rep, env, done, copied)
+            after = compare(before, neighbor_snapshot(ctx, urls))
+            line = f"снимок соседа за up: {after.line.removeprefix('снимок соседа: ')}"
+            if after.red:
+                raise RefusedError(line)
+            rep.line(line)
         except RefusedError as exc:
-            rep.line("прежнего выката нет")
-            if not isinstance(exc, LeftoverError):
+            stop_lines(rep, done, "отказ")
+            if not done and not isinstance(exc, LeftoverError):
                 rep.line("отказ до изменений: стек и файл сервера не тронуты")
             raise
-        rep.line("вход и образы сверены; подъёма в этой версии нет — 6в-2")
+        except KeyboardInterrupt:  # «итога» у сессии на обрыве нет ни у одной команды (с 6а)
+            if done:  # до изменений обрыв подсказки не даёт
+                stop_lines(rep, done, "обрыв")
+            raise
+        rep.line("стек поднят; сверки в этой версии нет — 6в-3")
     return 0
 
 
@@ -1411,7 +1865,11 @@ COMMANDS: dict[str, tuple[Callable[[Context, argparse.Namespace], int], str]] = 
     "last": (cmd_last, "последний журнал хода и идёт ли выкат"),
     "env-init": (cmd_env_init, "файл окружения сервера, мастер-ключ и каталог входящих"),
     "put-secret": (cmd_put_secret, "секреты владельца из входящего файла в файл сервера"),
-    "up": (cmd_up, "выкат по полному SHA и дайджестам; в этой версии стек не поднимает"),
+    "up": (
+        cmd_up,
+        "выкат по полному SHA и дайджестам: копия базы, строки образов, db и redis, migrate и "
+        "подъём стека; сверки в этой версии нет",
+    ),
 }
 #: Аргументы команд: имя (`--…` — флаг, без него — позиционный) и что это.
 ARGUMENTS: dict[str, tuple[tuple[str, str], ...]] = {

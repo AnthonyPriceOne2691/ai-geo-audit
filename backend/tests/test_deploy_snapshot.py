@@ -39,7 +39,8 @@ def test_a186_snapshot_unchanged_neighbor(ctx) -> None:
     новых 0», не красное. Наш стек не входит, остановленные — входят (`docker ps --all`);
     `StartedAt` с дробной частью 6, 8 и 9 знаков и миграции с узлом здоровья и без него
     сравниваются как есть; адреса опрошены оба раза. Ключи снимка — хеши, имён в нём нет; у
-    docker запрошены только поля снимка — окружений контейнеров соседа скрипт не получает."""
+    docker запрошены только поля снимка и образ (файл версии копии 6в-2а, решение ведущей
+    2026-12-01) — окружений контейнеров соседа скрипт не получает."""
     started = [re.search(r'"StartedAt":"[^"]+\.(\d+)Z"', line) for line in rec.server_machine()]
     assert {len(found[1]) for found in started if found} == {6, 8, 9}
     write_env(ctx, server_values())
@@ -51,7 +52,7 @@ def test_a186_snapshot_unchanged_neighbor(ctx) -> None:
     assert len(seen) == 35 and all(re.fullmatch(r"[0-9a-f]{16}", key) for key in seen)
     asked = [argv[4] for argv, _env in ctx.runner.calls if argv[:3] == INSPECT_CMD]
     nodes = {".Id", ".Name", ".Config.Labels", ".State", ".RestartCount", ".HostConfig.Memory"}
-    nodes |= {".HostConfig.PortBindings"}
+    nodes |= {".HostConfig.PortBindings", ".Config.Image"}
     assert asked and all(set(re.findall(r"\{\{json (\.[\w.]+)\}\}", fmt)) == nodes for fmt in asked)
 
 

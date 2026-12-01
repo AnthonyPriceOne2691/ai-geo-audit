@@ -13,6 +13,7 @@ import importlib.util
 import io
 import json
 import os
+import stat
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -73,6 +74,24 @@ GIT_READS = {
 
 #: Разовые контейнеры `up` — имя с этой приставкой: их скрипт снимает сам (`docker rm -f`).
 ONE_OFF = "ai-geo-audit-up-"
+#: Команды `up` внутри контейнера db (6в-2а, срез 1): копия и ревизия — суперпользователь образа
+#: и база из его окружения, через сокет.
+DUMP_SH = 'exec pg_dump -Fc --lock-wait-timeout=10s -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+RESTORE_SH = "exec pg_restore -f /dev/null"
+REVISION_SH = (
+    'exec psql -X -At -U "$POSTGRES_USER" -d "$POSTGRES_DB" '
+    '-c "SELECT version_num FROM alembic_version"'
+)
+IN_DB = ("exec", "-T", "db", "sh", "-c")
+START_DB = ("start", "--wait", "--wait-timeout", "180", "db")
+#: Срез 2: db и redis — по дайджестам файла compose; скрипт ролей — команда README «Роли базы».
+UP_BASE = ("up", "-d", "--no-build", "--wait", "--wait-timeout", "180", "db", "redis")
+#: Срез 3: разовый migrate по имени — как в пробе, без `-T` и `--no-deps`; подъём всего стека.
+RUN_MIGRATE = ("run", "--rm", "--name", "ai-geo-audit-up-migrate", "migrate")
+UP_STACK = ("up", "-d", "--no-build", "--wait", "--wait-timeout", "300")
+#: Скрипт ролей — из дерева клона на входе `psql -f -` (проба 9 6в-2а).
+ROLES_SH = 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f -'
+ROLES_SQL = "deploy/db/roles.sql"
 
 
 def forbidden(argv: tuple[str, ...], ours: set[str]) -> str | None:
@@ -92,6 +111,16 @@ def forbidden(argv: tuple[str, ...], ours: set[str]) -> str | None:
     return None
 
 
+def without_images(argv: tuple[str, ...], env: dict[str, str] | None) -> bool:
+    """Вызов compose нашего стека с подстановками, а образов в окружении нет: compose откажет на
+    `${BACKEND_IMAGE:?…}` наложения (проба 2026-11-30T15:12:49Z); `config --no-interpolate` —
+    без подстановок."""
+    ours = argv[:4] == ("docker", "compose", "--project-name", "ai-geo-audit")
+    given = env or {}
+    has = bool(given.get("BACKEND_IMAGE")) and bool(given.get("WEB_IMAGE"))
+    return ours and "--no-interpolate" not in argv and not has
+
+
 def answer_key(argv: tuple[str, ...]) -> str | None:
     """Ключ ответа подставного исполнителя для команд машины `deploy.py check`; чужая форма
     команды — без ключа, то есть «команда без записи»."""
@@ -102,6 +131,19 @@ def answer_key(argv: tuple[str, ...]) -> str | None:
     if argv[:2] == ("find", "/srv") and "awk" in argv and argv[-2:] == ("{}", "+"):
         return "find"
     config = ("config", "--no-interpolate", "--format", "json")
+    ours = argv[:4] == ("docker", "compose", "--project-name", "ai-geo-audit")
+    if ours and argv[-6:-1] == IN_DB:
+        keys = {DUMP_SH: "pg_dump", RESTORE_SH: "pg_restore", REVISION_SH: "revision"}
+        return (keys | {ROLES_SH: "roles"}).get(argv[-1])
+    if ours and argv[-5:] == START_DB:
+        return "compose start db"
+    if ours and argv[-8:] == UP_BASE:
+        return "compose up db redis"
+    if ours and argv[-6:] == UP_STACK:
+        return "compose up"
+    if ours and "run" in argv and "ai_geo_audit.ops.config_check" not in argv:
+        # Разовый старт 6в-1 и разовый migrate кончаются одним словом: различие — по составу.
+        return "run migrate" if argv[-5:] == RUN_MIGRATE else None
     if argv[:4] == ("docker", "compose", "--project-name", "ai-geo-audit") and "run" in argv:
         return f"start {argv[-1]}"
     if argv[:4] == ("docker", "compose", "--project-name", "ai-geo-audit") and argv[-4:] == config:
@@ -146,10 +188,31 @@ class FakeRunner:
             "docker rm": (0, ""),
             "start migrate": (0, rec.config_good("migrate", 31)),
             "start api": (0, rec.config_good("api", 35)),
+            "revision": (0, rec.REVISION),
+            "compose start db": (0, "", rec.START_DB),
+            # По машине (`raise_base_on_machine`): нет db и redis — заводит их, запись первого
+            # подъёма; есть — запись запущенных.
+            "compose up db redis": None,
+            "roles": (0, rec.ROLES_OK),
+            "run migrate": (0, "", rec.RUN_MIGRATE_EMPTY),
+            "compose up": (0, "", rec.UP_STACK_SECOND),
         }
+        #: Файл, чьё содержимое снимается в момент каждой команды (`seen`): порядок записи файла
+        #: сервера против команд.
+        self.watch: Path | None = None
+        self.seen: list[bytes | None] = []
+        #: Поток `pg_dump -Fc` — (код, байты, stderr) или отказ исполнителя; права файла потока —
+        #: в момент команды.
+        self.dump: tuple[int, bytes, str] | BaseException = (0, rec.DUMP, "")
+        self.stream_modes: list[int] = []
+        #: Чтение копии целиком — (код, stdout, stderr) или отказ исполнителя; что прочитано.
+        self.restore: tuple[int, str, str] | BaseException = (0, "", "")
+        self.restored: list[bytes] = []
         #: Сети, к которым подключено чужое: `docker network rm` их не снимает.
         self.attached: set[str] = set()
-        self.stdins: list[bytes | None] = []
+        self.stdins: list[bytes | int | None] = []
+        #: Что меняется на машине при `up -d --wait` всего стека (срез 3) — снимок api после отказа.
+        self.on_up: Any = None
         self.timeouts: list[float] = []
         #: `docker pull` по ссылке — (код, stderr) или отказ исполнителя; ссылки нет — удачен.
         #: `docker image inspect` по ссылке — (код, вывод); ссылки нет — образа на машине нет.
@@ -164,13 +227,17 @@ class FakeRunner:
         owned = {key: json.loads(line)["labels"].get(project) for key, line in self.lines.items()}
         self.ours = {key for key, name in owned.items() if name == "ai-geo-audit"}
 
-    def run(self, argv, *, timeout: float = 30.0, env=None, stdin=None):
+    def run(self, argv, *, timeout: float = 30.0, env=None, stdin=None, stdout=None):
         argv = tuple(argv)
         self.calls.append((argv, dict(env or {})))
+        if self.watch is not None:
+            self.seen.append(self.watch.read_bytes() if self.watch.exists() else None)
         self.stdins.append(stdin)
         self.timeouts.append(timeout)
         if rule := forbidden(argv, self.ours):
             raise AssertionError(f"запрещённая команда ({rule}): {' '.join(argv[:3])}")
+        if without_images(argv, env):
+            return tool.Result(1, "", rec.NO_IMAGES)
         if argv[:1] == ("git",):
             key = (
                 GIT_READS.get(argv[4:])
@@ -202,7 +269,34 @@ class FakeRunner:
                 self.become(self.then)
                 self.then = None
             return tool.Result(int(bool(lost)), out, err)
+        if answer_key(argv) == "pg_dump":
+            return self.stream(stdout)
+        if answer_key(argv) == "pg_restore":
+            return self.read_whole(stdin)
         return self.machine(argv)
+
+    def stream(self, fd: int | None) -> Any:
+        """`pg_dump -Fc` — байты в дескриптор файла: двоичный вывод строкой исполнитель портит."""
+        if fd is None:
+            raise AssertionError("pg_dump без потока в файл: вывод строкой портит двоичную копию")
+        self.stream_modes.append(stat.S_IMODE(os.fstat(fd).st_mode))
+        if isinstance(self.dump, BaseException):  # и обрыв: KeyboardInterrupt — не Exception
+            raise self.dump
+        code, data, err = self.dump
+        os.write(fd, data)
+        return tool.Result(code, "", err)
+
+    def read_whole(self, fd: Any) -> Any:
+        """`pg_restore -f /dev/null` со входом из файла копии: прочитанное — в `restored`."""
+        if not isinstance(fd, int):
+            raise AssertionError("pg_restore без файла на входе: копию читать целиком из файла")
+        chunks: list[bytes] = []
+        while chunk := os.read(fd, 1 << 16):
+            chunks.append(chunk)
+        self.restored.append(b"".join(chunks))
+        if isinstance(self.restore, BaseException):
+            raise self.restore
+        return tool.Result(*self.restore)
 
     def machine(self, argv: tuple[str, ...]) -> Any:
         """Команды машины `deploy.py check` и `up`: ответ по ключу, сети и тома — по своим
@@ -218,11 +312,15 @@ class FakeRunner:
         if argv[:3] == ("docker", "network", "rm"):
             return self.drop_network(argv[3])
         key = answer_key(argv)
+        if key == "compose up db redis" and self.answers[key] is None:
+            return self.raise_base_on_machine()
         if key and key.startswith("start "):
             self.start_networks(key.removeprefix("start "))
+        if key == "compose up" and self.on_up is not None:
+            self.on_up()
         if key in self.answers:
             answer = self.answers[key]
-            if isinstance(answer, Exception):
+            if isinstance(answer, BaseException):  # и обрыв: KeyboardInterrupt
                 raise answer
             code, out, *err = answer
             return tool.Result(code, out, err[0] if err else "")
@@ -231,11 +329,24 @@ class FakeRunner:
         if key == "docker network inspect" and argv[3:4] == ("--format",):
             by_id = {json.loads(n)["id"]: n for n in self.networks}
             return tool.Result(0, "".join(by_id[i] + "\n" for i in argv[5:]), "")
-        if key == "docker volume ls" and argv[3:5] == ("--filter", "name=ai-geo-audit"):
+        if key == "docker volume ls" and argv[3] == "--filter" and argv[4].startswith("name="):
             # Как фильтр имени docker: часть имени.
-            found = [v for v in self.volumes if "ai-geo-audit" in json.loads(v)["name"]]
+            part = argv[4].removeprefix("name=")
+            found = [v for v in self.volumes if part in json.loads(v)["name"]]
             return tool.Result(0, "".join(f"{v}\n" for v in found), "")
         raise AssertionError("команда без записи: " + " ".join(argv[:3]))
+
+    def raise_base_on_machine(self) -> Any:
+        """`up -d --wait db redis`: недостающие db и redis появляются запущенными и здоровыми, с
+        образами файла compose; запись — первого подъёма или запущенных (П5-б и П1)."""
+        have = {json.loads(line)["name"].lstrip("/") for line in self.lines.values()}
+        new = [
+            rec.inspect_line(name, "ai-geo-audit", image=base_images()[service])
+            for service in ("db", "redis")
+            if (name := f"ai-geo-audit-{service}-1") not in have
+        ]
+        self.become([*self.lines.values(), *new])
+        return tool.Result(0, "", rec.UP_BASE_FIRST if new else rec.UP_BASE)
 
     def start_networks(self, service: str) -> None:
         """`compose run` заводит сети сервиса из файла compose, которых нет (compose 5.7.1: флага
@@ -327,6 +438,12 @@ class FakeSpace:
     def __call__(self, path: Path) -> int:
         self.asked.append(path)
         return self.free.get(path, 200 * GIB)
+
+
+def tree_roles(ctx: Any) -> None:
+    """Скрипт ролей в дереве клона — его `up` даёт на вход `psql -f -` (проба 9 6в-2а)."""
+    (ctx.paths.service / ROLES_SQL).parent.mkdir(parents=True)
+    (ctx.paths.service / ROLES_SQL).write_bytes((ROOT / ROLES_SQL).read_bytes())
 
 
 def make_ctx(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:

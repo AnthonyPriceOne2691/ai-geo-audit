@@ -17,8 +17,17 @@ RUN npm run check:dist
 # корень контейнера только для чтения. Правка pid проверяется: другой вид строки роняет сборку.
 # Динамические модули образа сняты без сети: ни один не грузится, а с ними уходят libxml2 и
 # libxslt — находки скана. Модуль, которого нет в списке, роняет сборку проверкой каталога.
+# OpenSSL — из сети, пока в базе нет исправления CVE-2026-124709 (decisions 6в-2а 2026-12-01):
+# не ниже 3.5.9-r2, иначе сборка падает. Исключение из 14 суток — разово, словом владельца
+# 2026-12-01T14:21:17Z.
 FROM nginx:1.30-alpine@sha256:caf4e1e032a20f9c3c5e28fc7f25ffd768ad8677b4975c54193075997b3a97e3 AS web
-RUN apk del --no-network nginx-module-acme nginx-module-geoip nginx-module-image-filter \
+RUN apk upgrade --no-cache libssl3 libcrypto3 \
+    && for p in libssl3 libcrypto3; do \
+        v=$(apk list -I "$p" | sed -n "s/^$p-\([^ ]*\) .*/\1/p"); \
+        case "$(apk version -t "$v" 3.5.9-r2)" in \
+            "="|">") ;; *) echo "$p $v < 3.5.9-r2"; exit 1;; esac; \
+    done \
+    && apk del --no-network nginx-module-acme nginx-module-geoip nginx-module-image-filter \
         nginx-module-njs nginx-module-xslt \
     && [ -z "$(ls -A /usr/lib/nginx/modules 2>/dev/null)" ] \
     && sed -i -e '/^user /d' -e 's,^pid .*,pid /tmp/nginx.pid;,' /etc/nginx/nginx.conf \

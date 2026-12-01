@@ -250,12 +250,14 @@ React с Vite и Mantine, pytest, docker compose.
   поднятом — команда ниже. Пароли — `POSTGRES_MIGRATE_PASSWORD` и `POSTGRES_APP_PASSWORD` из
   окружения db, в файле их нет. Каждый запуск сводит роли к одному виду: лишнее у роли сервиса
   отзывается, нужное выдаётся заново. Команда для поднятого тома — до подъёма migrate и api; её
-  позовёт выкат (6в), до тех пор — руками:
+  позовёт выкат (6в), до тех пор — руками, из корня клона. Скрипт — из дерева на входе команды,
+  а не путём в контейнере: файл, привязанный к db одним файлом, запущенный контейнер после `git
+  checkout` видит прежним до перезапуска.
 
   ```
   docker compose exec -T db sh -c \
-    'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
-      -f /docker-entrypoint-initdb.d/roles.sql'
+    'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f -' \
+    < deploy/db/roles.sql
   ```
 
 - Стенд, поднятый до ролей: пароли ролей и адреса с ролями — в файл окружения сервера (блок в
