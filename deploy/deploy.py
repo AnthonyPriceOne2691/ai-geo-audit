@@ -1355,11 +1355,12 @@ def one_off(
     env: Mapping[str, str] | None = None,
     timeout: float = START_TIMEOUT,
 ) -> Result:
-    """Разовый контейнер `up` по имени `name` с нашей приставкой: не уложился в предел или не
-    запустился — `docker rm -f` по имени, затем тот же отказ."""
+    """Разовый контейнер `up` по имени `name` с нашей приставкой: не уложился в предел, не
+    запустился или оборван (Ctrl-C) — `docker rm -f` по имени, затем то же: имя у повтора `up`
+    свободно (приёмка третьей к срезу 3)."""
     try:
         return ctx.runner.run(argv, timeout=timeout, env=env, stdin=data)
-    except RefusedError:
+    except BaseException:
         with contextlib.suppress(RefusedError):
             ctx.runner.run(("docker", "rm", "-f", name))
         raise
@@ -1585,7 +1586,7 @@ def predeploy_copy(
     env: Mapping[str, str],
     config: Mapping[str, Any],
     done: list[str],
-) -> None:
+) -> bool:
     """A188: тома нет — первый выкат; том есть, контейнера db нет — отказ до изменений; db не
     здоров — `compose start --wait` прежнего контейнера (без `up`: тот пересоздал бы db деревом
     нового SHA); затем копия."""
@@ -1595,7 +1596,7 @@ def predeploy_copy(
         row.get("name") == name for row in docker_json(ctx.runner, volumes, "docker volume ls")
     ):
         rep.line("копия базы: базы нет — копии нет: первый выкат")
-        return
+        return False
     mine = our_containers(ctx)
     db = mine.get("db")
     if db is None:
@@ -1621,6 +1622,7 @@ def predeploy_copy(
         )
     live = {name: getattr(mine.get(svc), "image", "") for name, svc in SERVICES.items()}
     rep.line(f"копия базы: {take_copy(ctx, sha, env, live)}")
+    return True
 
 
 #: db и redis — по дайджестам файла compose; скрипт ролей — команда README «Роли базы», как у
@@ -1698,29 +1700,37 @@ def raise_base(
 
 
 #: Разовый migrate — тем же образом до пересоздания api, по имени с нашей приставкой; подъём —
-#: `--wait` по проверкам здоровья compose. Пределы — план 6в-2а, срез 3.
+#: `--wait` по проверкам здоровья compose. Пределы — план 6в-2а, срез 3. Журнал migrate на
+#: сервере — journald с меткой наложения (`docker-compose.prod.yml`): после `run --rm` контейнера
+#: нет, `docker compose logs migrate` его не покажет (приёмка третьей, решение ведущей 2026-12-01).
 MIGRATE_NAME, MIGRATE_TIMEOUT, WAIT_TIMEOUT = ONE_OFF + "migrate", 300.0, 300.0
+MIGRATE_LOG = "journalctl -t ai-geo-audit-migrate"
 
 
-def raise_stack(ctx: Context, rep: Report, env: Mapping[str, str], done: list[str]) -> None:
+def raise_stack(
+    ctx: Context, rep: Report, env: Mapping[str, str], done: list[str], copied: bool
+) -> None:
     """A190 (вторая строка): разовый migrate до пересоздания api — отказ называет migrate и код,
     подъёма нет: api прежний, копия на месте; на сигнале и пределе разовый контейнер снимается по
     имени. A194 (первая строка): `up -d --no-build --wait` без пересоздания того, что не менялось;
     migrate внутри — второй, пустой проход. В «сделано» — migrate после успеха (одна транзакция),
-    подъём — до команды: её отказ может оставить след."""
-    look = "docker compose logs migrate"
+    подъём — до команды: её отказ может оставить след. Отказ migrate — по факту: есть ли прежний
+    api и копия (`copied`; у первого выката нет ни того, ни другого)."""
     run = (*compose_head(ctx), "run", "--rm", "--name", MIGRATE_NAME, "migrate")
     try:
         ran = one_off(ctx, MIGRATE_NAME, run, env=env, timeout=MIGRATE_TIMEOUT)
     except TimedOutError:
-        why = f"разовый migrate не уложился в {MIGRATE_TIMEOUT:g} с — контейнер снят; {look}"
-        raise RefusedError(why) from None
+        why = f"разовый migrate не уложился в {MIGRATE_TIMEOUT:g} с — контейнер снят"
+        raise RefusedError(f"{why}; {MIGRATE_LOG}") from None
+    except RefusedError as exc:  # не запустилась — шаг назван, как у копии
+        raise RefusedError(f"разовый migrate: {exc}") from None
     if ran.code < 0:  # сигнал: разовый контейнер мог остаться
         with contextlib.suppress(RefusedError):
             ctx.runner.run(("docker", "rm", "-f", MIGRATE_NAME))
     if ran.code:
-        why = f"разовый migrate: код {ran.code} — api не пересоздан, копия на месте; {look}"
-        raise RefusedError(why)
+        copy = "копия на месте" if copied else "копии нет — первый выкат"
+        why = f"разовый migrate: код {ran.code} — {api_kept(ctx)}, {copy}"
+        raise RefusedError(f"{why}; {MIGRATE_LOG}")
     done.append("разовый migrate")
     rep.line("разовый migrate: код 0")
     done.append("подъём стека")
@@ -1730,11 +1740,23 @@ def raise_stack(ctx: Context, rep: Report, env: Mapping[str, str], done: list[st
         raised = ctx.runner.run((*compose_head(ctx), *wait), timeout=WAIT_TIMEOUT + 30, env=env)
     except TimedOutError:
         why = f"стек не поднялся за {WAIT_TIMEOUT:g} с"
+    except RefusedError as exc:  # не запустилась — шаг назван
+        why = f"стек не поднялся: {exc}"
     else:
         why = f"стек не поднялся — код {raised.code}" if raised.code else ""
     if why:
         raise RefusedError(f"{why}: {api_state(ctx)} — {look}")
     rep.line("стек: поднят, здоров")
+
+
+def api_kept(ctx: Context) -> str:
+    """Прежний api после отказа migrate — по снимку: migrate падает до пересоздания api, а у
+    первого выката api ещё нет."""
+    try:
+        api = our_containers(ctx).get("api")
+    except RefusedError:
+        return "состояние api не прочитано"
+    return "api нет" if api is None else "api не пересоздан"
 
 
 def api_state(ctx: Context) -> str:
@@ -1787,9 +1809,9 @@ def cmd_up(ctx: Context, args: argparse.Namespace) -> int:
             rep.line("вход сверен: SHA, оба дайджеста, дерево на SHA, адрес origin")
             urls, before, refs, config = checked_images(ctx, rep, args, paths)
             env = images_env(refs)
-            predeploy_copy(ctx, rep, args.sha, env, config, done)
+            copied = predeploy_copy(ctx, rep, args.sha, env, config, done)
             raise_base(ctx, rep, env, done, script)
-            raise_stack(ctx, rep, env, done)
+            raise_stack(ctx, rep, env, done, copied)
             after = compare(before, neighbor_snapshot(ctx, urls))
             line = f"снимок соседа за up: {after.line.removeprefix('снимок соседа: ')}"
             if after.red:
@@ -1801,6 +1823,10 @@ def cmd_up(ctx: Context, args: argparse.Namespace) -> int:
                 rep.line(f"отказ после изменений: сделано — {'; '.join(done)}")
             elif not isinstance(exc, LeftoverError):
                 rep.line("отказ до изменений: стек и файл сервера не тронуты")
+            raise
+        except KeyboardInterrupt:  # «итога» у сессии на обрыве нет ни у одной команды (с 6а)
+            if done:
+                rep.line(f"обрыв после изменений: сделано — {'; '.join(done)}")
             raise
         rep.line("стек поднят; сверки в этой версии нет — 6в-3")
     return 0
