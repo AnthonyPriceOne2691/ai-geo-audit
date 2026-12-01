@@ -302,13 +302,13 @@ class Files:
         finally:
             os.close(fd)
 
-    def read(self, path: Path, *, strict: bool = False) -> tuple[str, os.stat_result]:
-        """Свой файл целиком, не по ссылке, — с правами и владельцем того же открытого файла;
-        `strict` — байты не UTF-8 — `UnicodeDecodeError`, а не замена."""
+    def read(self, path: Path) -> tuple[str, os.stat_result]:
+        """Свой файл целиком, не по ссылке, — с правами и владельцем того же открытого файла. UTF-8
+        строго и без перевода строк: байты не UTF-8 — `UnicodeDecodeError`, а не замена, `\r\n`
+        остаётся — запись строк файла сервера держит прочие строки побайтно."""
         fd = self._open(self.own(path), os.O_RDONLY)
         info = os.fstat(fd)
-        errors = "strict" if strict else "replace"
-        with os.fdopen(fd, encoding="utf-8", errors=errors) as source:
+        with os.fdopen(fd, encoding="utf-8", newline="") as source:
             return source.read(), info
 
     def names(self, path: Path) -> list[str]:
@@ -492,12 +492,18 @@ def parse_env(text: str, what: str) -> dict[str, str]:
     return values
 
 
+#: Файл сервера не в UTF-8 — отказ до записи: замена битых байтов переписала бы прочие строки.
+NOT_UTF8 = "файл окружения не в UTF-8 — поправить руками"
+
+
 def read_env(files: Files, path: Path) -> EnvFile:
     """Файл окружения сервера с правами и владельцем; нет файла — отказ «сначала env-init»."""
     try:
         text, info = files.read(path)
     except FileNotFoundError:
         raise RefusedError("файла окружения нет — сначала env-init") from None
+    except UnicodeDecodeError:
+        raise RefusedError(NOT_UTF8) from None
     return EnvFile(parse_env(text, "файл окружения"), stat.S_IMODE(info.st_mode), info.st_uid)
 
 
@@ -755,11 +761,18 @@ def cmd_env_init(ctx: Context, _args: argparse.Namespace) -> int:
 
 
 def replaced(text: str, given: Mapping[str, str]) -> str:
-    """Файл сервера, где у строк с этими именами — новые значения; прочие строки — побайтно."""
+    """Файл сервера, где у строк с этими именами — новые значения и прежний конец строки (`\r\n`
+    остаётся); прочие строки — побайтно."""
     rows = text.splitlines(keepends=True)
     return "".join(
-        f"{n}={given[n]}\n" if (n := row.partition("=")[0]) in given else row for row in rows
+        f"{n}={given[n]}{line_end(row)}" if (n := row.partition("=")[0]) in given else row
+        for row in rows
     )
+
+
+def line_end(row: str) -> str:
+    """Конец строки, как в файле: `\n`, `\r\n` — или ничего у последней строки без него."""
+    return row[len(row.rstrip("\r\n")) :]
 
 
 def cmd_put_secret(ctx: Context, args: argparse.Namespace) -> int:
@@ -773,6 +786,8 @@ def cmd_put_secret(ctx: Context, args: argparse.Namespace) -> int:
             text, info = ctx.files.read(source)
         except FileNotFoundError:
             raise RefusedError("входящего файла нет — положить его в каталог входящих") from None
+        except UnicodeDecodeError:
+            raise RefusedError("входящий файл не в UTF-8 — сохранить в UTF-8 и снова") from None
         if stat.S_IMODE(info.st_mode) & 0o077:
             raise RefusedError("права входящего файла шире 600 — chmod 600 и снова")
         given = parse_env(text, "входящий файл")
@@ -785,6 +800,8 @@ def cmd_put_secret(ctx: Context, args: argparse.Namespace) -> int:
             current = ctx.files.read(ctx.paths.env_file)[0]
         except FileNotFoundError:
             raise RefusedError("файла окружения нет — сначала env-init") from None
+        except UnicodeDecodeError:
+            raise RefusedError(NOT_UTF8) from None
         if missing := [name for name in given if name not in parse_env(current, "файл окружения")]:
             raise RefusedError(f"в файле окружения нет имён: {', '.join(missing)} — env-init")
         ctx.files.write(ctx.paths.env_file, replaced(current, given).encode())
@@ -1615,11 +1632,11 @@ def write_images(ctx: Context, refs: Sequence[str]) -> None:
     отступом или иного вида замена не берёт — новый текст сверяется разбором до записи; файл не в
     UTF-8 — отказ до записи: чтение с заменой переписало бы прочие строки."""
     try:
-        current = ctx.files.read(ctx.paths.env_file, strict=True)[0]
+        current = ctx.files.read(ctx.paths.env_file)[0]
     except FileNotFoundError:
         raise RefusedError("файла окружения нет — сначала env-init") from None
     except UnicodeDecodeError:
-        raise RefusedError("файл окружения не в UTF-8 — поправить руками и повторить up") from None
+        raise RefusedError(f"{NOT_UTF8} и повторить up") from None
     if missing := [n for n in IMAGES if n not in parse_env(current, "файл окружения")]:
         raise RefusedError(f"в файле окружения нет имён: {', '.join(missing)} — env-init")
     lines = images_env(refs)
