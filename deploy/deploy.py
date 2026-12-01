@@ -141,7 +141,8 @@ class Runner:
     окружением (`env`) или данными stdin, аргументы видны всем. Окружение оператора командам не
     передаётся: HOME — из учётной записи пользователя процесса, иначе docker под root читал бы
     настройки и плагины из чужого `$HOME/.docker`. Вывод — строкой или, двоичный (копия базы),
-    потоком в дескриптор файла от `Files.stream`: строка его перекодировала бы."""
+    потоком в дескриптор файла от `Files.stream`: строка его перекодировала бы. Вход — и
+    дескриптор своего файла от `Files.reader`: копия читается целиком."""
 
     def run(
         self,
@@ -149,16 +150,20 @@ class Runner:
         *,
         timeout: float = TIMEOUT,
         env: Mapping[str, str] | None = None,
-        stdin: bytes | None = None,
+        stdin: bytes | int | None = None,
         stdout: int | None = None,
     ) -> Result:
         what = " ".join(argv[:2])
         home = pwd.getpwuid(os.geteuid()).pw_dir
         child = {"PATH": SAFE_PATH, "LC_ALL": "C.UTF-8", "HOME": home}
+        data = stdin if isinstance(stdin, bytes) else None
+        feed = subprocess.PIPE if data is not None else subprocess.DEVNULL
+        if isinstance(stdin, int):  # дескриптор своего файла: копия читается целиком
+            feed = stdin
         try:
             proc = subprocess.Popen(  # noqa: S603 — список без шелла, значения окружением (A183)
                 list(argv),
-                stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
+                stdin=feed,
                 stdout=subprocess.PIPE if stdout is None else stdout,
                 stderr=subprocess.PIPE,
                 env=child | dict(env or {}),
@@ -167,7 +172,7 @@ class Runner:
         except OSError as exc:
             raise RefusedError(f"{what}: не запустилась ({exc.strerror})") from None
         try:
-            out, err = proc.communicate(stdin, timeout=timeout)
+            out, err = proc.communicate(data, timeout=timeout)
         except subprocess.TimeoutExpired:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -242,6 +247,15 @@ class Files:
         try:
             yield fd
             os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    @contextlib.contextmanager
+    def reader(self, path: Path) -> Iterator[int]:
+        """Свой обычный файл на чтение, не по ссылке, — дескриптор для входа команды."""
+        fd = self._open(self.own(path), os.O_RDONLY)
+        try:
+            yield fd
         finally:
             os.close(fd)
 
@@ -1413,10 +1427,15 @@ def images_env(refs: Sequence[str]) -> dict[str, str]:
 PREDEPLOY, KEEP_COPIES = "predeploy", 5
 COPY_RE = re.compile(r"\d{8}T\d{12}Z-[0-9a-f]{12}")
 COPY_TIMEOUT, DB_TIMEOUT = 300.0, 180.0
+COPY_REFUSALS = ("копия не снята", "копия не читается")
 DATA_DIR = "/var/lib/postgresql/data"
 #: Суперпользователь образа и база — из окружения контейнера db, через сокет (без `-h`), как
-#: команда README «Роли базы».
-DUMP_SH = 'exec pg_dump -Fc -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+#: команда README «Роли базы». Чужой замок — отказ `pg_dump` через 10 с, а не ожидание до предела
+#: копии (по разведке 01.12; проба 2026-12-01T08:53:33Z — код 1, «statement timeout»).
+DUMP_SH = 'exec pg_dump -Fc --lock-wait-timeout=10s -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+#: Копия читается целиком: обрыв посреди данных ни подпись `PGDMP`, ни `pg_restore -l` не ловят
+#: (проба 2026-12-01T08:52:58Z: обрезки от 60 % до «минус 1 байт» — у `-l` код 0, здесь код 1).
+RESTORE_SH = "exec pg_restore -f /dev/null"
 REVISION_SH = (
     'exec psql -X -At -U "$POSTGRES_USER" -d "$POSTGRES_DB" '
     '-c "SELECT version_num FROM alembic_version"'
@@ -1475,9 +1494,9 @@ def version_text(sha: str, live: Mapping[str, str]) -> str:
 
 
 def take_copy(ctx: Context, sha: str, env: Mapping[str, str], live: Mapping[str, str]) -> str:
-    """Копия `pg_dump -Fc` потоком во временный файл 600, код 0 и начало `PGDMP` — переименование;
-    рядом — ревизия и версия; затем старшие свои копии сверх пяти. Не снялась — каталог копии
-    снят."""
+    """Копия `pg_dump -Fc` потоком во временный файл 600; код 0, начало `PGDMP` и чтение целиком
+    (`pg_restore`) — переименование; рядом — ревизия и версия; затем старшие свои копии сверх
+    пяти. Не снялась или не читается — каталог копии снят."""
     root = ctx.paths.backups / PREDEPLOY
     ctx.files.mkdir(ctx.paths.backups)
     ctx.files.mkdir(root)
@@ -1495,6 +1514,14 @@ def take_copy(ctx: Context, sha: str, env: Mapping[str, str], live: Mapping[str,
             raise RefusedError(f"копия не снята: pg_dump — код {done.code} — запустить руками")
         if ctx.files.head(temp, 5) != b"PGDMP":
             raise RefusedError("копия не снята: начало файла — не PGDMP")
+        restore = (*compose_head(ctx), "exec", "-T", "db", "sh", "-c", RESTORE_SH)
+        with ctx.files.reader(temp) as fd:
+            try:
+                got = ctx.runner.run(restore, timeout=COPY_TIMEOUT, env=env, stdin=fd)
+            except TimedOutError as exc:
+                raise RefusedError(f"копия не читается: {exc}") from None
+        if got.code:
+            raise RefusedError(f"копия не читается: pg_restore — код {got.code} — запустить руками")
         ctx.files.rename(temp, where / "db.dump")
         kept, said = revision(ctx, env)
         ctx.files.write(where / "revision", kept.encode())
@@ -1502,7 +1529,7 @@ def take_copy(ctx: Context, sha: str, env: Mapping[str, str], live: Mapping[str,
     except BaseException as exc:
         with contextlib.suppress(OSError, RefusedError):
             ctx.files.remove_dir(where)
-        if isinstance(exc, RefusedError) and not str(exc).startswith("копия не снята"):
+        if isinstance(exc, RefusedError) and not str(exc).startswith(COPY_REFUSALS):
             raise RefusedError(f"копия не снята: {exc}") from None
         raise
     # Новая — вне отбора: при часах назад её имя старше прежних. Копия — каталог с `db.dump`;
