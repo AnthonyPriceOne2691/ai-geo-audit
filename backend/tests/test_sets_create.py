@@ -188,7 +188,7 @@ async def test_a323_create_set_writes_draft_1_under_the_trimmed_name(
 #: Свободное имя: у отказов не по имени имя годное — случай ломает ровно одно (L182).
 OTHER = "Повторный клиент"
 #: Занятые имена A324: «Straße» — для свёртки регистра `casefold` (проба 5 шага 0, decisions).
-OCCUPIED = (NAME, "Straße")
+OCCUPIED = (NAME, "Stra\u00dfe")
 NAME_RULE = "имя набора — от 1 до 200 знаков без пробелов по краям — поправьте имя"
 UNKNOWN = "кода {} нет ни в справочнике (редакция 1), ни в каталогах — уберите его из состава"
 TWICE = "код 91 дважды — оставьте один"
@@ -200,7 +200,7 @@ REFUSALS: dict[str, tuple[dict[str, Any], str]] = {
     "name-in-spaces": ({"name": " Входящий клиент "}, TAKEN.format(NAME)),
     "builtin-name-in-other-case": ({"name": "все проверки"}, TAKEN.format(ALL_CHECKS)),
     # `casefold`, а не `lower`: «ß» свёртка делает «ss» (сверх строки A324 — проба 5 шага 0)
-    "name-casefold": ({"name": "STRASSE"}, TAKEN.format("Straße")),
+    "name-casefold": ({"name": "STRASSE"}, TAKEN.format("Stra\u00dfe")),
     "description-1001": ({"description": "о" * 1001}, LONG),
     "no-codes": (
         {"codes": []},
@@ -211,6 +211,7 @@ REFUSALS: dict[str, tuple[dict[str, Any], str]] = {
     "metric-magic": ({"codes": ["91", "magic_metric"]}, UNKNOWN.format("magic_metric")),
     "answer-magic": ({"codes": ["91", "answer_magic"]}, UNKNOWN.format("answer_magic")),
     "91-twice": ({"codes": ["91", "92", "91"]}, TWICE),
+    "91-thrice": ({"codes": ["91", "91", "91"]}, TWICE),
     "models-cheap": (
         {"platform_models": "cheap"},
         "модели платформ — base или lite, а не cheap — выберите base или lite",
@@ -271,6 +272,9 @@ NEIGHBOURS: dict[str, tuple[dict[str, Any], tuple[str, str, str]]] = {
     "name-1": ({"name": "и"}, ("и", "", "base")),
     # длина — после обрезки краёв: 203 знака с пробелами, 200 без них
     "name-200-in-spaces": ({"name": " " + "и" * 200 + "  "}, ("и" * 200, "", "base")),
+    # 200 «эсцет» — 200 знаков, свёрткой — 400: длина — до свёртки (L132)
+    "name-200-sharp-s": ({"name": "\u00df" * 200}, ("\u00df" * 200, "", "base")),
+    "name-tab-newline": ({"name": "\tи\n"}, ("и", "", "base")),
     "description-1000": ({"description": "о" * 1000}, (NAME, "о" * 1000, "base")),
     "description-crlf-1000": ({"description": CRLF}, (NAME, CRLF, "base")),
     "models-lite": ({"platform_models": "lite"}, (NAME, "", "lite")),
@@ -563,3 +567,17 @@ async def test_the_write_wrapper_refuses_in_a_started_transaction(committed: Asy
         await session.rollback()
     assert state == ("запись набора — с новой транзакции: закройте начатую и повторите", True, 0, 1)
     assert await fetch(NAMES) == []
+
+
+async def test_a403_the_write_waits_10_seconds_at_most(committed: AsyncEngine) -> None:
+    """A403 (сверх строки): без подмены предел ожидания записи — 10 с (README «Наборы проверок»)."""
+    found: list[object] = []
+
+    async def work(session: AsyncSession) -> writes.Outcome:
+        found.append(await session.scalar(text("SELECT current_setting('lock_timeout')")))
+        return NO_WRITE
+
+    assert (await call(committed, lambda session: writes.write(session, work)), found) == (
+        (NO_WRITE, False, 0),
+        ["10s"],
+    )

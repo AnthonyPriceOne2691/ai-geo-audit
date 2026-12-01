@@ -2,8 +2,8 @@
 держит соединение теста, второй вызов пускается, когда первый уже ждёт в `pg_locks`. 55P03: сырое
 соединение держит незафиксированную вставку строки черновика — публикация ждёт строку версии."""
 
-# ВОПРОС 4: ждущие advisory-замок берут его по порядку прихода (очередь Postgres) — на этом стоят
-#   исходы A330. ВОПРОС 5: `40P01` — `WriteFailedError` обёртки: `gather` уронит тест.
+# Исходы A330 стоят на очереди advisory-замка по приходу; `40P01` — сбой обёртки
+# (`WriteFailedError`), и `gather` уронит тест.
 
 from __future__ import annotations
 
@@ -79,10 +79,19 @@ async def test_a330_two_writes_at_once_go_by_the_lock(
     assert found == ((1, 2), [(said, False) for said in words], rows)
 
 
+#: Сырая правка строки состава черновика 2 без фиксации: вставка читает версию `NEW`, удаление —
+#: `OLD`; оба чтения в функции — под `FOR SHARE` (L223).
+RAW_EDITS = {
+    "insert": "INSERT INTO check_set_items VALUES ($1, '93', 'check')",
+    "delete": "DELETE FROM check_set_items WHERE version_id = $1 AND code = '91'",
+}
+
+
+@pytest.mark.parametrize("statement", list(RAW_EDITS.values()), ids=list(RAW_EDITS))
 async def test_a403_publish_gives_up_on_a_raw_edit_of_its_draft(
-    committed: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+    committed: AsyncEngine, monkeypatch: pytest.MonkeyPatch, statement: str
 ) -> None:
-    """A403: сырое соединение держит незафиксированную вставку строки черновика 2, предел 1 с —
+    """A403: сырое соединение держит незафиксированную правку строки черновика 2, предел 1 с —
     `publish(expected=(v2, 1))` ждёт строку в `pg_locks`, через 1–5 с — «другая запись…»; строки
     те же (черновик 2 — черновик), сессия не в транзакции, замок снят."""
     monkeypatch.setattr(service, "LOCK_WAIT_SECONDS", 1)
@@ -91,7 +100,7 @@ async def test_a403_publish_gives_up_on_a_raw_edit_of_its_draft(
     before, editor = await snapshot(), await connect()
     try:
         await editor.transaction().start()
-        await editor.execute("INSERT INTO check_set_items VALUES ($1, '93', 'check')", v[2])
+        await editor.execute(statement, v[2])
         started = time.monotonic()
         task = asyncio.create_task(call(committed, act("publish", set_id, (v[2], 1))))
         waiting = await dbtools.row_waiters()

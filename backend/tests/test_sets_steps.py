@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+import importlib.util
+
 import asyncpg
 import dbtools
 import pytest
@@ -149,6 +151,16 @@ EVENTS = (
 )
 
 
+def source_0004() -> str:
+    """Тело функции ревизии `0004` между `$$` — им же должен стать откат `0005` (L175)."""
+    path = dbtools.BACKEND / "migrations" / "versions" / "0004_check_sets.py"
+    spec = importlib.util.spec_from_file_location("revision_0004", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return str(module.FROZEN).split("$$")[1]
+
+
 async def body() -> str:
     conn = await connect()
     try:
@@ -159,8 +171,8 @@ async def body() -> str:
 
 
 async def test_a402_downgrade_to_0004_brings_back_its_function() -> None:
-    """A402: откат на `0004` — тело функции снова `0004`, функция и три триггера на месте; снова
-    `upgrade head` — снова `0005`, события триггеров те же; голова возвращается в `finally`."""
+    """A402: откат на `0004` — тело функции снова `0004` целиком, функция и три триггера на месте;
+    снова `upgrade head` — снова `0005`, события триггеров те же; голова — в `finally`."""
     try:
         down = dbtools.alembic("downgrade", "0004")
         old_head, old_body, old_objects = await version(), await body(), await frozen()
@@ -173,7 +185,12 @@ async def test_a402_downgrade_to_0004_brings_back_its_function() -> None:
     runs = {"вниз": down, "снова вверх": up}
     assert {what: run.returncode for what, run in runs.items() if run.returncode} == {}
     pieces = (FROZEN_0004, FORWARD, NOT_ARCHIVED)
-    old = (old_head, [piece in old_body for piece in pieces], old_objects)
-    assert old == ("0004", [True, False, False], FROZEN)
+    old = (
+        old_head,
+        [piece in old_body for piece in pieces],
+        old_objects,
+        source_0004() in old_body,
+    )
+    assert old == ("0004", [True, False, False], FROZEN, True)
     new = (new_head, [piece in new_body for piece in pieces[1:]], new_objects, new_events)
     assert new == (dbtools.HEAD, [True, True], FROZEN, old_events)

@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from datetime import timedelta
 from typing import Any, cast
 
 import pytest
@@ -51,6 +52,9 @@ SETS: dict[str, tuple[tuple[int, str, int, list[str]], ...]] = {
     "archived-draft": ((1, "archived", 0, ["91"]), (2, "draft", 0, ["92"])),
     # черновик с кодом `95` сырой вставкой: его нет в редакции 1
     "stranger": ((1, "active", 0, ["92"]), (2, "draft", 1, ["91", "95"])),
+    "strangers": ((1, "active", 0, ["92"]), (2, "draft", 1, ["99", "98", "97", "96", "95"])),
+    # модели черновика — `lite` (сырой правкой в `arrange`), активной — `base`
+    "draft-lite": ((1, "active", 0, ["92"]), (2, "draft", 1, ["91", "92"])),
 }
 #: «Черновик 2 удалён, другой завёл новый черновик 2»: номер и `saves` те же, id другой; состав —
 #: копией строк версии 1 (`92`), не `91` вызова: исход не держится за порядок проверок.
@@ -93,6 +97,8 @@ async def arrange(setup: str, name: str = NAME) -> tuple[int, dict[int, int]]:
     v = dict(enumerate(versions, 1)) | {3: 999}
     if setup == "reborn":
         await raw(*(step.format(s=set_id, v1=v[1], v2=v[2]) for step in REBORN))
+    if setup == "draft-lite":
+        await raw(f"UPDATE check_set_versions SET platform_models = 'lite' WHERE id = {v[2]}")
     return set_id, v
 
 
@@ -124,12 +130,12 @@ async def seen(engine: AsyncEngine, set_id: int) -> tuple[str, list[tuple[int, s
 
 async def test_a325_publish_and_the_repeat(committed: AsyncEngine) -> None:
     """A325: черновик (1, 0), `publish(expected=(v1, 0))` — «опубликован: версия 1», «активен»;
-    повтор — «уже опубликован: версия 1», строки с `xmin` те же."""
+    повтор (знак списком) — «уже опубликован: версия 1», строки с `xmin` те же."""
     await insert_all(R1)
     set_id, v = await arrange("only-draft")
     first = await call(committed, act("publish", set_id, (v[1], 0)))
     written = await snapshot()
-    again = await call(committed, act("publish", set_id, (v[1], 0)))
+    again = await call(committed, act("publish", set_id, [v[1], 0]))  # знак списком — пара
     done = writes.Outcome(set_id, v[1], 1, 0, PUBLISHED.format(1), True)
     same = done._replace(words=ALREADY.format(1), written=False)
     assert (first, again, await snapshot()) == ((done, False, 0), (same, False, 0), written)
@@ -159,13 +165,19 @@ async def test_a326_save_draft_starts_and_replaces_draft_2(committed: AsyncEngin
 
 async def test_a327_publish_archives_version_1_at_once(committed: AsyncEngine) -> None:
     """A327: `publish(expected=(v2, 1))` — версия 2 `active` с `saves` 1, версия 1 `archived`; её
-    `archived_at` — `published_at` версии 2; снимок версии 1 и строки состава — как до неё."""
+    `archived_at` — `published_at` версии 2, время — UTC; снимок версии 1 и строки состава — как
+    до неё; повтор — «уже опубликован» с версией знака (2, 1)."""
     await insert_all(R1)
     set_id, v = await arrange("draft")
     before = (await fetch(V1, v[1]), (await snapshot())[2])
     done, _, _ = await call(committed, act("publish", set_id, (v[2], 1)))
+    again, _, _ = await call(committed, act("publish", set_id, (v[2], 1)))
     (old, _, _, archived_at), (new, saves, published_at, none) = await fetch(TIMES, set_id)
     assert done == writes.Outcome(set_id, v[2], 2, 1, PUBLISHED.format(2), True)
+    assert (again, published_at.utcoffset()) == (
+        done._replace(words=ALREADY.format(2), written=False),
+        timedelta(0),
+    )
     assert (old, new, saves, none, archived_at) == ("archived", "active", 1, None, published_at)
     assert (await fetch(V1, v[1]), (await snapshot())[2]) == before
 
@@ -193,6 +205,22 @@ REFUSED: dict[str, tuple[str, str, Signer, str]] = {
     "archived-draft-save": ("archived-draft", "save_draft", lambda v: (v[2], 0), IN_ARCHIVE),
     # проверки состава у `publish` — сверка черновика с активной редакцией (контракт)
     "publish-stranger": ("stranger", "publish", lambda v: (v[2], 1), STRANGER.format("95")),
+    # черновика нет, знак не активной: `saves` другие (v1, 1) и id чужой при тех же `saves` (v3, 0)
+    "active-save-v1-1": ("active", "save_draft", lambda v: (v[1], 1), NO_DRAFT),
+    "active-publish-v1-1": ("active", "publish", lambda v: (v[1], 1), NO_DRAFT),
+    "active-save-v3-0": ("active", "save_draft", lambda v: (v[3], 0), NO_DRAFT),
+    "active-publish-v3-0": ("active", "publish", lambda v: (v[3], 0), NO_DRAFT),
+    # знак активной при черновике и чужой знак у удаления, в том числе ABA
+    "publish-v1-0": ("draft", "publish", lambda v: (v[1], 0), OTHER_DRAFT.format(2)),
+    "discard-v1-0": ("draft", "discard_draft", lambda v: (v[1], 0), OTHER_DRAFT.format(2)),
+    "reborn-discard-v2-1": ("reborn", "discard_draft", lambda v: (v[2], 1), OTHER_DRAFT.format(2)),
+    # чужие коды — по порядку кода, а не множества: пять, чтобы порядок множества не совпал
+    "publish-strangers": (
+        "strangers",
+        "publish",
+        lambda v: (v[2], 1),
+        "\n".join(STRANGER.format(code) for code in ("95", "96", "97", "98", "99")),
+    ),
     "builtin-save": ("builtin", "save_draft", lambda v: (v[1], 0), BUILTIN),
     "builtin-discard": ("builtin", "discard_draft", lambda v: (v[1], 0), BUILTIN),
     "builtin-publish": ("builtin", "publish", lambda v: (v[1], 0), BUILTIN),
@@ -220,14 +248,16 @@ async def test_a328_the_sign_is_read_from_the_base(committed: AsyncEngine) -> No
     for saves, name in ((1, NAME), (2, "Повторный клиент")):
         set_id, v = await arrange("draft", name)
         async with AsyncSession(committed, expire_on_commit=False) as session:
-            await hold(session, set_id)
+            held = await hold(session, set_id)
             await fetch("UPDATE check_set_versions SET saves = 2 WHERE id = $1", v[2])
             try:
                 found.append(await act("save_draft", set_id, (v[2], saves))(session))
             except service.SetRefusedError as refused:
                 found.append(str(refused))
+            found.append(len(held))
     # исход второго — набора «Повторный клиент», последнего в цикле
-    assert found == [CHANGED, writes.Outcome(set_id, v[2], 2, 3, SAVED.format(2, 3), True)]
+    saved = writes.Outcome(set_id, v[2], 2, 3, SAVED.format(2, 3), True)
+    assert found == [CHANGED, 3, saved, 3]
 
 
 #: Набор, модели вызова (None — не названы), исход: номер, `saves`, слова, записано. Знак — у
@@ -235,6 +265,8 @@ async def test_a328_the_sign_is_read_from_the_base(committed: AsyncEngine) -> No
 SAME: dict[str, tuple[str, str | None, tuple[int, int, str, bool]]] = {
     "draft": ("draft", "base", (2, 1, UNCHANGED, False)),
     "draft-models-kept": ("draft", None, (2, 1, UNCHANGED, False)),
+    # модели не названы — черновика `lite`, а не активной `base`: то же — без записи
+    "draft-lite-kept": ("draft-lite", None, (2, 1, UNCHANGED, False)),
     "no-draft": ("active", "base", (1, 0, UNCHANGED, False)),
     # годные соседи (L53): тот же состав, другие модели — запись; без черновика и без моделей — A326
     "draft-lite": ("draft", "lite", (2, 2, SAVED.format(2, 2), True)),
@@ -250,7 +282,7 @@ async def test_a329_the_same_save_writes_nothing(
     со знаком активной — «ничего не меняется», строки те же; другие модели — запись."""
     await insert_all(R1)
     set_id, v = await arrange(setup)
-    before, sign = await snapshot(), (v[2], 1) if setup == "draft" else (v[1], 0)
+    before, sign = await snapshot(), (v[2], 1) if setup.startswith("draft") else (v[1], 0)
     kw = {} if models is None else {"platform_models": models}
     done = await call(committed, act("save_draft", set_id, sign, codes=["92", "91"], **kw))
     (_, versions), (number, saves, words, written) = await ids_of(NAME), end
@@ -279,8 +311,8 @@ async def test_a324_save_draft_checks_the_composition_as_create_set_does(
     committed: AsyncEngine, changes: dict[str, Any], refusal: str
 ) -> None:
     """A324 (сверх строк, L53): проверки состава при `save_draft` — чужой код, повтор, пустой
-    состав,
-    модели вне двух — отказ словами `create_set`; строки с `xmin` те же, сессия не в транзакции."""
+    состав, модели вне двух — отказ словами `create_set`; строки с `xmin` те же, сессия не в
+    транзакции."""
     await insert_all(R1)
     set_id, v = await arrange("draft")
     before = await snapshot()
