@@ -488,36 +488,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false  # токен не остаётся в .git/config (A100)
-      # ВРЕМЕННО — 6в-2а, проба 9 (решение ведущей 2026-12-01): видит ли контейнер с привязкой одного
-      # файла новое содержимое после `git checkout` — так привязан `roles.sql` (`docker-compose.yml`,
-      # db, `./deploy/db/roles.sql:…:ro`). Только на запросе, джобу не роняет; свой контейнер и
-      # временный каталог, уборка в конце. Снимается следующим коммитом.
-      - name: Проба привязки одного файла после git checkout (временно, 6в-2а)
-        if: github.event_name == 'pull_request'
-        continue-on-error: true
-        timeout-minutes: 5
-        run: |
-          set -u
-          image=$(grep -m1 -o 'postgres:16-alpine@sha256:[0-9a-f]*' docker-compose.yml)
-          work=$(mktemp -d)
-          cd "$work"
-          git init -q .
-          printf 'первое\n' > roles.sql
-          git add roles.sql
-          git -c user.name=probe -c user.email=probe commit -qm first
-          printf 'второе\n' > roles.sql
-          git -c user.name=probe -c user.email=probe commit -qam second
-          git checkout -q HEAD~1
-          docker run -d --name c2a-bind --entrypoint sleep -v "$work/roles.sql:/x/roles.sql:ro" "$image" 300 > /dev/null
-          echo "до checkout: inode $(stat -c %i roles.sql), в контейнере — $(docker exec c2a-bind cat /x/roles.sql)"
-          git checkout -q -
-          echo "после checkout: inode $(stat -c %i roles.sql), на хосте — $(cat roles.sql), в контейнере — $(docker exec c2a-bind cat /x/roles.sql)"
-          docker restart c2a-bind > /dev/null
-          echo "после restart контейнера: в контейнере — $(docker exec c2a-bind cat /x/roles.sql)"
-          docker rm -f c2a-bind > /dev/null
-          cd /
-          rm -rf "$work"
-          echo "осталось контейнеров c2a-bind: $(docker ps -aq --filter name=c2a-bind | wc -l)"
       - name: Оракул стека (A60–A67, A69, A73, A77–A84, A86–A89)
         run: python3 scripts/stack_oracle.py
       # Живые env-init, put-secret и last (A182, A183) и отказы up (A187, только на запросе —
