@@ -14,7 +14,16 @@ from typing import Any
 
 import deploy_records as rec
 import pytest
-from deploy_fakes import URLS, base_images, changed, make_ctx, server_values, tool, write_env
+from deploy_fakes import (
+    URLS,
+    base_images,
+    changed,
+    make_ctx,
+    server_values,
+    tool,
+    tree_roles,
+    write_env,
+)
 
 #: Образы db и redis — из настоящего основного файла compose.
 BASE_IMAGES = base_images()
@@ -49,6 +58,7 @@ def ctx(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     for role, tagged in TAGGED.items():
         made.runner.images[tagged] = (0, rec.repo_digests(PINNED[role]))
     write_env(made, server_values())
+    tree_roles(made)
     return made
 
 

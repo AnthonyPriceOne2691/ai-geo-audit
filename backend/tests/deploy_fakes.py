@@ -86,10 +86,9 @@ IN_DB = ("exec", "-T", "db", "sh", "-c")
 START_DB = ("start", "--wait", "--wait-timeout", "180", "db")
 #: Срез 2: db и redis — по дайджестам файла compose; скрипт ролей — команда README «Роли базы».
 UP_BASE = ("up", "-d", "--no-build", "--wait", "--wait-timeout", "180", "db", "redis")
-ROLES_SH = (
-    'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" '
-    "-f /docker-entrypoint-initdb.d/roles.sql"
-)
+#: Скрипт ролей — из дерева клона на входе `psql -f -` (проба 9 6в-2а).
+ROLES_SH = 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f -'
+ROLES_SQL = "deploy/db/roles.sql"
 
 
 def forbidden(argv: tuple[str, ...], ours: set[str]) -> str | None:
@@ -425,6 +424,12 @@ class FakeSpace:
     def __call__(self, path: Path) -> int:
         self.asked.append(path)
         return self.free.get(path, 200 * GIB)
+
+
+def tree_roles(ctx: Any) -> None:
+    """Скрипт ролей в дереве клона — его `up` даёт на вход `psql -f -` (проба 9 6в-2а)."""
+    (ctx.paths.service / ROLES_SQL).parent.mkdir(parents=True)
+    (ctx.paths.service / ROLES_SQL).write_bytes((ROOT / ROLES_SQL).read_bytes())
 
 
 def make_ctx(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:

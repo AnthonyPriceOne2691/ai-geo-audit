@@ -24,6 +24,7 @@ from deploy_fakes import (
     IN_DB,
     RESTORE_SH,
     ROLES_SH,
+    ROLES_SQL,
     ROOT,
     START_DB,
     UP_BASE,
@@ -31,6 +32,7 @@ from deploy_fakes import (
     make_ctx,
     server_values,
     tool,
+    tree_roles,
     write_env,
 )
 from test_deploy_up import (
@@ -74,6 +76,7 @@ def ctx(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     for role, tagged in TAGGED.items():
         made.runner.images[tagged] = (0, rec.repo_digests(PINNED[role]))
     write_env(made, server_values())
+    tree_roles(made)
     made.runner.volumes = [rec.volume_line("ai-geo-audit_db-data", "ai-geo-audit")]
     return made
 
@@ -550,15 +553,29 @@ def test_db_and_redis_not_up_is_a_refusal_naming_what_is_done(
 def test_roles_script_by_the_readme_command_with_its_limit(ctx: Any) -> None:
     """Срез 2, расхождение 9: скрипт ролей — та же команда, что README «Роли базы» (L146), после
     подъёма db и redis; предел 150 с — выше `lock_timeout` 120 с самого скрипта (решение ведущей
-    2026-12-01)."""
+    2026-12-01). Скрипт — из дерева на входе `psql -f -`, байт в байт, а не путь в контейнере:
+    привязанный одним файлом, после `git checkout` он в запущенном контейнере прежний (проба 9, CI
+    46612673806)."""
+    (ctx.paths.service / ROLES_SQL).write_bytes(b"-- roles of the deploy SHA (mkq41)\n")
     code, _log = up(ctx, *GOOD)
     assert code == 0
     assert calls_of(ctx, *IN_DB, ROLES_SH) == [((*head(ctx), *IN_DB, ROLES_SH), IMAGES, 150.0)]
+    at = [argv for argv, _env in ctx.runner.calls].index((*head(ctx), *IN_DB, ROLES_SH))
+    assert ctx.runner.stdins[at] == b"-- roles of the deploy SHA (mkq41)\n"
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     block = readme.split("  docker compose exec -T db sh -c \\\n", 1)[1].split("  ```", 1)[0]
-    script = re.sub(r"\\\n\s*", "", block).strip().strip("'")
-    assert script.split() == ROLES_SH.split()
+    command, _, source = re.sub(r"\\\n\s*", "", block).strip().rpartition(" < ")
+    assert command.strip("'").split() == ROLES_SH.split()
+    assert source == ROLES_SQL
     assert after(ctx, BASE_UP) < after(ctx, ROLES_DONE)
+
+
+def test_roles_script_missing_in_the_tree_is_a_refusal_before_the_lines(ctx: Any) -> None:
+    """6в-2а, проба 9: скрипта ролей нет в дереве — отказ с путём до записи строк образов."""
+    (ctx.paths.service / ROLES_SQL).unlink()
+    said = refusal(ctx, *GOOD, machine=True, allow=STARTS)
+    assert said == f"скрипта ролей нет в дереве: {ROLES_SQL}"
+    assert calls_of(ctx, *UP_BASE) == []
 
 
 @pytest.mark.parametrize(
