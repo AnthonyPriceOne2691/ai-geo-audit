@@ -12,10 +12,14 @@ const JS_HOSTS = new Map([
   ['www.w3.org', 'пространства имён SVG, MathML и XLink: это имена, по ним не ходят'],
   ['react.dev', 'ссылка на справку в текстах ошибок React'],
   ['mantine.dev', 'ссылка на справку в текстах ошибок Mantine'],
+  ['x', 'база разбора пути `PARSE_BASE` в src/api/client.ts: не адрес в сети, по ней не ходят'],
 ]);
 // Узел в любой форме: со схемой и без неё (`//узел/x.css`), в атрибутах, `srcset`, `@import`
 // и `url()` — после `//` всегда идёт имя узла.
 const HOST = /\/\/((?:[a-z\d-]+\.)+[a-z\d-]+)/gi;
+// Узел без точки — только после схемы (`http://api:8107`, `ws://backend`): `//слово` без схемы —
+// это и комментарий в коде. Имя службы в сети докера браузер не найдёт.
+const BARE = /\b[a-z][a-z\d+.-]*:\/\/([a-z\d-]+)(?![a-z\d.-])/gi;
 const DEV = /localhost|127\.0\.0\.1/gi;
 // Имя, как у Vite: `assets/<имя>-<хеш из 8 знаков>.<расширение>` — без хеша кеш браузера
 // отдаст старый файл после выката.
@@ -148,7 +152,7 @@ function checkFile(rel) {
   const text = read(file) ?? '';
   for (const dev of found(text, DEV, 0)) say(file, `адрес разработки ${dev}`);
   const js = ext === '.js' || ext === '.mjs';
-  for (const host of found(text, HOST, 1)) {
+  for (const host of new Set([...found(text, HOST, 1), ...found(text, BARE, 1)])) {
     if (!js) say(file, `чужой узел ${host}`);
     else if (!JS_HOSTS.has(host)) say(file, `узел ${host} не из списка узлов JS`);
   }
