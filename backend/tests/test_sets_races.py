@@ -41,15 +41,18 @@ def step(what: str, set_id: int, v2: int) -> Work:
     return act(op, set_id, (v2, 1), **({"codes": codes} if codes else {}))
 
 
-async def race(engine: AsyncEngine, first: Work, then: Work) -> list[tuple[object, bool]]:
+async def race(
+    engine: AsyncEngine, first: Work, then: Work
+) -> tuple[tuple[int, int], list[tuple[object, bool]]]:
     """Замок держит соединение теста; `first` ждёт его в `pg_locks`, затем `then` — тоже; замок
-    снят: исходы словами и в транзакции ли сессии — по очереди замка."""
+    снят: сколько ждали перед вторым и после него, исходы словами и в транзакции ли сессии."""
     async with holding():
         one = asyncio.create_task(call(engine, first))
-        assert await dbtools.lock_waiters(locks.CHECK_SETS) == 1
+        before = await dbtools.lock_waiters(locks.CHECK_SETS)
         two = asyncio.create_task(call(engine, then))
-        assert await dbtools.lock_waiters(locks.CHECK_SETS, at_least=2) == 2
-    return [(said(done), in_tx) for done, in_tx, _ in await asyncio.gather(one, two)]
+        after = await dbtools.lock_waiters(locks.CHECK_SETS, at_least=2)
+    done = [(said(done), in_tx) for done, in_tx, _ in await asyncio.gather(one, two)]
+    return (before, after), done
 
 
 #: Первый и второй вызов, их исходы по порядку, версии после.
@@ -71,8 +74,9 @@ async def test_a330_two_writes_at_once_go_by_the_lock(
     замка, `40P01` нет ни разу; версии наборов после — по строке случая."""
     await insert_all(R1)
     set_id, v = await arrange("draft")
-    done = await race(committed, step(first, set_id, v[2]), step(then, set_id, v[2]))
-    assert (done, await fetch(DRAFTS)) == ([(said, False) for said in words], rows)
+    waiting, done = await race(committed, step(first, set_id, v[2]), step(then, set_id, v[2]))
+    found = (waiting, done, await fetch(DRAFTS))
+    assert found == ((1, 2), [(said, False) for said in words], rows)
 
 
 async def test_a403_publish_gives_up_on_a_raw_edit_of_its_draft(

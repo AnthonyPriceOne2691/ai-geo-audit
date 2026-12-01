@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from reference_sample import insert_all
@@ -111,8 +111,7 @@ def version(number: int, saves: int, status: str, models: str, *codes: str) -> t
 
 async def seen(engine: AsyncEngine, set_id: int) -> tuple[str, list[tuple[int, str, str]]]:
     """`describe` коротко: статус набора и версии — номер, счёт проверок, модели словами."""
-    found, _, _ = await call(engine, read(set_id))
-    assert isinstance(found, describe.Description), found
+    found = cast(describe.Description, (await call(engine, read(set_id)))[0])
     return found.status, [(view.number, view.checks, view.models) for view in found.versions]
 
 
@@ -272,7 +271,8 @@ COMPOSITION: dict[str, tuple[dict[str, Any], str]] = {
 async def test_a324_save_draft_checks_the_composition_as_create_set_does(
     committed: AsyncEngine, changes: dict[str, Any], refusal: str
 ) -> None:
-    """Проверки состава при `save_draft` (сверх строк, L53): чужой код, повтор, пустой состав,
+    """A324 (сверх строк, L53): проверки состава при `save_draft` — чужой код, повтор, пустой
+    состав,
     модели вне двух — отказ словами `create_set`; строки с `xmin` те же, сессия не в транзакции."""
     await insert_all(R1)
     set_id, v = await arrange("draft")
