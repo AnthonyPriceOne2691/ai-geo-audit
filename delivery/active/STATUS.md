@@ -47,6 +47,10 @@
 - **new_dependency:** @testing-library/user-event reason=нажатия как у человека в тестах экрана — «Спросить ещё раз» (F32, F35, F36); 14.6.10 от 2026-11-12, зависимостей нет; 14.6.11–14.6.13 моложе 14 суток by=human:owner at=2026-11-27T10:16Z
 - **new_dependency:** minimatch reason=overrides под @stryker-mutator/core — 10.2.6 в находке JS-аудита (>=7.0.0 <11.0.1), Stryker 10.1.1 держит ~10.2.4; гейт порч TS на тех же файлах считает как без подстановки; снять с исправлением Stryker; 11.0.8 от 2026-11-11, 11.0.9 моложе 14 суток; дерево — brace-expansion 5.0.13 от 2026-11-11 и @isaacs/nonrecursive-glob-match 1.1.0 от 2026-11-05 by=human:owner at=2026-11-27T11:01Z
 - **new_dependency:** qs reason=overrides под typed-rest-client (вариант (а)) — 6.15.1 в четырёх находках JS-аудита, 6.16.2 вне их; снять с исправлением Stryker или typed-rest-client; 6.16.2 от 2026-10-27 by=human:owner at=2026-11-27T10:16Z
+  <!-- `cross-spawn` 7.1.2 (2026-11-29T03:57:00Z) моложе 14 суток (F17) — разово, словом владельца
+       2026-12-01T10:07:19Z «cross-spawn — берём 7.1.2 после читки»: critical GHSA-ghv9-86vm-4v8m
+       у 7.0.6 (только Windows), отступ аудита не переживал сдачу. Читка 7.0.6 → 7.1.2 и сверка
+       реестра (`integrity`, издатель) — строкой decisions. Отступ аудита снят. Вносит ведущая. -->
 - **shape-oracles:** cqg-deployed
   <!-- TS-половины гейтов — с В1б: она в main раньше этой поставки. -->
 - **behavior-oracles:** tests-present — Vitest и jsdom: клиент, договор, связь на заглушке; среда Node: перенаправление на сокетах, сервер разработки; живой прогон с API; снимки в обеих схемах; шаг через web — `eval-smoke.md`
@@ -70,11 +74,6 @@
 - **rule_enforcers:** n/a reason=model_surface не объявлена
 - **canon_drift_waiver:** no
 - **baseline_growth_waiver:** no
-- **deps_audit_waiver:** reason=cross-spawn 7.0.6 GHSA-ghv9-86vm-4v8m до 2026-12-13 by=human:owner
-  <!-- Слово владельца 2026-12-01T09:40:08Z «cross-spawn — исключение до 13.12» на список ведущей
-       (08:44:02Z): critical в `cross-spawn` 7.0.6 — только Windows, оснастка `eslint` и Stryker,
-       в сборку не входит; исправления 7.1.0–7.1.2 вышли 28–29.11 — моложе 14 суток (F17).
-       13.12 — обновление пакета отдельной правкой. Строку вносит ведущая. -->
 - **observability:** 1
 - **observe_signal:** первый прогон CI после слияния — джоба `frontend` зелёная, `npm audit` — 0, снимок JS-аудита — 0; на первом выкате — заглушка через web говорит «Сервер отвечает», в панели сети запрос `/api/health` без `Authorization` от клиента и с `no-store`; api остановлен — текст образца `proxy-bad-gateway`
 - **observe_until:** pending — назначается на сдаче
