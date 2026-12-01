@@ -302,11 +302,13 @@ class Files:
         finally:
             os.close(fd)
 
-    def read(self, path: Path) -> tuple[str, os.stat_result]:
-        """Свой файл целиком, не по ссылке, — с правами и владельцем того же открытого файла."""
+    def read(self, path: Path, *, strict: bool = False) -> tuple[str, os.stat_result]:
+        """Свой файл целиком, не по ссылке, — с правами и владельцем того же открытого файла;
+        `strict` — байты не UTF-8 — `UnicodeDecodeError`, а не замена."""
         fd = self._open(self.own(path), os.O_RDONLY)
         info = os.fstat(fd)
-        with os.fdopen(fd, encoding="utf-8", errors="replace") as source:
+        errors = "strict" if strict else "replace"
+        with os.fdopen(fd, encoding="utf-8", errors=errors) as source:
             return source.read(), info
 
     def names(self, path: Path) -> list[str]:
@@ -795,6 +797,8 @@ def cmd_put_secret(ctx: Context, args: argparse.Namespace) -> int:
 #: места — 20 ГБ (срез 0); образы — по дайджесту (A181, третья строка).
 GB, MEMORY_FLOOR, DISK_FLOOR = 1 << 30, 10, 20
 IMAGES = ("BACKEND_IMAGE", "WEB_IMAGE")
+#: Сервис образа: файл версии копии — образы живых api и web.
+SERVICES = dict(zip(IMAGES, ("api", "web"), strict=True))
 IMAGE_RE = re.compile(r"[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}")
 PORT_RE, LIMIT_RE = re.compile(r"[0-9]{1,5}"), re.compile(r"([0-9]+)([kmg]?)b?")
 #: Переменная compose: `${VAR}`, `${VAR:-умолчание}`, `${VAR-умолчание}`, `${VAR:?…}`, `$VAR`.
@@ -1487,8 +1491,12 @@ def revision(ctx: Context, env: Mapping[str, str]) -> tuple[str, str]:
 def version_text(sha: str, live: Mapping[str, str]) -> str:
     """К какой версии кода копия (по разведке 2026-11-30): SHA выката, перед которым она снята, и
     образы живых api и web — с ними работала эта база; строки файла сервера после прерванного
-    `up` могли уже смениться (решение ведущей 2026-12-01)."""
-    says = "образы — у контейнеров api и web" if any(live.values()) else "контейнеров api и web нет"
+    `up` могли уже смениться (решение ведущей 2026-12-01). Заголовок — о каждом из api и web: у
+    кого образ, у кого контейнера нет (мелочь третьей 2026-12-01)."""
+    says = "; ".join(
+        f"образ — у контейнера {svc}" if live.get(name) else f"контейнера {svc} нет"
+        for name, svc in SERVICES.items()
+    )
     rows = [f"UP_SHA={sha}", *(f"{name}={live.get(name, '')}" for name in IMAGES)]
     return f"# копия перед выкатом UP_SHA; {says}\n" + "".join(f"{row}\n" for row in rows)
 
@@ -1585,8 +1593,7 @@ def predeploy_copy(
             if not db.running
             else "db ещё не был здоров — дождались здоровья прежнего контейнера"
         )
-    images = zip(IMAGES, ("api", "web"), strict=True)
-    live = {name: getattr(mine.get(svc), "image", "") for name, svc in images}
+    live = {name: getattr(mine.get(svc), "image", "") for name, svc in SERVICES.items()}
     rep.line(f"копия базы: {take_copy(ctx, sha, env, live)}")
 
 
@@ -1604,11 +1611,14 @@ ROLES_SQL = "deploy/db/roles.sql"
 def write_images(ctx: Context, refs: Sequence[str]) -> None:
     """Строки «пишет выкат» файла сервера — `<путь>@<дайджест>` backend и web; прочие строки —
     побайтно; запись — функцией файлов, 600. Имён или файла нет — отказ «env-init»; строку с
-    отступом или иного вида замена не берёт — новый текст сверяется разбором до записи."""
+    отступом или иного вида замена не берёт — новый текст сверяется разбором до записи; файл не в
+    UTF-8 — отказ до записи: чтение с заменой переписало бы прочие строки."""
     try:
-        current = ctx.files.read(ctx.paths.env_file)[0]
+        current = ctx.files.read(ctx.paths.env_file, strict=True)[0]
     except FileNotFoundError:
         raise RefusedError("файла окружения нет — сначала env-init") from None
+    except UnicodeDecodeError:
+        raise RefusedError("файл окружения не в UTF-8 — поправить руками и повторить up") from None
     if missing := [n for n in IMAGES if n not in parse_env(current, "файл окружения")]:
         raise RefusedError(f"в файле окружения нет имён: {', '.join(missing)} — env-init")
     lines = images_env(refs)
