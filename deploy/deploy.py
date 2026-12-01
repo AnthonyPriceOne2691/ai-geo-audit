@@ -1792,13 +1792,23 @@ def checked_images(
     return urls, before, refs, config
 
 
+def stop_lines(rep: Report, done: list[str], stop: str) -> None:
+    """Подсказка отказа и обрыва `up` после изменений — одним кодом (приёмка третьей, решение
+    ведущей 2026-12-01): куда вернуть дерево — прежний выкат из истории, до 6в-2б её нет, — и что
+    сделано."""
+    rep.line("прежнего выката нет")
+    if done:
+        rep.line(f"{stop} после изменений: сделано — {'; '.join(done)}")
+
+
 def cmd_up(ctx: Context, args: argparse.Namespace) -> int:
     """Выкат по полному SHA и дайджестам (A187): вход, дерево и адрес `origin` — до первой
     команды докера; затем `deploy.py check`, образы, правила, разовый старт, копия базы (A188),
     строки образов в файле сервера, db и redis, скрипт ролей, разовый migrate (A190) и подъём
-    стека (A194); сверки в этой версии нет — 6в-3. Отказ шагов говорит, куда вернуть дерево
-    (истории выкатов до 6в-2б нет), и что сделано или что до изменений, — блок знает, где стоит, а
-    сбой скрипта не знает (L205); след на машине — без «не тронуты»."""
+    стека (A194); сверки в этой версии нет — 6в-3. Отказ шагов и обрыв после изменений говорят,
+    куда вернуть дерево (истории выкатов до 6в-2б нет), и что сделано, отказ до изменений — что
+    до изменений, — блок знает, где стоит, а сбой скрипта не знает (L205); след на машине — без
+    «не тронуты»."""
     with session(ctx, "up") as rep:
         done: list[str] = []
         try:
@@ -1818,15 +1828,13 @@ def cmd_up(ctx: Context, args: argparse.Namespace) -> int:
                 raise RefusedError(line)
             rep.line(line)
         except RefusedError as exc:
-            rep.line("прежнего выката нет")
-            if done:
-                rep.line(f"отказ после изменений: сделано — {'; '.join(done)}")
-            elif not isinstance(exc, LeftoverError):
+            stop_lines(rep, done, "отказ")
+            if not done and not isinstance(exc, LeftoverError):
                 rep.line("отказ до изменений: стек и файл сервера не тронуты")
             raise
         except KeyboardInterrupt:  # «итога» у сессии на обрыве нет ни у одной команды (с 6а)
-            if done:
-                rep.line(f"обрыв после изменений: сделано — {'; '.join(done)}")
+            if done:  # до изменений обрыв подсказки не даёт
+                stop_lines(rep, done, "обрыв")
             raise
         rep.line("стек поднят; сверки в этой версии нет — 6в-3")
     return 0
