@@ -534,10 +534,10 @@ ROLES_OK = (
     + "ALTER DEFAULT PRIVILEGES\n" * 4
     + "REVOKE\nALTER DEFAULT PRIVILEGES\nALTER DEFAULT PRIVILEGES\nGRANT\nGRANT\nCOMMIT\n"
 )
-ROLES_LOCK_TIMEOUT = (
-    "psql:/docker-entrypoint-initdb.d/roles.sql:37: ERROR:  "
-    "canceling statement due to lock timeout\n"
-)
+#: Скрипт ролей на входе `psql -f -`: приставка ошибки — `psql:<stdin>:N:` (проба
+#: 2026-12-01T10:01:26Z, образ db: код 3 и «psql:<stdin>:2: ERROR:  division by zero»); текст отказа
+#: по замку — проба 7.
+ROLES_LOCK_TIMEOUT = "psql:<stdin>:37: ERROR:  canceling statement due to lock timeout\n"
 #: db не стал здоров за предел — код 1 (текст выдуман: скрипт судит только код).
 START_UNHEALTHY = (
     " Container ai-geo-audit-db-1 Waiting \ncontainer ai-geo-audit-db-1 is unhealthy\n"

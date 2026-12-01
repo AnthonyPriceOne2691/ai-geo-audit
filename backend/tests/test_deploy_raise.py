@@ -613,11 +613,10 @@ def test_roles_script_by_the_readme_command_with_its_limit(ctx: Any) -> None:
 
 
 def test_roles_script_missing_in_the_tree_is_a_refusal_before_the_lines(ctx: Any) -> None:
-    """6в-2а, проба 9: скрипта ролей нет в дереве — отказ с путём до записи строк образов."""
+    """6в-2а, проба 9: скрипта ролей нет в дереве — отказ с путём до первой команды докера."""
     (ctx.paths.service / ROLES_SQL).unlink()
-    said = refusal(ctx, *GOOD, machine=True, allow=STARTS)
+    said = refusal(ctx, *GOOD)  # сразу после сверки дерева: команд докера нет (мелочь 1 третьей)
     assert said == f"скрипта ролей нет в дереве: {ROLES_SQL}"
-    assert calls_of(ctx, *UP_BASE) == []
 
 
 @pytest.mark.parametrize(
