@@ -1,9 +1,10 @@
-"""Живые `env-init`, `put-secret` и `last` (6а-2, срез 4 и T5; A182, A183): настоящий `python3 -I
-deploy.py` от root на машине джобы `stack` — корни сервера одноразовой машины, значения владельца
-выдуманы. Не на машине CI или не от root — отказ до любой записи: скрипт пишет в `/srv` и `/etc`.
+"""Живые `env-init`, `put-secret` и `last` (6а-2, срез 4 и T5; A182, A183) и отказы `up` (6в-1,
+T4; A187, строки 1–4 — только на запросе на слияние): настоящий `python3 -I deploy.py` от root на
+машине джобы `stack` — корни сервера одноразовой машины, значения владельца выдуманы. Не на
+машине CI или не от root — отказ до любой записи: скрипт пишет в `/srv` и `/etc`.
 
-Шаг джобы: `sudo --preserve-env=GITHUB_ACTIONS python3 scripts/deploy_live.py`. Вывод — строки
-«ок» или «КРАСНОЕ» с причиной, без значений: только имена, числа, права и коды (A183).
+Шаг джобы: `sudo --preserve-env=GITHUB_ACTIONS,GITHUB_EVENT_NAME python3 scripts/deploy_live.py`.
+Вывод — строки «ок» или «КРАСНОЕ» с причиной, без значений: имена, числа, права и коды (A183).
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import shutil
 import stat
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -172,6 +174,95 @@ STEPS = (
     ("A183 last после хода", step_last),
 )
 
+#: Отказы `up` (6в-1, T4; A187, строки 1–4) — только на запросе на слияние: на main после 6в-5
+#: метка SHA опубликована, и случай «образа нет» там ломается. Дайджесты выдуманы — до сверки
+#: дело не доходит; после каждого отказа машина и файл сервера — как до.
+DIGESTS = ("--backend-digest", "sha256:" + "0" * 64, "--web-digest", "sha256:" + "1" * 64)
+REFUSED = ("прежнего выката нет", "отказ до изменений: стек и файл сервера не тронуты")
+
+
+def git(*argv: str) -> subprocess.CompletedProcess[str]:
+    return run("git", "-C", str(SERVICE), *argv)
+
+
+def head() -> str:
+    return git("rev-parse", "HEAD").stdout.strip()
+
+
+def machine() -> tuple[object, ...]:
+    """Образы, контейнеры и сети докера — по Id, и файл сервера: «как до» сверяется с этим."""
+    kinds = (("images", "-q", "--no-trunc"), ("ps", "-aq", "--no-trunc"))
+    lists = [run("docker", *kind).stdout.split() for kind in kinds]
+    lists.append(run("docker", "network", "ls", "-q", "--no-trunc").stdout.split())
+    return (*(sorted(items) for items in lists), (SERVICE / ".env").read_bytes())
+
+
+def refused(said: str, *args: str) -> None:
+    """`up` с этими доводами: код 1, перед итогом — «прежнего выката нет» и «не тронуты», итог —
+    отказ этой строкой; образы, контейнеры, сети и файл сервера — как до."""
+    before = machine()
+    done = deploy("up", *args)
+    rows = [line.split(" ", 1)[-1] for line in done.stdout.splitlines()]
+    expect(done.returncode == 1, f"up — код {done.returncode}, нужен 1")
+    last = rows[-1] if rows else "пусто"
+    expect(rows[-3:] == [*REFUSED, f"итог: отказ — {said}"], f"отказ up — не тот: {last}")
+    expect(machine() == before, "образы, контейнеры, сети или файл сервера тронуты")
+
+
+def step_up_input() -> str:
+    """A187, строка 1: SHA короче 40 знаков и нет дайджестов — отказ до первой команды докера."""
+    no = "дайджест из итога публикации"
+    sha = "вход: SHA — не 40 знаков hex строчными"
+    refused(f"{sha}; нет --backend-digest — {no}; нет --web-digest — {no}", "abc1234")
+    return "короткий SHA и без дайджестов — отказ, машина как до"
+
+
+def step_up_tree() -> str:
+    """A187, строка 2: HEAD не на SHA — отказ с командой checkout; правка в дереве — отказ с
+    именем файла; дерево скрипт не переключает, правку шаг снимает сам."""
+    other = "f" * 40
+    refused(f"дерево не на SHA — сначала git checkout --detach {other}", other, *DIGESTS)
+    stray = SERVICE / "live-stray.txt"
+    stray.write_text("x\n", encoding="utf-8")
+    try:
+        refused("в дереве правки: live-stray.txt — вернуть их и снова up", head(), *DIGESTS)
+    finally:
+        stray.unlink()
+    expect(head() != other, "дерево переключено")
+    return "HEAD не на SHA и правка в дереве — отказы, машина как до"
+
+
+def step_up_origin() -> str:
+    """A187, строка 3: origin копии — адрес ssh — отказ без адреса; origin шаг возвращает."""
+    url = git("remote", "get-url", "origin").stdout.strip()
+    ssh = "git@github.com:" + url.rpartition("github.com/")[2] + ".git"
+    git("remote", "set-url", "origin", ssh)
+    try:
+        refused(
+            "адрес origin — не https://github.com/<владелец>/<имя>: адрес ssh", head(), *DIGESTS
+        )
+    finally:
+        git("remote", "set-url", "origin", url)
+    expect(git("remote", "get-url", "origin").stdout.strip() == url, "origin не вернулся")
+    return "origin — адрес ssh — отказ без адреса, машина как до"
+
+
+def step_up_registry() -> str:
+    """A187, строка 4: метки SHA в реестре нет — запрос ничего не публикует: `check` машины
+    прошёл, скачивание — отказ «нет в реестре или нет доступа» (записи прогона 46388132610)."""
+    refused(
+        "образ backend: нет в реестре или нет доступа — повтор после публикации", head(), *DIGESTS
+    )
+    return "метки SHA нет в реестре — отказ «образа нет», машина как до"
+
+
+UP_STEPS = (
+    ("A187 up: короткий SHA, нет дайджестов", step_up_input),
+    ("A187 up: HEAD не на SHA, правка в дереве", step_up_tree),
+    ("A187 up: origin — адрес ssh", step_up_origin),
+    ("A187 up: метки SHA нет в реестре", step_up_registry),
+)
+
 
 def main() -> int:
     if os.environ.get("GITHUB_ACTIONS") != "true":
@@ -184,8 +275,13 @@ def main() -> int:
         print("отказ: корни сервера уже есть — машина не чистая", file=sys.stderr)
         return 2
     shutil.copytree(ROOT, SERVICE, symlinks=True)
+    steps: tuple[tuple[str, Callable[[], str]], ...] = STEPS
+    if os.environ.get("GITHUB_EVENT_NAME") == "pull_request":
+        steps += UP_STEPS
+    else:
+        print("A187 отказы up — только на запросе на слияние: на main метка SHA опубликована")
     red = 0
-    for title, step in STEPS:
+    for title, step in steps:
         try:
             print(f"{title} — ок: {step()}")
         except (LiveError, OSError, subprocess.SubprocessError) as failure:
@@ -193,7 +289,7 @@ def main() -> int:
             # Причина своего отказа — слова без значений; у чужой ошибки — только её вид (A183).
             why = str(failure) if isinstance(failure, LiveError) else type(failure).__name__
             print(f"{title} — КРАСНОЕ: {why}")
-    print(f"итог: шагов {len(STEPS)}, красных {red}")
+    print(f"итог: шагов {len(steps)}, красных {red}")
     return 1 if red else 0
 
 

@@ -20,6 +20,7 @@ import os
 import pwd
 import re
 import secrets
+import shlex
 import signal
 import stat
 import subprocess
@@ -28,8 +29,8 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import NamedTuple, TextIO
-from urllib.parse import urlsplit
+from typing import Any, NamedTuple, TextIO
+from urllib.parse import unquote, urlsplit
 
 PROJECT = "ai-geo-audit"
 PROJECT_LABEL = "com.docker.compose.project"
@@ -78,17 +79,29 @@ class RefusedError(Exception):
     reported = False
 
 
+class TimedOutError(RefusedError):
+    """Команда не уложилась в предел времени — свой вид: скачивание образа зовёт это «реестр не
+    ответил» (A187, строка 4)."""
+
+
+class LeftoverError(RefusedError):
+    """Шаг оставил след на машине — «стек и файл сервера не тронуты» сказать нельзя (решение
+    ведущей 2026-11-30)."""
+
+
 def utc_stamp() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 @dataclass(frozen=True)
 class Paths:
-    """Свои корни на сервере; тесты подставляют временный каталог."""
+    """Свои корни на сервере; тесты подставляют временный каталог. `neighbors` — не свой корень:
+    там проекты соседа, его файлы compose `deploy.py check` читает на глубине 2."""
 
     service: Path = Path("/srv/ai-geo-audit")
     backups: Path = Path("/srv/ai-geo-audit-backups")
     etc: Path = Path("/etc/ai-geo-audit")
+    neighbors: Path = Path("/srv")
 
     @property
     def roots(self) -> tuple[Path, ...]:
@@ -122,13 +135,19 @@ class Result(NamedTuple):
 
 
 class Runner:
-    """Единственный исполнитель внешних команд: предел времени, пустой stdin, своя сессия — по
-    пределу гаснет вся группа; значения — только окружением (`env`), аргументы видны всем.
-    Окружение оператора командам не передаётся: HOME — из учётной записи пользователя процесса,
-    иначе docker под root читал бы настройки и плагины из чужого `$HOME/.docker`."""
+    """Единственный исполнитель внешних команд: предел времени, stdin — пустой или данные шага
+    (не терминал оператора), своя сессия — по пределу гаснет вся группа; значения — только
+    окружением (`env`) или данными stdin, аргументы видны всем. Окружение оператора командам не
+    передаётся: HOME — из учётной записи пользователя процесса, иначе docker под root читал бы
+    настройки и плагины из чужого `$HOME/.docker`."""
 
     def run(
-        self, argv: Sequence[str], *, timeout: float = TIMEOUT, env: Mapping[str, str] | None = None
+        self,
+        argv: Sequence[str],
+        *,
+        timeout: float = TIMEOUT,
+        env: Mapping[str, str] | None = None,
+        stdin: bytes | None = None,
     ) -> Result:
         what = " ".join(argv[:2])
         home = pwd.getpwuid(os.geteuid()).pw_dir
@@ -136,7 +155,7 @@ class Runner:
         try:
             proc = subprocess.Popen(  # noqa: S603 — список без шелла, значения окружением (A183)
                 list(argv),
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env=child | dict(env or {}),
@@ -145,13 +164,13 @@ class Runner:
         except OSError as exc:
             raise RefusedError(f"{what}: не запустилась ({exc.strerror})") from None
         try:
-            out, err = proc.communicate(timeout=timeout)
+            out, err = proc.communicate(stdin, timeout=timeout)
         except subprocess.TimeoutExpired:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.communicate(timeout=5)
-            raise RefusedError(f"{what}: не уложилась в {timeout:g} с — повторить позже") from None
+            raise TimedOutError(f"{what}: не уложилась в {timeout:g} с — повторить позже") from None
         return Result(proc.returncode, out.decode(errors="replace"), err.decode(errors="replace"))
 
 
@@ -341,9 +360,17 @@ def http_code(url: str, timeout: float = PROBE_TIMEOUT) -> int:
         conn.close()
 
 
+def free_space(path: Path) -> int:
+    """Место для записи (`f_bavail`), байт; пути ещё нет — корень копий до первой копии — у
+    ближайшего каталога выше."""
+    where = next(place for place in (path, *path.parents) if place.is_dir())
+    info = os.statvfs(where)
+    return info.f_bavail * info.f_frsize
+
+
 @dataclass
 class Context:
-    """С чем работает команда; тесты подставляют корни, исполнителя, пробу и вывод."""
+    """С чем работает команда; тесты подставляют корни, исполнителя, пробу, вывод и место."""
 
     paths: Paths = field(default_factory=Paths)
     runner: Runner = field(default_factory=Runner)
@@ -351,6 +378,7 @@ class Context:
     out: TextIO = field(default_factory=lambda: sys.stdout)
     owner: int = 0  # владелец файлов сервера — root; в тестах — пользователь прогона
     key_owner: int = API_UID  # владелец мастер-ключа; в тестах — пользователь прогона
+    space: Callable[[Path], int] = free_space
     files: Files = field(init=False)
 
     def __post_init__(self) -> None:
@@ -472,6 +500,7 @@ class Container(NamedTuple):
     health: str
     memory: int
     ports: dict[str, object]
+    running: bool
 
 
 def parse_container(line: str) -> Container:
@@ -487,6 +516,7 @@ def parse_container(line: str) -> Container:
         (state.get("Health") or {}).get("Status") or state["Status"],
         int(raw["memory"] or 0),
         raw["ports"] or {},
+        bool(state["Running"]),
     )
 
 
@@ -514,16 +544,22 @@ def containers(runner: Runner) -> list[Container]:
 
 
 def health_urls(raw: str) -> list[str]:
-    """Адреса проверки соседа: только http на петле, иначе отказ — до любого запроса."""
+    """Адреса проверки соседа: только http на петле и без учётных данных, иначе отказ — до любого
+    запроса; кривая запись адреса — тот же отказ, а не сбой разбора."""
     urls = [url.strip() for url in raw.split(",") if url.strip()]
     for number, url in enumerate(urls, 1):
-        parts = urlsplit(url)
         try:
-            loopback = ipaddress.ip_address(parts.hostname or "").is_loopback
-            port = parts.port
-        except ValueError:
-            loopback, port = False, None
-        if parts.scheme != "http" or not loopback or parts.username or port == 0:
+            parts = urlsplit(url)
+            good = (
+                parts.scheme == "http"
+                and ipaddress.ip_address(parts.hostname or "").is_loopback
+                # Любая часть учётных данных — `@` в адресе: и пустое имя (`:p@`, `@`, `:@`).
+                and parts.username is None
+                and parts.port != 0
+            )
+        except ValueError:  # запись адреса, порта или IP не разбирается
+            good = False
+        if not good:
             raise RefusedError(
                 f"NEIGHBOR_HEALTH_URLS: адрес № {number} не на петле — нужен "
                 "http://127.0.0.1:<порт>/<путь>"
@@ -697,14 +733,694 @@ def cmd_put_secret(ctx: Context, args: argparse.Namespace) -> int:
     return 0
 
 
+#: `deploy.py check` (A185): памяти после наших пределов — не меньше 10 ГБ (8 соседу и 2 запаса),
+#: места — 20 ГБ (срез 0); образы — по дайджесту (A181, третья строка).
+GB, MEMORY_FLOOR, DISK_FLOOR = 1 << 30, 10, 20
+IMAGES = ("BACKEND_IMAGE", "WEB_IMAGE")
+IMAGE_RE = re.compile(r"[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}")
+PORT_RE, LIMIT_RE = re.compile(r"[0-9]{1,5}"), re.compile(r"([0-9]+)([kmg]?)b?")
+#: Переменная compose: `${VAR}`, `${VAR:-умолчание}`, `${VAR-умолчание}`, `${VAR:?…}`, `$VAR`.
+VARIABLE_RE = re.compile(r"\$\{(\w+)(?:(:?-)([^}]*)|[^}]*)\}|\$(\w+)")
+KEY_RE = re.compile(r"([a-z_]+):\s*(.*)")
+ROUTE_TYPES = frozenset({"unreachable", "prohibit", "blackhole", "throw"})
+NETWORK_FORMAT = (
+    '{"id":{{json .Id}},"name":{{json .Name}},"labels":{{json .Labels}},'
+    '"ipam":{{json .IPAM.Config}}}'
+)
+VOLUME_FORMAT = '{"name":{{json .Name}},"project":{{json (.Label "com.docker.compose.project")}}}'
+#: Строки портов и подсетей файлов compose соседа — разбор блока 12 разведки, строже (decisions):
+#: значение `ports:` строкой; строки блока `ports:` и `ports: !override` — глубже его отступа и
+#: пункты `-` на нём; `subnet`, `ip_range`, `gateway`; комментарии мимо; вывод — «путь: строка».
+NEIGHBOR_AWK = (
+    "FNR == 1 { p = 0 } /^[[:space:]]*#/ { next } "
+    "/^[[:space:]]*ports:[[:space:]]*(!override[[:space:]]*)?(#.*)?$/ "
+    "{ p = 1; match($0, /^[[:space:]]*/); ind = RLENGTH; next } "
+    '/^[[:space:]]*ports:[[:space:]]*[^[:space:]#]/ { print FILENAME ": " $0; next } '
+    "p && /^[[:space:]]*$/ { next } p { match($0, /^[[:space:]]*/); "
+    "if (RLENGTH < ind || (RLENGTH == ind && $0 !~ /^[[:space:]]*-/)) p = 0; "
+    'else { print FILENAME ": " $0; next } } '
+    '/(subnet|ip_range|gateway):/ { print FILENAME ": " $0 }'
+)
+type IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+#: Строка `deploy.py check` — тема, текст, отказ ли; сеть докера — имя, проект compose, подсети;
+#: объявленное соседом — порты хоста, подсети и что «сверить»; пределы памяти — по сервису.
+type Line = tuple[str, str, bool]
+type Network = tuple[str, str, list[IPNetwork]]
+type Declared = tuple[set[int], list[IPNetwork], dict[str, list[str]]]
+type Limits = dict[str, int | None]
+type Env = Mapping[str, str]
+
+
+def verdict(topic: str, reasons: Sequence[str], fine: str = "ок") -> Line:
+    """«Ок» или названное исключение; есть причины — отказ с ними."""
+    return (topic, "отказ — " + "; ".join(reasons), True) if reasons else (topic, fine, False)
+
+
+def file_verdicts(ctx: Context, env: EnvFile) -> list[Line]:
+    """Файл сервера (A185), образы (A181, третья строка), пары «пароль — адрес» (A189, вторая:
+    после раскодирования `%XX`; адрес, что разборщики читают по-разному, судит старт, L32)."""
+    values, pairs = env.values, []
+    for url, password in PAIRS.items():
+        try:
+            given = unquote(urlsplit(values.get(url, "")).password or "")
+        except ValueError:
+            pairs.append(f"{url}: адрес не разобран")
+            continue
+        if given != values.get(password, ""):
+            pairs.append(f"пароль в {url} не равен {password}")
+    images = {name: values.get(name, "") for name in IMAGES}
+    bad = [f"{k}: не <путь>@sha256:<64 знака>" for k in IMAGES if not IMAGE_RE.fullmatch(images[k])]
+    first = ("образы", "образов ещё нет — первый выкат", False)
+    problems = env_problems(env, owner=ctx.owner, may_be_empty=frozenset(IMAGES))
+    lines = [verdict("файл окружения", problems)]
+    lines.append(verdict("образы", bad) if any(images.values()) else first)
+    return [*lines, verdict("пары «пароль — адрес»", pairs)]
+
+
+def limit_bytes(raw: object) -> int | None:
+    """Предел памяти compose, байт: число или с единицей `b`, `k`, `m`, `g` (`kb`, `mb`, `gb`)."""
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    found = LIMIT_RE.fullmatch(raw.strip().lower()) if isinstance(raw, str) else None
+    return int(found[1]) << {"": 0, "k": 10, "m": 20, "g": 30}[found[2]] if found else None
+
+
+def parsed(text: str) -> Any:
+    with contextlib.suppress(ValueError):
+        return json.loads(text)
+    return None
+
+
+def docker_json(runner: Runner, argv: Sequence[str], what: str) -> list[dict[str, Any]]:
+    """JSON ответа: весь вывод — один объект или строка на объект; код не 0 или не объект —
+    отказ словами."""
+    done = runner.run(argv)
+    if done.code:
+        raise RefusedError(f"{what}: код {done.code} — запустить руками")
+    whole = parsed(done.out)
+    rows = [whole] if isinstance(whole, dict) else [parsed(r) for r in done.out.splitlines() if r]
+    if not all(isinstance(row, dict) for row in rows):
+        raise RefusedError(f"ответ {what} не разобран — сверить версию docker с записями тестов")
+    return rows
+
+
+def compose_head(ctx: Context) -> tuple[str, ...]:
+    """`docker compose` нашего проекта на двух своих файлах — основном и боевом наложении."""
+    files = [("--file", str(ctx.paths.service / f"docker-compose{k}.yml")) for k in ("", ".prod")]
+    return ("docker", "compose", "--project-name", PROJECT, *(a for f in files for a in f))
+
+
+def our_stack(ctx: Context) -> tuple[re.Pattern[str], set[str], Limits]:
+    """Наш стек по `docker compose config` своих файлов: имена контейнеров, сетей и томов и
+    пределы памяти сервисов (не читается — `None`)."""
+    what, config = "docker compose config", ("config", "--no-interpolate", "--format", "json")
+    rows = docker_json(ctx.runner, (*compose_head(ctx), *config), what)
+    try:
+        services: dict[str, Any] = dict(rows[0]["services"])
+        kinds = [(k, v or {}) for kind in ("networks", "volumes") for k, v in rows[0][kind].items()]
+        names = {item.get("name") or f"{PROJECT}_{key}" for key, item in kinds}
+        memory = {name: limit_bytes(item.get("mem_limit")) for name, item in services.items()}
+    except (IndexError, KeyError, TypeError, AttributeError):
+        raise RefusedError(f"ответ {what} не разобран — сверить с записями тестов") from None
+    return re.compile(f"{PROJECT}-({'|'.join(map(re.escape, services))})-[0-9]+"), names, memory
+
+
+def docker_networks(runner: Runner) -> list[Network]:
+    """Сети докера: `ls` по Id, затем `inspect` — имя, проект compose, подсети."""
+    listing = runner.run(("docker", "network", "ls", "--quiet", "--no-trunc"))
+    if listing.code:
+        raise RefusedError(f"docker network ls: код {listing.code} — запустить руками")
+    ids = listing.out.split()
+    if not all(ID_RE.fullmatch(i) for i in ids):
+        raise RefusedError("ответ docker network ls не разобран — сверить с записями тестов")
+    found = ("docker", "network", "inspect", "--format", NETWORK_FORMAT, *ids)
+    nets: list[Network] = []
+    try:
+        for row in docker_json(runner, found, "docker network inspect") if ids else []:
+            subnets = [ipaddress.ip_network(entry["Subnet"]) for entry in row["ipam"] or ()]
+            nets.append((row["name"], (row["labels"] or {}).get(PROJECT_LABEL, ""), subnets))
+    except (KeyError, TypeError, AttributeError, ValueError):
+        raise RefusedError("ответ docker network inspect не разобран — сверить версию") from None
+    return nets
+
+
+def host_ports(text: str) -> set[int] | None:
+    """Порты хоста: число или диапазон `a-b`; пусто — нет; иначе `None` — «сверить»."""
+    first, _, last = text.strip().strip("\"'").partition("-")
+    if PORT_RE.fullmatch(first) and PORT_RE.fullmatch(last or first):
+        return set(range(int(first), int(last or first) + 1))
+    return None if first or last else set()
+
+
+#: Знак в начале значения, что строчный разбор не читает: тег и якорь YAML (L211).
+UNREAD_MARKS = {"!": "тег", "*": "якорь", "&": "якорь"}
+
+
+def unread(value: str, bare: bool) -> str:
+    """Почему порт соседа не прочитан — причина строки «сверить» (слово владельца
+    2026-11-27T15:14:41Z, п. 2): переменная без умолчания, тег, якорь, список в несколько строк;
+    иное — «запись не разобрана»."""
+    if bare:
+        return "переменная без умолчания"
+    if mark := UNREAD_MARKS.get(value.lstrip("[ \"'")[:1]):
+        return mark
+    return "список в несколько строк" if value.startswith("[") else "запись не разобрана"
+
+
+def port_or(text: str, why: str) -> set[int] | str:
+    """Порты хоста записи или почему не прочитаны."""
+    found = host_ports(text)
+    return why if found is None else found
+
+
+def line_facts(line: str) -> tuple[list[set[int] | str], list[str]]:
+    """Строка файла compose соседа: порты хоста (не прочитаны — причина «сверить») и записи
+    подсетей. Переменная — умолчание, без умолчания — «?» (значение — в файле окружения соседа);
+    короткая запись `[адрес:]порт:порт[/протокол]` — справа; тег и якорь — «сверить», и в пункте
+    списка, и в однострочном списке (L211); `ports: !reset []` — портов нет."""
+    item = line.split(" #", 1)[0].strip().removeprefix("-").strip()
+    bare = any(found[2] is None for found in VARIABLE_RE.finditer(item))
+    item = VARIABLE_RE.sub(lambda found: "?" if found[2] is None else found[3], item)
+    name, value = key.groups() if (key := KEY_RE.fullmatch(item)) else ("", item)
+    if name in {"subnet", "ip_range", "gateway"}:
+        return [], [value.strip("\"'")]
+    why = unread(value, bare)
+    if name == "published" or (name == "ports" and not value.endswith("]")):
+        return [port_or(value, why)], []
+    if name == "ports" and value.partition(" ")[0] == "!reset":
+        return [set()], []
+    found: list[set[int] | str] = []
+    for spec in value.strip("[] ").split(",") if name == "ports" else [] if name else [item]:
+        text = spec.strip().strip("\"'").strip()
+        if mark := UNREAD_MARKS.get(text[:1]):  # псевдоним или тег на месте записи порта
+            found.append(mark)
+        elif text:
+            part = text.partition("/")[0].rsplit(":", 2)
+            found.append(port_or(part[-2] if len(part) > 1 else "", why))
+    return found, []
+
+
+def neighbor_files(ctx: Context) -> Declared:
+    """Порты хоста и подсети файлов compose соседа на глубине 2 — разбор разведки, блок 12; свои
+    корни мимо; что задано переменной без умолчания или не читается — «сверить»."""
+    names = ("(", "-name", "docker-compose*.y*ml", "-o", "-name", "compose*.y*ml", ")")
+    where = ("find", str(ctx.paths.neighbors), "-mindepth", "2", "-maxdepth", "2", *names)
+    done = ctx.runner.run((*where, "-exec", "awk", NEIGHBOR_AWK, "{}", "+"))
+    if done.code:
+        raise RefusedError(f"файлы compose соседа: код {done.code} — запустить руками")
+    ports, subnets, unknown = set[int](), list[IPNetwork](), dict[str, dict[str, None]]()
+    for path, sep, line in (row.partition(": ") for row in done.out.splitlines()):
+        if not sep:
+            raise RefusedError("ответ разбора файлов compose соседа не разобран — запустить руками")
+        own = any(Path(path).is_relative_to(root) for root in ctx.paths.roots)
+        found, nets = ([], []) if own else line_facts(line)
+        for each in found:
+            if isinstance(each, str):
+                unknown.setdefault("порт", {})[each] = None  # порядок записей
+            else:
+                ports.update(each)
+        for net in nets:
+            try:
+                subnets.append(ipaddress.ip_network(net, strict=False))
+            except ValueError:
+                unknown.setdefault("подсеть", {})
+    return ports, subnets, {topic: sorted(why) for topic, why in unknown.items()}
+
+
+def listening(runner: Runner) -> set[int]:
+    """Порты, что слушают на машине (`ss -ltnH`): адрес — четвёртое поле, ширина плавает."""
+    done = runner.run(("ss", "-ltnH"))
+    if done.code:
+        raise RefusedError(f"ss: код {done.code} — запустить руками")
+    rows = [row.split() for row in done.out.splitlines() if row.strip()]
+    ports = [row[3].rpartition(":")[2] if len(row) > 3 else "" for row in rows]
+    if not all(PORT_RE.fullmatch(port) for port in ports):
+        raise RefusedError("ответ ss не разобран — сверить с записями тестов")
+    return {int(port) for port in ports}
+
+
+def host_routes(runner: Runner) -> list[IPNetwork]:
+    """Маршруты хоста (`ip route show`): назначение — первое слово, после типа — второе."""
+    done = runner.run(("ip", "route", "show"))
+    if done.code:
+        raise RefusedError(f"ip route: код {done.code} — запустить руками")
+    rows = [row.split() for row in done.out.splitlines() if row.strip()]
+    targets = [row[1] if row[0] in ROUTE_TYPES and len(row) > 1 else row[0] for row in rows]
+    try:
+        return [ipaddress.ip_network(t, strict=False) for t in targets if t != "default"]
+    except ValueError:
+        raise RefusedError("ответ ip route не разобран — запустить руками") from None
+
+
+def bound_ports(container: Container) -> set[int]:
+    """Порты хоста, что контейнер публикует (`HostConfig.PortBindings`), — и остановленный."""
+    found = [b for v in container.ports.values() if isinstance(v, list) for b in v]
+    hosts = [str(b.get("HostPort") or "") for b in found if isinstance(b, dict)]
+    return {port for host in hosts for port in host_ports(host) or ()}
+
+
+def port_verdicts(ctx: Context, raw: str, found: list[Container], declared: Declared) -> list[Line]:
+    """`WEB_PORT` (A185, третья строка): живой — `ss` и привязки чужих контейнеров, свой web не
+    помеха; объявленный — файлы compose соседа; переменная без умолчания — «сверить»."""
+    if not PORT_RE.fullmatch(raw) or not 0 < int(raw) < 65536:
+        return [verdict("порт", ["WEB_PORT: не число от 1 до 65535"])]
+    port, live = int(raw), listening(ctx.runner)
+    ours = {p for c in found if c.project == PROJECT and c.running for p in bound_ports(c)}
+    foreign = {p for c in found if c.project != PROJECT for p in bound_ports(c)}
+    reasons = ["WEB_PORT занят"] if port in foreign or port in live - ours else []
+    reasons += ["WEB_PORT объявлен у соседа"] if port in declared[0] else []
+    lines = [verdict("порт", reasons)]
+    if why := ", ".join(declared[2].get("порт", [])):
+        lines.append(("порт", f"у соседа порт не прочитан: {why} — сверить", False))
+    return lines
+
+
+def subnet_verdicts(ctx: Context, values: Env, nets: list[Network], seen: Declared) -> list[Line]:
+    """`FRONT_SUBNET` и `WEB_ADDRESS` (A185, четвёртая строка): подсеть — против чужих сетей
+    докера, файлов соседа и маршрутов хоста; своя сеть и её маршрут не помеха."""
+    try:
+        front = ipaddress.ip_network(values.get("FRONT_SUBNET", ""))
+    except ValueError:
+        front = None
+    if not isinstance(front, ipaddress.IPv4Network):
+        return [verdict("подсеть", ["FRONT_SUBNET: не подсеть IPv4 вида a.b.c.d/N"])]
+    try:
+        inside = ipaddress.ip_address(values.get("WEB_ADDRESS", "")) in front
+        reasons = [] if inside else ["WEB_ADDRESS вне FRONT_SUBNET"]
+    except ValueError:
+        reasons = ["WEB_ADDRESS: не адрес IPv4"]
+    ours = [sub for _, project, subs in nets if project == PROJECT for sub in subs]
+    sources = {
+        "сетью докера": [sub for _, project, subs in nets if project != PROJECT for sub in subs],
+        "подсетью из файла compose соседа": seen[1],
+        "маршрутом хоста": [route for route in host_routes(ctx.runner) if route not in ours],
+    }
+    for name, subs in sources.items():
+        if any(isinstance(sub, ipaddress.IPv4Network) and front.overlaps(sub) for sub in subs):
+            reasons.append(f"FRONT_SUBNET пересекается с {name}")
+    lines = [verdict("подсеть", reasons)]
+    if "подсеть" in seen[2]:
+        lines.append(("подсеть", "у соседа подсеть задана переменной — сверить", False))
+    return lines
+
+
+def resources_verdict(ctx: Context, limits: Limits, found: list[Container]) -> Line:
+    """Память и место (A185, пятая строка), числа — в ГБ: `MemAvailable` после наших пределов —
+    на первом выкате всех, дальше разницы с запущенным своим стеком — не меньше 10; места в
+    каталоге докера и в корне копий — не меньше 20."""
+    if unread := sorted(name for name, size in limits.items() if size is None):
+        why = f"предел памяти не разобран: {', '.join(unread)} — сверить наложение"
+        return verdict("ресурсы", [why])
+    meminfo = ctx.runner.run(("cat", "/proc/meminfo"))
+    free = re.search(r"^MemAvailable:\s+([0-9]+) kB$", meminfo.out, re.MULTILINE)
+    if meminfo.code or not free:
+        raise RefusedError("память: MemAvailable не прочитан из /proc/meminfo — запустить руками")
+    up = sum(c.memory for c in found if c.project == PROJECT and c.running)
+    left = ((int(free[1]) << 10) - max(sum(s or 0 for s in limits.values()) - up, 0)) // GB
+    root = ctx.runner.run(("docker", "info", "--format", "{{.DockerRootDir}}"))
+    if root.code or not root.out.strip().startswith("/"):
+        raise RefusedError("docker info: каталог докера не прочитан — запустить руками")
+    docker, backups = (ctx.space(p) // GB for p in (Path(root.out.strip()), ctx.paths.backups))
+    short = f"памяти после наших пределов {left} ГБ, нужно не меньше 10: 8 соседу и 2 запаса"
+    reasons = [short] if left < MEMORY_FLOOR else []
+    for name, size in (("в каталоге докера", docker), ("в корне копий", backups)):
+        if size < DISK_FLOOR:
+            reasons.append(f"места {name} {size} ГБ, нужно не меньше {DISK_FLOOR}")
+    fine = f"ок — памяти после наших пределов {left} ГБ, места: каталог докера {docker} ГБ, "
+    return verdict("ресурсы", reasons, fine + f"корень копий {backups} ГБ")
+
+
+def machine_verdicts(ctx: Context, values: Env) -> list[Line]:
+    """Имена (A185, вторая строка: наше имя под чужой меткой проекта или без неё — числом, без
+    имён; стек с нашей приставкой под другим проектом — имена не наши), порт, подсеть и ресурсы
+    — против живой машины и файлов compose соседа."""
+    pattern, names, limits = our_stack(ctx)
+    found, nets, declared = containers(ctx.runner), docker_networks(ctx.runner), neighbor_files(ctx)
+    volumes = ("docker", "volume", "ls", "--filter", f"name={PROJECT}", "--format", VOLUME_FORMAT)
+    rows = docker_json(ctx.runner, volumes, "docker volume ls")
+    foreign = [c.name for c in found if c.project != PROJECT]
+    foreign += [n for n, p, _ in nets if p != PROJECT]
+    foreign += [str(row.get("name")) for row in rows if row.get("project") != PROJECT]
+    taken = [name for name in foreign if name in names or pattern.fullmatch(name)]
+    return [
+        verdict("имена", [f"имя занято не нашим стеком: {len(taken)}"] if taken else []),
+        *port_verdicts(ctx, values.get("WEB_PORT", ""), found, declared),
+        *subnet_verdicts(ctx, values, nets, declared),
+        resources_verdict(ctx, limits, found),
+    ]
+
+
+def preflight(ctx: Context, rep: Report) -> EnvFile:
+    """Предполётная проверка в открытом ходе — одна для команд `check` и `up` (A185; A181, третья
+    строка; A189, вторая строка; A187): строка на тему — «ок», отказ с причинами или названное
+    исключение; машину и соседа только читает. Отказ хоть в одной строке — отказ хода."""
+    env = read_env(ctx.files, ctx.paths.env_file)
+    site_name(env.values.get("SITE_DOMAIN", ""))  # A184: до любой команды
+    lines = file_verdicts(ctx, env)
+    for topic, text, _bad in lines:
+        rep.line(f"{topic}: {text}")
+    urls = env.values.get("NEIGHBOR_HEALTH_URLS", "")
+    before, more = neighbor_snapshot(ctx, urls), machine_verdicts(ctx, env.values)
+    after = compare(before, neighbor_snapshot(ctx, urls))
+    more.append(("снимок соседа", after.line.removeprefix("снимок соседа: "), after.red))
+    for topic, text, _bad in more:
+        rep.line(f"{topic}: {text}")
+    lines += more
+    rep.line(f"проверено строк: {len(lines)}, отказов: {sum(bad for *_, bad in lines)}")
+    if refused := list(dict.fromkeys(topic for topic, _text, bad in lines if bad)):
+        fix = "поправить и снова deploy.py check"
+        raise RefusedError(f"отказ в строках: {', '.join(refused)} — {fix}")
+    return env
+
+
+def cmd_check(ctx: Context, _args: argparse.Namespace) -> int:
+    """Предполётная проверка отдельной командой: пишет только свои журнал и замок. Код не 0 —
+    отказ хоть в одной строке."""
+    with session(ctx, "check") as rep:
+        preflight(ctx, rep)
+    return 0
+
+
+#: `up` (A187): полный SHA, дайджест из итога публикации; путь образов — из адреса `origin` копии,
+#: части — по грамматике ссылок docker, строчными (как в джобе публикации 6в-5).
+SHA_RE, DIGEST_RE = re.compile(r"[0-9a-f]{40}"), re.compile(r"sha256:[0-9a-f]{64}")
+PART_RE = re.compile(r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*")
+
+
+def up_input(args: argparse.Namespace) -> None:
+    """Вход `up` (A187, первая строка): полный SHA и оба дайджеста — до любой команды."""
+    problems = [] if SHA_RE.fullmatch(args.sha) else ["SHA — не 40 знаков hex строчными"]
+    for flag, given in (
+        ("--backend-digest", args.backend_digest),
+        ("--web-digest", args.web_digest),
+    ):
+        if given is None:
+            problems.append(f"нет {flag} — дайджест из итога публикации")
+        elif not DIGEST_RE.fullmatch(given):
+            problems.append(f"{flag} — не sha256:<64 знака hex>")
+    if problems:
+        raise RefusedError("вход: " + "; ".join(problems))
+
+
+def git(ctx: Context, *argv: str) -> str:
+    """`git` копии только читает; клон не от root — своя причина, а не «дерево не на SHA»."""
+    done = ctx.runner.run(("git", "--no-optional-locks", "-C", str(ctx.paths.service), *argv))
+    if done.code == 128 and "dubious ownership" in done.err:
+        raise RefusedError("git: клон не от root («dubious ownership») — клон от root, по памятке")
+    if done.code:
+        raise RefusedError(f"git {argv[0]}: код {done.code} — запустить руками")
+    return done.out
+
+
+def tree_on(ctx: Context, sha: str) -> None:
+    """Дерево копии (A187, вторая строка): `HEAD` — этот SHA, правок нет; дерево не трогает."""
+    if git(ctx, "rev-parse", "HEAD").strip() != sha:
+        raise RefusedError(
+            f"дерево не на SHA — сначала {shlex.join(('git', 'checkout', '--detach', sha))}"
+        )
+    if changed := [row[3:] for row in git(ctx, "status", "--porcelain").splitlines()]:
+        raise RefusedError(f"в дереве правки: {', '.join(changed)} — вернуть их и снова up")
+
+
+def origin_problems(url: str) -> list[str]:
+    """Что не так с адресом `origin` — словами, без адреса; пусто — годен. Учётные данные — по
+    `@` в части хоста (L208); разбор, хост и порт — внутри `try` (L209)."""
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname, parts.port)
+    except ValueError:  # текст ошибки разбора несёт значение
+        return ["адрес не разобран"]
+    if parts.scheme == "ssh" or ("://" not in url and ":" in url.partition("/")[0]):
+        return ["адрес ssh"]
+    problems = [] if parts.scheme == "https" else ["схема не https"]
+    problems += ["учётные данные в адресе"] if "@" in parts.netloc else []
+    problems += [] if host == ("github.com", None) else ["хост — не github.com или порт"]
+    problems += ["запрос или якорь"] if "?" in url or "#" in url else []
+    names = parts.path.split("/")[1:]
+    if parts.path.endswith(("/", ".git")):
+        problems.append("в конце .git или /")
+    elif len(names) != 2 or not all(names):
+        problems.append("путь — не /<владелец>/<имя>")
+    elif not all(PART_RE.fullmatch(name.lower()) for name in names):
+        problems.append("владелец или имя — не для пути образа")
+    return problems
+
+
+def image_paths(url: str) -> tuple[str, str]:
+    """Пути образов backend и web — `ghcr.io/<владелец>/<имя>-…` строчными, только из адреса
+    `origin` вида https://github.com/<владелец>/<имя> (A187, третья строка)."""
+    if problems := origin_problems(url):
+        raise RefusedError(
+            f"адрес origin — не https://github.com/<владелец>/<имя>: {'; '.join(problems)}"
+        )
+    owner, name = urlsplit(url).path.lower().split("/")[1:]
+    return f"ghcr.io/{owner}/{name}-backend", f"ghcr.io/{owner}/{name}-web"
+
+
+#: Скачивание образа — свой предел (Non-functional 6в-1). Ответ реестра — по записям раннера
+#: (прогон 46388132610): метка в первой строке ошибки → что это; иное — код, «запустить руками».
+PULL_TIMEOUT = 600.0
+PULL_ANSWERS = (
+    ("denied", "нет в реестре или нет доступа — повтор после публикации"),
+    ("manifest unknown", "метки SHA в реестре нет — повтор после публикации"),
+    ("dial tcp", "реестр не ответил — повтор позже, после паузы"),
+)
+
+
+def pull_image(ctx: Context, role: str, path: str, sha: str, digest: str) -> str:
+    """Образ `role` по метке SHA со сверкой дайджеста (A187, строка 4): дайджест — запись ровно
+    `<путь>@<дайджест>` в RepoDigests. `docker pull` качает до сверки: на отказе скачанное остаётся
+    на машине, в стек и файл сервера не попадает. Текста ответа реестра в отказе нет — в нём
+    адрес. Возвращает ссылку по дайджесту."""
+    try:
+        done = ctx.runner.run(("docker", "pull", f"{path}:{sha}"), timeout=PULL_TIMEOUT)
+    except TimedOutError:
+        why = f"реестр не ответил за {PULL_TIMEOUT:g} с — повтор позже, после паузы"
+        raise RefusedError(f"образ {role}: {why}") from None
+    if done.code:
+        first = (done.err.strip().splitlines() or [""])[0]
+        other = f"docker pull — код {done.code}, ответ не разобран — запустить руками"
+        raise RefusedError(
+            f"образ {role}: {next((s for m, s in PULL_ANSWERS if m in first), other)}"
+        )
+    inspect = ("docker", "image", "inspect", "--format", "{{json .RepoDigests}}", f"{path}:{sha}")
+    found = ctx.runner.run(inspect)
+    digests = None if found.code else parsed(found.out)
+    if not isinstance(digests, list):
+        raise RefusedError(
+            f"образ {role}: дайджест не прочитан — docker image inspect, код {found.code}"
+        )
+    if f"{path}@{digest}" not in digests:
+        fix = "сверить итог джобы публикации"
+        raise RefusedError(
+            f"образ {role}: дайджест в реестре не тот, что в итоге публикации — {fix}"
+        )
+    return f"{path}@{digest}"
+
+
+def stack_config(ctx: Context) -> tuple[str, dict[str, Any]]:
+    """Конфиг наших файлов без файла сервера и подстановок — как шаг A89 оракула: текстом — для
+    правил `--prod`, разобранным — образы db и redis."""
+    flags = ("--env-file", os.devnull, "--profile", "*", "config", "--no-interpolate")
+    done = ctx.runner.run((*compose_head(ctx), *flags, "--format", "json"))
+    if done.code:
+        raise RefusedError(f"docker compose config: код {done.code} — запустить руками")
+    config = parsed(done.out)
+    if not isinstance(config, dict) or not isinstance(config.get("services"), dict):
+        raise RefusedError("ответ docker compose config не разобран — сверить с записями тестов")
+    return done.out, config
+
+
+def base_images(ctx: Context, config: Mapping[str, Any]) -> str:
+    """db и redis — по дайджесту из файла compose, только если их нет на машине (A187, строка 4):
+    предел скачиваний Docker Hub общий с соседом. Записей ответов Docker Hub нет — отказ называет
+    код, а не причину; предел — «реестр не ответил»."""
+    states = []
+    for service in ("db", "redis"):
+        ref = str((config["services"].get(service) or {}).get("image", ""))
+        if not IMAGE_RE.fullmatch(ref):
+            raise RefusedError(f"образ {service}: в файле compose не по дайджесту — сверить файл")
+        if not ctx.runner.run(("docker", "image", "inspect", "--format", "{{.Id}}", ref)).code:
+            states.append(f"{service} — был на машине")
+            continue
+        try:
+            done = ctx.runner.run(("docker", "pull", ref), timeout=PULL_TIMEOUT)
+        except TimedOutError:
+            why = f"реестр не ответил за {PULL_TIMEOUT:g} с — повтор позже, после паузы"
+            raise RefusedError(f"образ {service}: {why}") from None
+        if done.code:
+            why = f"нет на машине, docker pull — код {done.code} — запустить руками"
+            raise RefusedError(f"образ {service}: {why}")
+        states.append(f"{service} — скачан по дайджесту из файла compose")
+    return ", ".join(states)
+
+
+#: Разовые контейнеры `up` — имя с приставкой проекта и свой предел; упёрся — `docker rm -f`.
+ONE_OFF, START_TIMEOUT = f"{PROJECT}-up-", 180.0
+RULES_MODULE = ("-m", "ai_geo_audit.ops.stack_rules", "--prod")
+
+
+def one_off(
+    ctx: Context,
+    name: str,
+    argv: Sequence[str],
+    data: bytes | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Result:
+    """Разовый контейнер `up` по имени `name` с нашей приставкой: не уложился в предел или не
+    запустился — `docker rm -f` по имени, затем тот же отказ."""
+    try:
+        return ctx.runner.run(argv, timeout=START_TIMEOUT, env=env, stdin=data)
+    except RefusedError:
+        with contextlib.suppress(RefusedError):
+            ctx.runner.run(("docker", "rm", "-f", name))
+        raise
+
+
+def prod_rules(ctx: Context, image: str, config: str) -> str:
+    """Правила `--prod` внутри скачанного образа backend (A187, строка 5; как шаг A89 оракула):
+    конфиг — на stdin контейнера без сети, из чужого каталога, образ — только с машины. Нарушение —
+    отказ строками правил: значений в них нет."""
+    name = ONE_OFF + "rules"
+    inside = "/tmp"  # noqa: S108 — рабочий каталог внутри контейнера правил, на хосте файла нет
+    flags = ("--rm", "-i", "--pull", "never", "--network", "none", "-w", inside, "--name", name)
+    argv = ("docker", "run", *flags, "--entrypoint", "python", image, *RULES_MODULE)
+    done = one_off(ctx, name, argv, config.encode())
+    lines = done.out.strip().splitlines() or [""]
+    if done.code == 0 and re.fullmatch(r"итог: .*, нарушений 0", lines[-1]):
+        return lines[-1].removeprefix("итог: ")
+    said = {1: "; ".join(lines[:-1]), 2: lines[0]}.get(done.code)
+    raise RefusedError(f"правила --prod в образе: {said or f'код {done.code} — запустить руками'}")
+
+
+#: Разовый старт — разбор конфига процесса без старта (6а-2); годный — одна строка stdout.
+CONFIG_CHECK = ("python", "-m", "ai_geo_audit.ops.config_check")
+GOOD_CONFIG = re.compile(r"Конфиг процесса «(\w+)» годен, режим prod: проверено имён: (\d+)")
+
+
+def start_refusal(service: str, done: Result) -> str:
+    """Отказ проверки из stderr — с её строки процесса и строк имён под ней, без шума compose
+    (L184): имена и причины, значений в них нет; строки процесса нет — код."""
+    lines = done.err.splitlines()
+    head = next((i for i, line in enumerate(lines) if line.startswith(f"Процесс «{service}»")), -1)
+    if head < 0:
+        return f"код {done.code} — запустить руками"
+    names = []
+    for line in lines[head + 1 :]:
+        if not line.startswith("  "):
+            break
+        names.append(line.strip())
+    return f"{lines[head]} {'; '.join(names)}"
+
+
+def first_start(ctx: Context, refs: Sequence[str]) -> str:
+    """Разовый старт migrate и api с новыми образами и файлом сервера (A187, строка 5): разбор
+    конфига процесса без старта разовым контейнером compose; образы — окружением процесса compose,
+    файл сервера не тронут; годность — по stdout (L184)."""
+    env = {"BACKEND_IMAGE": refs[0], "WEB_IMAGE": refs[1]}
+    said = []
+    for service in ("migrate", "api"):
+        name = ONE_OFF + service
+        run = ("run", "--rm", "-T", "--no-deps", "--name", name, service, *CONFIG_CHECK, service)
+        done = one_off(ctx, name, (*compose_head(ctx), *run), env=env)
+        good = GOOD_CONFIG.fullmatch(done.out.strip())
+        if done.code or not good or good[1] != service:
+            raise RefusedError(f"разовый старт {service}: {start_refusal(service, done)}")
+        said.append(f"{service} — годен, проверено имён: {good[2]}")
+    return "; ".join(said)
+
+
+def project_networks(ctx: Context) -> set[str]:
+    """Сети докера с меткой нашего проекта — по именам."""
+    return {name for name, project, _subnets in docker_networks(ctx.runner) if project == PROJECT}
+
+
+def start_and_tidy(ctx: Context, rep: Report, refs: Sequence[str]) -> None:
+    """Разовый старт, затем снятие сетей проекта, что он завёл (до этого `up` их не было), — и на
+    отказе, и на успехе: `compose run` флага сети не знает (decisions). Сначала разовые
+    контейнеры, потом сети. Сеть не снялась или не сверена — отказ без «не тронуты»."""
+    before = project_networks(ctx)
+    failure: RefusedError | None = None
+    try:
+        rep.line(f"разовый старт: {first_start(ctx, refs)}")
+    except RefusedError as exc:
+        failure = exc
+    try:
+        new = sorted(project_networks(ctx) - before)
+        left = [name for name in new if ctx.runner.run(("docker", "network", "rm", name)).code]
+    except RefusedError as exc:
+        raise LeftoverError(f"сети проекта не сверены после разового старта: {exc}") from None
+    if left:
+        then = f"; до того — {failure}" if failure else ""
+        fix = "к ним подключено чужое, снять руками"
+        raise LeftoverError(f"сети проекта не снялись: {', '.join(left)} — {fix}{then}")
+    if failure:
+        raise failure
+    rep.line(f"сети разового старта: {'сняты: ' + ', '.join(new) if new else 'новых нет'}")
+
+
+def checked_images(
+    ctx: Context, rep: Report, args: argparse.Namespace, paths: Sequence[str]
+) -> None:
+    """Порядок A187 до копии: `deploy.py check` → снимок соседа → backend и web по метке SHA со
+    сверкой дайджестов → db и redis, только если их нет → правила `--prod` в образе → разовый
+    старт; в конце — снимок соседа после и сверка (A186)."""
+    urls = preflight(ctx, rep).values.get("NEIGHBOR_HEALTH_URLS", "")
+    before = neighbor_snapshot(ctx, urls)
+    digests = (args.backend_digest, args.web_digest)
+    refs = [
+        pull_image(ctx, role, path, args.sha, digest)
+        for role, path, digest in zip(("backend", "web"), paths, digests, strict=True)
+    ]
+    rep.line("образы backend и web: скачаны по метке SHA, дайджесты сверены")
+    raw, config = stack_config(ctx)
+    rep.line(f"образы db и redis: {base_images(ctx, config)}")
+    rep.line(f"правила --prod в образе: {prod_rules(ctx, refs[0], raw)}")
+    start_and_tidy(ctx, rep, refs)
+    after = compare(before, neighbor_snapshot(ctx, urls))
+    line = f"снимок соседа за up: {after.line.removeprefix('снимок соседа: ')}"
+    if after.red:
+        raise RefusedError(line)
+    rep.line(line)
+
+
+def cmd_up(ctx: Context, args: argparse.Namespace) -> int:
+    """Выкат по полному SHA и дайджестам (A187): вход, дерево и адрес `origin` — до первой
+    команды докера; затем `deploy.py check`, образы, правила и разовый старт. Стек и файл сервера
+    скрипт не трогает; подъёма в этой версии нет. Отказ шагов говорит, куда вернуть дерево
+    (истории выкатов до 6в-2 нет), и что до изменений, — блок знает, где стоит, а сбой скрипта не
+    знает (L205); след на машине — без «не тронуты»."""
+    with session(ctx, "up") as rep:
+        try:
+            up_input(args)
+            tree_on(ctx, args.sha)
+            paths = image_paths(git(ctx, "remote", "get-url", "origin"))  # \n убирает urlsplit
+            rep.line("вход сверен: SHA, оба дайджеста, дерево на SHA, адрес origin")
+            checked_images(ctx, rep, args, paths)
+        except RefusedError as exc:
+            rep.line("прежнего выката нет")
+            if not isinstance(exc, LeftoverError):
+                rep.line("отказ до изменений: стек и файл сервера не тронуты")
+            raise
+        rep.line("вход и образы сверены; подъёма в этой версии нет — 6в-2")
+    return 0
+
+
 COMMANDS: dict[str, tuple[Callable[[Context, argparse.Namespace], int], str]] = {
+    "check": (cmd_check, "предполётная проверка: файл сервера, имена, порт, подсеть, ресурсы"),
     "last": (cmd_last, "последний журнал хода и идёт ли выкат"),
     "env-init": (cmd_env_init, "файл окружения сервера, мастер-ключ и каталог входящих"),
     "put-secret": (cmd_put_secret, "секреты владельца из входящего файла в файл сервера"),
+    "up": (cmd_up, "выкат по полному SHA и дайджестам; в этой версии стек не поднимает"),
 }
-#: Позиционные аргументы команд: имя и что это.
+#: Аргументы команд: имя (`--…` — флаг, без него — позиционный) и что это.
 ARGUMENTS: dict[str, tuple[tuple[str, str], ...]] = {
     "put-secret": (("file", "входящий файл из каталога входящих"),),
+    "up": (
+        ("sha", "полный SHA выката — 40 знаков hex"),
+        ("--backend-digest", "дайджест образа backend из итога публикации"),
+        ("--web-digest", "дайджест образа web из итога публикации"),
+    ),
 }
 
 
