@@ -46,6 +46,17 @@ PINNED = {"backend": f"{PATH}-backend@{BACKEND}", "web": f"{PATH}-web@{WEB}"}
 #: Скачивание — изменение машины, что отказ `up` допускает: образы остаются, в стек не идут.
 PULLS = (("docker", "pull"),)
 END = "стек поднят; сверки в этой версии нет — 6в-3"
+#: Снятие разового контейнера по имени не прошло (решение ведущей 2026-12-01): само отказало или
+#: вернуло не 0; у `-f` имени, которого нет, — код 0 без вывода (проба 2026-12-01T11:08:47Z).
+RM_FAILED = [
+    pytest.param(tool.RefusedError("docker rm: не запустилась (выдумано)"), id="rm-refused"),
+    pytest.param((1, "", "Error response from daemon: (выдумано)"), id="rm-code-1"),
+]
+
+
+def left(name: str) -> str:
+    """Хвост отказа, когда разовый контейнер не снят: что осталось и как снять."""
+    return f"контейнер {name} не снят — docker rm -f {name}"
 
 
 @pytest.fixture
@@ -556,6 +567,18 @@ def test_prod_rules_time_limit_removes_the_one_off_container(ctx: Any) -> None:
     assert removed == [("docker", "rm", "-f", RULES_NAME)]
 
 
+def test_prod_rules_time_limit_with_the_container_left_is_not_untouched(ctx: Any) -> None:
+    """П. 1 приёмки третьей к `cff4610` (решение ведущей 2026-12-01): контейнер правил упёрся в
+    предел, а снятие по имени вернуло не 0 — общий путь `one_off`: отказ называет контейнер и
+    команду снять, «стек и файл сервера не тронуты» не говорит — на машине след."""
+    ctx.runner.answers["rules"] = tool.TimedOutError("docker run: не уложилась в 180 с")
+    ctx.runner.answers["docker rm"] = (1, "", "Error response from daemon: (выдумано)")
+    code, log = up(ctx, *GOOD)
+    assert code == 1
+    why = f"docker run: не уложилась в 180 с; {left(RULES_NAME)}"
+    assert rows(log)[-2:] == [NO_PREVIOUS, f"итог: отказ — {why}"]
+
+
 #: Сети, что заводит разовый старт на чистом сервере: migrate — data, api — ещё front.
 OURS = ["ai-geo-audit_data", "ai-geo-audit_front"]
 #: После разового старта отказ допускает и его следы: контейнер compose и снятие своих сетей.
@@ -720,6 +743,20 @@ def test_first_start_time_limit_removes_the_container_then_networks(ctx: Any) ->
     ]
 
 
+@pytest.mark.parametrize("rm", RM_FAILED)
+def test_first_start_time_limit_with_the_container_left_is_not_untouched(ctx: Any, rm: Any) -> None:
+    """П. 1 приёмки третьей к `cff4610` (решение ведущей 2026-12-01): разовый старт упёрся в
+    предел, а снятие по имени не прошло — след на машине: отказ называет контейнер и команду снять,
+    без «стек и файл сервера не тронуты»; сети старта сняты."""
+    ctx.runner.answers["start migrate"] = tool.TimedOutError("docker compose: не уложилась в 180 с")
+    ctx.runner.answers["docker rm"] = rm
+    code, log = up(ctx, *GOOD)
+    assert code == 1
+    why = f"docker compose: не уложилась в 180 с; {left('ai-geo-audit-up-migrate')}"
+    assert rows(log)[-2:] == [NO_PREVIOUS, f"итог: отказ — {why}"]
+    assert project_nets(ctx) == []
+
+
 @pytest.mark.parametrize(
     ("start", "said"),
     [
@@ -744,6 +781,22 @@ def test_network_left_is_a_refusal_without_untouched(ctx: Any, start: Any, said:
     assert UNTOUCHED not in found and NO_PREVIOUS in found
     left = f"сети проекта не снялись: {OURS[0]} — к ним подключено чужое, снять руками"
     assert found[-1] == f"итог: отказ — {left}{said}"
+
+
+def test_network_left_with_our_container_left_names_it_not_foreign(ctx: Any) -> None:
+    """Приёмка третьей к `cff4610` (решение ведущей 2026-12-01): разовый контейнер старта не снят —
+    к сети проекта подключён наш же контейнер, и она не снимается: «чужое» не говорить, назвать
+    контейнер и порядок — `docker rm -f <имя>`, затем сеть; без «не тронуты»."""
+    name = "ai-geo-audit-up-migrate"
+    ctx.runner.answers["start migrate"] = tool.TimedOutError("docker compose: не уложилась в 180 с")
+    ctx.runner.answers["docker rm"] = (1, "", "Error response from daemon: (выдумано)")
+    ctx.runner.attached = {OURS[0]}  # к сети подключён неснятый разовый контейнер
+    code, log = up(ctx, *GOOD)
+    assert code == 1
+    fix = f"не снят свой контейнер: docker rm -f {name}, затем сеть"
+    then = f"docker compose: не уложилась в 180 с; {left(name)}"
+    why = f"сети проекта не снялись: {OURS[0]} — {fix}; до того — {then}"
+    assert rows(log)[-2:] == [NO_PREVIOUS, f"итог: отказ — {why}"]
 
 
 def test_networks_not_rechecked_is_a_refusal_without_untouched(

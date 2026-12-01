@@ -6,16 +6,20 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import deploy_records as rec
 import pytest
-from deploy_fakes import IN_DB, ROLES_SH, RUN_MIGRATE, UP_BASE, UP_STACK, base_images, tool
+import yaml
+from deploy_fakes import IN_DB, ROLES_SH, ROOT, RUN_MIGRATE, UP_BASE, UP_STACK, base_images, tool
 from test_deploy_raise import FIRST, IMAGES, calls_of, copies, head, listed, stack_ctx
-from test_deploy_up import END, GOOD, NO_PREVIOUS, rows, up
+from test_deploy_up import END, GOOD, NO_PREVIOUS, RM_FAILED, left, rows, up
 
 MIGRATE = "ai-geo-audit-up-migrate"
+LIMIT = "docker compose: не уложилась в 300 с — повторить позже"
+NOT_STARTED = "docker compose: не запустилась (No such file or directory)"
 #: Что сделано к отказу на migrate и на подъёме (L205).
 LIST_ROLES = "строки образов в файле сервера; подъём db и redis; скрипт ролей"
 LIST_STACK = f"{LIST_ROLES}; разовый migrate; подъём стека"
@@ -94,14 +98,12 @@ def test_a190_migrate_failed_is_a_refusal_api_not_recreated(ctx: Any, answer: An
     ("answer", "said"),
     [
         pytest.param(
-            tool.TimedOutError("docker compose: не уложилась в 300 с — повторить позже"),
+            tool.TimedOutError(LIMIT),
             f"разовый migrate не уложился в 300 с — контейнер снят; {LOOK}",
             id="time-limit",
         ),
         pytest.param(
-            tool.RefusedError("docker compose: не запустилась (No such file or directory)"),
-            "разовый migrate: docker compose: не запустилась (No such file or directory)",
-            id="not-started",
+            tool.RefusedError(NOT_STARTED), f"разовый migrate: {NOT_STARTED}", id="not-started"
         ),
     ],
 )
@@ -122,6 +124,39 @@ def test_a190_migrate_cut_off_removes_the_container_by_name(
     # Транзакция migrate откатилась — в «сделано» его нет (L205); строки успеха нет.
     assert rows(log)[-2] == f"отказ после изменений: сделано — {LIST_ROLES}"
     assert MIGRATED not in rows(log)
+
+
+@pytest.mark.parametrize("rm", RM_FAILED)
+@pytest.mark.parametrize(
+    "cut",
+    [
+        pytest.param(tool.TimedOutError(LIMIT), id="time-limit"),
+        pytest.param(tool.RefusedError(NOT_STARTED), id="not-started"),
+    ],
+)
+def test_a190_migrate_cut_off_with_the_container_left_says_so(ctx: Any, cut: Any, rm: Any) -> None:
+    """П. 1 приёмки третьей к `cff4610` (решение ведущей 2026-12-01): migrate упёрся в предел или не
+    запустился, а снятие по имени не прошло — отказ называет исходное, что контейнер не снят, и
+    команду снять; «контейнер снят» — только когда снят."""
+    ctx.runner.answers["run migrate"] = cut
+    ctx.runner.answers["docker rm"] = rm
+    code, log = up(ctx, *GOOD)
+    assert code == 1
+    assert rows(log)[-2:] == [
+        f"отказ после изменений: сделано — {LIST_ROLES}",
+        f"итог: отказ — разовый migrate: {cut}; {left(MIGRATE)}",
+    ]
+
+
+@pytest.mark.parametrize("rm", RM_FAILED)
+def test_a190_migrate_interrupt_with_the_container_left_goes_on(ctx: Any, rm: Any) -> None:
+    """П. 1 приёмки третьей к `cff4610`: Ctrl-C во время migrate, а снятие по имени не прошло —
+    обрыв уходит как есть, а не отказом снятия (известный предел: следующий `up` упрётся в имя)."""
+    ctx.runner.answers["run migrate"] = KeyboardInterrupt()
+    ctx.runner.answers["docker rm"] = rm
+    with pytest.raises(KeyboardInterrupt):
+        up(ctx, *GOOD)
+    assert rows(ctx.out.getvalue())[-1] == f"обрыв после изменений: сделано — {LIST_ROLES}"
 
 
 def test_a190_migrate_script_failure_is_not_a_refusal(ctx: Any) -> None:
@@ -318,15 +353,7 @@ def test_a190_migrate_failed_with_the_snapshot_unread_says_so(
 ) -> None:
     """Находка 1 приёмки третьей к срезу 3: migrate упал, а снимок контейнеров после него не
     прочитан — строка так и говорит, а не «api не пересоздан» наугад; копия на месте."""
-    real = tool.one_off
-
-    def run_then_break(*args: Any, **kwargs: Any) -> Any:
-        done = real(*args, **kwargs)
-        if tuple(args[2][-5:]) == RUN_MIGRATE:  # не разовый старт 6в-1: имя то же
-            ctx.runner.inspect_err = "Error response from daemon: (выдумано)"
-        return done
-
-    monkeypatch.setattr(tool, "one_off", run_then_break)
+    after_migrate(monkeypatch, lambda: setattr(ctx.runner, "inspect_err", "Error (выдумано)"))
     ctx.runner.answers["run migrate"] = (1, "", rec.RUN_MIGRATE_FAILED)
     code, log = up(ctx, *GOOD)
     assert code == 1
@@ -334,15 +361,57 @@ def test_a190_migrate_failed_with_the_snapshot_unread_says_so(
     assert rows(log)[-1] == f"итог: отказ — {why}"
 
 
-def test_a190_signal_with_removal_failing_still_names_the_migrate_code(ctx: Any) -> None:
-    """Мелочь 2 приёмки третьей к срезу 3: на сигнале снятие по имени само отказало — отказ
-    называет migrate и его код, а не ошибку снятия."""
-    ctx.runner.answers["run migrate"] = (-9, "", "")
-    ctx.runner.answers["docker rm"] = tool.RefusedError("docker rm: не запустилась (выдумано)")
+def test_a190_migrate_snapshot_crash_is_a_script_failure(
+    ctx: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """П. 2 приёмки третьей к `cff4610` — пара к мелочи 3 для отказа migrate: снимок api после
+    упавшего migrate упал не отказом, а ошибкой ОС — «сбой скрипта», а не «состояние api не
+    прочитано»."""
+
+    def boom(*_args: Any) -> Any:
+        raise OSError("диск (выдуман)")
+
+    after_migrate(monkeypatch, lambda: monkeypatch.setattr(tool, "containers", boom))
+    ctx.runner.answers["run migrate"] = (1, "", rec.RUN_MIGRATE_FAILED)
     code, log = up(ctx, *GOOD)
     assert code == 1
-    why = f"разовый migrate: код -9 — api не пересоздан, копия на месте; {LOOK}"
+    assert rows(log)[-1] == "итог: сбой скрипта — OSError"
+
+
+def after_migrate(monkeypatch: pytest.MonkeyPatch, then: Callable[[], object]) -> None:
+    """`then` — сразу после разового migrate, не после разового старта 6в-1: имя у них одно."""
+    real = tool.one_off
+
+    def run_then(*args: Any, **kwargs: Any) -> Any:
+        done = real(*args, **kwargs)
+        if tuple(args[2][-5:]) == RUN_MIGRATE:
+            then()
+        return done
+
+    monkeypatch.setattr(tool, "one_off", run_then)
+
+
+@pytest.mark.parametrize("rm", RM_FAILED)
+def test_a190_signal_with_removal_failing_still_names_the_migrate_code(ctx: Any, rm: Any) -> None:
+    """Мелочь 2 приёмки третьей к срезу 3: на сигнале снятие по имени не прошло — отказ называет
+    migrate и его код, а не ошибку снятия; и что контейнер не снят, с командой (решение ведущей
+    2026-12-01: один механизм на всех путях снятия)."""
+    ctx.runner.answers["run migrate"] = (-9, "", "")
+    ctx.runner.answers["docker rm"] = rm
+    code, log = up(ctx, *GOOD)
+    assert code == 1
+    why = f"разовый migrate: код -9 — api не пересоздан, копия на месте; {LOOK}; {left(MIGRATE)}"
     assert rows(log)[-1] == f"итог: отказ — {why}"
+
+
+def test_a190_migrate_log_hint_follows_the_overlay_tag() -> None:
+    """П. 3 приёмки третьей к `cff4610`: подсказка журнала migrate ведёт в метку наложения —
+    у migrate в `docker-compose.prod.yml` журнал journald, метка — та, что в `MIGRATE_LOG`;
+    иначе переименование метки прошло бы зелёным, а подсказка вела бы в пустой журнал."""
+    text = (ROOT / "docker-compose.prod.yml").read_text(encoding="utf-8")
+    logging = yaml.safe_load(text.replace("!reset ", ""))["services"]["migrate"]["logging"]
+    assert logging["driver"] == "journald"
+    assert f"journalctl -t {logging['options']['tag']}" == tool.MIGRATE_LOG
 
 
 def test_a194_api_snapshot_crash_is_a_script_failure(
