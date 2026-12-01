@@ -187,7 +187,9 @@ async def test_a333_copy_set_starts_draft_1_of_a_published_version(
 ) -> None:
     """A333: архивная версия 1 — «скопирован: черновик 1», черновик (1, 0) с её составом, моделями
     и описанием источника, и без справочника; встроенный при редакции 1 — 6 + 11 + 7 строк, и при
-    одной редакции с номером 2 и id 1 — редакция по id."""
+    одной редакции с номером 2 и id 41 (сдвиг последовательности) — редакция по id, не по номеру."""
+    if source.endswith("-r2"):
+        await fetch_args("SELECT setval(pg_get_serial_sequence('reference_revisions', 'id'), 40)")
     if not str(source).endswith("-bare"):
         await insert_all([{"rows": SAMPLE, "number": 2}] if source.endswith("-r2") else R1)
     ids = await sources()
@@ -196,6 +198,8 @@ async def test_a333_copy_set_starts_draft_1_of_a_published_version(
     outcome = writes.Outcome(set_id, version_id, 1, 0, "скопирован: черновик 1", True)
     found = (done, await fetch_args(ROW, set_id), sorted(await fetch_args(ITEMS, version_id)))
     assert found == ((outcome, False, 0), [row], items)
+    if source.endswith("-r2"):
+        assert await fetch_args("SELECT id, number FROM reference_revisions") == [(41, 2)]
 
 
 UNPUBLISHED = "копируется опубликованная версия — опубликуйте черновик или возьмите активную версию"
