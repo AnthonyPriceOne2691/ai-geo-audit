@@ -46,7 +46,8 @@ const PAGE = ':root body{background-color:var(--audit-bg);color:var(--audit-ink)
 // Скрипт схемы из public/ (F12): Vite кладёт его в корень сборки как есть, без хеша в имени.
 const SCHEME = 'color-scheme.js';
 const SCHEME_TAG = `<script src="/${SCHEME}"></script>`;
-// Сборка-образец — как у Vite: страница, свой код, код пакетов с узлами из списка, стили.
+// Сборка-образец — как у Vite: страница, свой код с базой разбора пути (`http://x`, `client.ts`),
+// код пакетов с узлами из списка, стили.
 const SAMPLE = {
   'index.html': `<!doctype html>
 <html lang="ru">
@@ -62,7 +63,7 @@ const SAMPLE = {
 </html>
 `,
   [SCHEME]: 'document.documentElement.setAttribute("data-mantine-color-scheme","light");',
-  [JS]: 'import"./vendor-Cq2fP0aZ.js";document.title="x";',
+  [JS]: 'import"./vendor-Cq2fP0aZ.js";const b="http://x";document.title="x";',
   [VENDOR]: 'const s="http://www.w3.org/2000/svg",r="https://react.dev/",m="https://mantine.dev/";',
   [CSS]: `body{margin:0}${LIGHT}${DARK}${PAGE}.logo{background:url(./logo-AbCd1234.svg)}`,
   'assets/logo-AbCd1234.svg': '<svg></svg>',
@@ -194,6 +195,22 @@ describe('оракул сборки', () => {
   it('F5: новый узел в JS — красный, оракул называет узел и файл', () => {
     const text = 'fetch("https://api.example.org/v1");';
     expectRedAt('js', text, 'узел api.example.org не из списка узлов JS');
+  });
+
+  // Узел без точки после схемы — имя службы в сети докера: браузер его не найдёт.
+  it.each([
+    ['имя службы с портом', 'fetch("http://api:8107/api/health");', 'api'],
+    ['ws без порта', 'new WebSocket("ws://backend/socket");', 'backend'],
+  ])('F5: узел без точки со схемой в JS — %s — красный', (_form, text, host) => {
+    expectRedAt('js', text, `узел ${host} не из списка узлов JS`);
+  });
+
+  it('F5: узел без точки со схемой в HTML — чужой узел', () => {
+    expectRedAt('head', '<link rel="stylesheet" href="https://cdn/x.css">', 'чужой узел cdn');
+  });
+
+  it('F5: база разбора `x` — в списке только узлов JS; в CSS — чужой узел', () => {
+    expectRedAt('css', '.a{background:url(http://x/a.png)}', 'чужой узел x');
   });
 
   it.each([
