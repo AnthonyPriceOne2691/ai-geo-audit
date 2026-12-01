@@ -10,7 +10,7 @@
 
 from __future__ import annotations
 
-import importlib.util
+import runpy
 
 import asyncpg
 import dbtools
@@ -154,11 +154,7 @@ EVENTS = (
 def source_0004() -> str:
     """Тело функции ревизии `0004` между `$$` — им же должен стать откат `0005` (L175)."""
     path = dbtools.BACKEND / "migrations" / "versions" / "0004_check_sets.py"
-    spec = importlib.util.spec_from_file_location("revision_0004", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return str(module.FROZEN).split("$$")[1]
+    return str(runpy.run_path(str(path))["FROZEN"]).split("$$")[1]
 
 
 async def body() -> str:
