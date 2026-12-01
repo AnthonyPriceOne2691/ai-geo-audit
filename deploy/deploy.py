@@ -1328,11 +1328,12 @@ def one_off(
     argv: Sequence[str],
     data: bytes | None = None,
     env: Mapping[str, str] | None = None,
+    timeout: float = START_TIMEOUT,
 ) -> Result:
     """Разовый контейнер `up` по имени `name` с нашей приставкой: не уложился в предел или не
     запустился — `docker rm -f` по имени, затем тот же отказ."""
     try:
-        return ctx.runner.run(argv, timeout=START_TIMEOUT, env=env, stdin=data)
+        return ctx.runner.run(argv, timeout=timeout, env=env, stdin=data)
     except RefusedError:
         with contextlib.suppress(RefusedError):
             ctx.runner.run(("docker", "rm", "-f", name))
@@ -1664,6 +1665,58 @@ def raise_base(ctx: Context, rep: Report, env: Mapping[str, str], done: list[str
     rep.line("роли базы: сведены скриптом ролей")
 
 
+#: Разовый migrate — тем же образом до пересоздания api, по имени с нашей приставкой; подъём —
+#: `--wait` по проверкам здоровья compose. Пределы — план 6в-2а, срез 3.
+MIGRATE_NAME, MIGRATE_TIMEOUT, WAIT_TIMEOUT = ONE_OFF + "migrate", 300.0, 300.0
+
+
+def raise_stack(ctx: Context, rep: Report, env: Mapping[str, str], done: list[str]) -> None:
+    """A190 (вторая строка): разовый migrate до пересоздания api — отказ называет migrate и код,
+    подъёма нет: api прежний, копия на месте; на сигнале и пределе разовый контейнер снимается по
+    имени. A194 (первая строка): `up -d --no-build --wait` без пересоздания того, что не менялось;
+    migrate внутри — второй, пустой проход. В «сделано» — migrate после успеха (одна транзакция),
+    подъём — до команды: её отказ может оставить след."""
+    look = "docker compose logs migrate"
+    run = (*compose_head(ctx), "run", "--rm", "--name", MIGRATE_NAME, "migrate")
+    try:
+        ran = one_off(ctx, MIGRATE_NAME, run, env=env, timeout=MIGRATE_TIMEOUT)
+    except TimedOutError:
+        why = f"разовый migrate не уложился в {MIGRATE_TIMEOUT:g} с — контейнер снят; {look}"
+        raise RefusedError(why) from None
+    if ran.code < 0:  # сигнал: разовый контейнер мог остаться
+        with contextlib.suppress(RefusedError):
+            ctx.runner.run(("docker", "rm", "-f", MIGRATE_NAME))
+    if ran.code:
+        why = f"разовый migrate: код {ran.code} — api не пересоздан, копия на месте; {look}"
+        raise RefusedError(why)
+    done.append("разовый migrate")
+    rep.line("разовый migrate: код 0")
+    done.append("подъём стека")
+    look = "docker compose ps и logs"
+    wait = ("up", "-d", "--no-build", "--wait", "--wait-timeout", f"{WAIT_TIMEOUT:g}")
+    try:
+        raised = ctx.runner.run((*compose_head(ctx), *wait), timeout=WAIT_TIMEOUT + 30, env=env)
+    except TimedOutError:
+        why = f"стек не поднялся за {WAIT_TIMEOUT:g} с"
+    else:
+        why = f"стек не поднялся — код {raised.code}" if raised.code else ""
+    if why:
+        raise RefusedError(f"{why}: {api_state(ctx)} — {look}")
+    rep.line("стек: поднят, здоров")
+
+
+def api_state(ctx: Context) -> str:
+    """Что с api после отказа подъёма — по снимку контейнеров, а не догадкой: при новом образе
+    прежний api снят до прохода migrate, но упасть может и web при здоровом api (разведка 01.12)."""
+    try:
+        api = our_containers(ctx).get("api")
+    except RefusedError:
+        return "состояние api не прочитано"
+    if api is None or not api.running:
+        return "api не запущен"
+    return f"api запущен, здоровье — {api.health}"
+
+
 def checked_images(
     ctx: Context, rep: Report, args: argparse.Namespace, paths: Sequence[str]
 ) -> tuple[str, Snapshot, list[str], dict[str, Any]]:
@@ -1688,10 +1741,10 @@ def checked_images(
 def cmd_up(ctx: Context, args: argparse.Namespace) -> int:
     """Выкат по полному SHA и дайджестам (A187): вход, дерево и адрес `origin` — до первой
     команды докера; затем `deploy.py check`, образы, правила, разовый старт, копия базы (A188),
-    строки образов в файле сервера, db и redis и скрипт ролей; подъёма всего стека в этой версии
-    нет. Отказ шагов говорит, куда вернуть дерево (истории выкатов до 6в-2б нет), и что сделано
-    или что до изменений, — блок знает, где стоит, а сбой скрипта не знает (L205); след на машине
-    — без «не тронуты»."""
+    строки образов в файле сервера, db и redis, скрипт ролей, разовый migrate (A190) и подъём
+    стека (A194); сверки в этой версии нет — 6в-3. Отказ шагов говорит, куда вернуть дерево
+    (истории выкатов до 6в-2б нет), и что сделано или что до изменений, — блок знает, где стоит, а
+    сбой скрипта не знает (L205); след на машине — без «не тронуты»."""
     with session(ctx, "up") as rep:
         done: list[str] = []
         try:
@@ -1703,6 +1756,7 @@ def cmd_up(ctx: Context, args: argparse.Namespace) -> int:
             env = images_env(refs)
             predeploy_copy(ctx, rep, args.sha, env, config, done)
             raise_base(ctx, rep, env, done)
+            raise_stack(ctx, rep, env, done)
             after = compare(before, neighbor_snapshot(ctx, urls))
             line = f"снимок соседа за up: {after.line.removeprefix('снимок соседа: ')}"
             if after.red:
@@ -1715,7 +1769,7 @@ def cmd_up(ctx: Context, args: argparse.Namespace) -> int:
             elif not isinstance(exc, LeftoverError):
                 rep.line("отказ до изменений: стек и файл сервера не тронуты")
             raise
-        rep.line("вход и образы сверены; подъёма в этой версии нет — 6в-2")
+        rep.line("стек поднят; сверки в этой версии нет — 6в-3")
     return 0
 
 
@@ -1726,8 +1780,8 @@ COMMANDS: dict[str, tuple[Callable[[Context, argparse.Namespace], int], str]] = 
     "put-secret": (cmd_put_secret, "секреты владельца из входящего файла в файл сервера"),
     "up": (
         cmd_up,
-        "выкат по полному SHA и дайджестам: копия базы, строки образов, db и redis; подъёма всего "
-        "стека в этой версии нет",
+        "выкат по полному SHA и дайджестам: копия базы, строки образов, db и redis, migrate и "
+        "подъём стека; сверки в этой версии нет",
     ),
 }
 #: Аргументы команд: имя (`--…` — флаг, без него — позиционный) и что это.
