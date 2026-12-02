@@ -28,6 +28,8 @@ root_packages =
 # Справочник `reference` (Ч2.1) — независимый сосед `settings` в одном слое: оба стоят на
 # `storage` и ниже, друг друга не импортируют (проба 4 шага 0: `|` import-linter 2.15 судит).
 # Наборы `sets` (Ч2.2) — над ними: читают редакцию справочника, справочник наборов не знает.
+# Исходящие `net` (Ч4.1а) — сосед `alerts` в одном слое: оба стоят на `logs`, `config` и ниже,
+# друг друга не импортируют; обход (Ч4.2–Ч4.5) — над ними.
 # --------------------------------------------------------------------
 [importlinter:contract:ai-geo-audit-layered]
 name = ai_geo_audit: api -> settings -> storage -> alerts -> logs -> config -> refusal
@@ -37,7 +39,7 @@ layers =
     sets
     settings | reference
     storage
-    alerts
+    alerts | net
     logs
     config
     refusal

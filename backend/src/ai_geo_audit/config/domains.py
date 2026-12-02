@@ -7,7 +7,7 @@ from __future__ import annotations
 import ipaddress
 from typing import Literal
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, ValidationInfo, field_validator
 
 from ai_geo_audit.config._base import Settings
 
@@ -123,4 +123,42 @@ class ApiSettings(Settings):
 class CrawlSettings(Settings):
     """Обход: пределы исходящего запроса. Поля приходят со своим потребителем — первые с Ч4.1а
     (`net`); домен заведён заранее, чтобы регистрация в пакете `config` не входила в дифф поставок
-    Части 4."""
+    Части 4. Дробь в отказе — с запятой, как в текстах спеки."""
+
+    #: Предел одной операции httpx: соединение, чтение, запись, пул.
+    timeout_seconds: float = Field(15, validation_alias="CRAWL_TIMEOUT_SECONDS")
+    #: Предел ответа целиком: проверка, соединение, заголовки и тело одного шага.
+    deadline_seconds: float = Field(30, validation_alias="CRAWL_DEADLINE_SECONDS")
+    #: Перенаправлений в цепочке одного адреса.
+    max_redirects: int = Field(10, validation_alias="CRAWL_MAX_REDIRECTS")
+
+    @field_validator("timeout_seconds")
+    @classmethod
+    def _timeout_in_bounds(cls, value: float) -> float:
+        if not 1 <= value <= 120:
+            raise ValueError(f"от 1 до 120 с, а не {_decimal(value)}")
+        return value
+
+    @field_validator("deadline_seconds")
+    @classmethod
+    def _deadline_in_bounds(cls, value: float, info: ValidationInfo) -> float:
+        if not 1 <= value <= 600:
+            raise ValueError(f"от 1 до 600 с, а не {_decimal(value)}")
+        timeout = info.data.get("timeout_seconds")
+        if timeout is not None and value < timeout:
+            raise ValueError(
+                f"не меньше CRAWL_TIMEOUT_SECONDS ({_decimal(timeout)}), а не {_decimal(value)}"
+            )
+        return value
+
+    @field_validator("max_redirects")
+    @classmethod
+    def _redirects_in_bounds(cls, value: int) -> int:
+        if not 1 <= value <= 20:
+            raise ValueError(f"от 1 до 20, а не {value}")
+        return value
+
+
+def _decimal(value: float) -> str:
+    """Число в отказе: без лишних нулей, дробь — с запятой (`0,5`, `30`)."""
+    return f"{value:g}".replace(".", ",")

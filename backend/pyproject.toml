@@ -8,6 +8,7 @@ dependencies = [
     "asyncpg>=0.31,<0.32",
     "cryptography==50.0.2",
     "fastapi==0.141.1",
+    "httpx==0.28.1",
     "pydantic-settings>=2.6,<3",
     "redis==8.1.0",
     "sqlalchemy[asyncio]>=2.1,<2.2",
@@ -16,7 +17,6 @@ dependencies = [
 
 [dependency-groups]
 dev = [
-    "httpx==0.28.1",
     "pytest>=8.3,<10",
     "pytest-asyncio>=1,<2",
     # Инструменты гейтов CQG (§5 шаг 4) — точные версии из плана В1а, слово владельца
