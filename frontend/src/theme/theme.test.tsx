@@ -683,15 +683,28 @@ describe('кнопки темой', () => {
     });
   });
 
-  it('F45: размеров compact-* тема не даёт — высота, поля и кегль как у обычного той же буквы', () => {
-    renderWithProviders(<Button size="compact-xs">Узкая</Button>);
-    const style = screen.getByRole('button', { name: 'Узкая' }).style;
+  // Каждая буква, а не одна: без xl в условии темы `compact-xl` остался бы размером Mantine.
+  it('F45: размеров compact-* тема не даёт — у xs–xl высота, поля и кегль как у обычного той же буквы', () => {
+    const letters = ['xs', 'sm', 'md', 'lg', 'xl'];
+    renderWithProviders(
+      <>
+        {letters.map((letter) => (
+          <Button key={letter} size={`compact-${letter}`}>{`Узкая ${letter}`}</Button>
+        ))}
+      </>,
+    );
     const sizes = ['--button-height', '--button-padding-x', '--button-fz'];
-    expect(sizes.map((name) => style.getPropertyValue(name))).toEqual([
-      'var(--button-height-xs)',
-      'var(--button-padding-x-xs)',
-      'var(--mantine-font-size-xs)',
-    ]);
+    const found = letters.map((letter) => {
+      const { style } = screen.getByRole('button', { name: `Узкая ${letter}` });
+      return sizes.map((name) => style.getPropertyValue(name));
+    });
+    expect(found).toEqual(
+      letters.map((letter) => [
+        `var(--button-height-${letter})`,
+        `var(--button-padding-x-${letter})`,
+        `var(--mantine-font-size-${letter})`,
+      ]),
+    );
   });
 
   // Своя строка у каждой ветки условия темы (L40): обычный размер тема не трогает.
@@ -722,16 +735,44 @@ const LETTER_TOP = 0.464;
 const SIGNED_REST = [4.551, 4.571, 4.585, 4.616, 4.652];
 const SIGNED_WAVE = [3.252, 3.263, 3.272, 3.289, 3.31];
 
-/** Доля из стоп-точки градиента: «28%» → 0,28; не нашлось — NaN, и расчёт краснеет. */
-function stop(value: string | undefined, pattern: RegExp): number {
-  const found = pattern.exec(value ?? '');
-  return found ? Number(found[1]) / 100 : Number.NaN;
+/** Доли стоп-точек градиента по порядку: «белый 28%, transparent 28%» → [0,28, 0,28]. */
+function stops(value: string | undefined): number[] {
+  return [...(value ?? '').matchAll(/(\d+(?:\.\d+)?)%/g)].map((found) => Number(found[1]) / 100);
 }
 
-const glareRule = BUTTON_CSS.get(".root[data-variant='filled']::after") ?? {};
-const lightRule = BUTTON_CSS.get(".root[data-variant='filled'] .inner::before") ?? {};
-const BAND = stop(glareRule['mask-image'], /(\d+(?:\.\d+)?)%\s*,\s*transparent/);
-const LIGHT_SPAN = stop(lightRule['background-image'], /transparent\s+(\d+(?:\.\d+)?)%/);
+const DARK = ":root[data-mantine-color-scheme='dark'] ";
+const TOP_LIGHT = ".root[data-variant='filled'] .inner::before";
+const GLARE = ".root[data-variant='filled']::after";
+const css = (head: string): Record<string, string> => BUTTON_CSS.get(head) ?? {};
+
+// Что расчёт берёт из стилей кнопок. Полоса — обе стоп-точки маски: мягкий край до 30 % съел бы на
+// xs почти весь запас. Под подписью — свет и волна: `z-index: -1` в своём слое кнопки (`isolation`).
+// Тёмные правила читают свои силы (F50): числа схем сейчас равны, чужую силу видно только по имени.
+// Сверка — в каждом тесте расчёта: он краснеет на ожидании, а не броском разбора цвета.
+const LAYERS = {
+  band: stops(css(GLARE)['mask-image']),
+  span: stops(css(TOP_LIGHT)['background-image']),
+  white: root['--audit-white'],
+  under: [css(TOP_LIGHT)['z-index'], css('.ripple')['z-index'], css('.root')['isolation']],
+  forces: [TOP_LIGHT, `${DARK}${TOP_LIGHT}`, GLARE, `${DARK}${GLARE}`].map(
+    (head) => css(head)['opacity'],
+  ),
+};
+const SIGNED_LAYERS = {
+  band: [0.28, 0.28],
+  span: [0.6],
+  white: 'oklch(100% 0 0)',
+  under: ['-1', '-1', 'isolate'],
+  forces: [
+    'var(--audit-top-light-light)',
+    'var(--audit-top-light-dark)',
+    'var(--audit-glare-light)',
+    'var(--audit-glare-dark)',
+  ],
+};
+// Край полосы — там, где маска кончается целиком.
+const BAND = Math.max(...LAYERS.band);
+const LIGHT_SPAN = LAYERS.span.at(-1) ?? Number.NaN;
 
 /** Подпись главной размера: верх букв, край полосы блика, контраст в покое и под волной. Слои
  *  снизу вверх: заливка, верхний свет, волна, подпись; кромка — 1 px. */
@@ -749,19 +790,9 @@ function primaryLabel(scheme: Scheme, height: number, font: number) {
 
 const round = (value: number, digits: number): number => Number(value.toFixed(digits));
 
-/** Слои расчёта на месте — полоса блика 28 %, рамка света 60 %, белый токеном: без них расчёт
- *  краснеет на ожидании, а не броском разбора цвета. */
-function expectLayers(): void {
-  expect({ band: BAND, span: LIGHT_SPAN, white: root['--audit-white'] }).toEqual({
-    band: 0.28,
-    span: 0.6,
-    white: 'oklch(100% 0 0)',
-  });
-}
-
 describe('контраст подписи кнопок', () => {
   it('F45: полоса блика выше букв в каждом размере xs–xl — запас 0,59 … 3,48 px', () => {
-    expectLayers();
+    expect(LAYERS).toEqual(SIGNED_LAYERS);
     const gaps = SIZES.map(([size, height, font]) => [
       size,
       round(primaryLabel('light', height, font).gap, 2),
@@ -776,21 +807,21 @@ describe('контраст подписи кнопок', () => {
   });
 
   it('F45: подпись главной в покое и под бликом — у верха букв не ниже 4,5 : 1, светлая', () => {
-    expectLayers();
+    expect(LAYERS).toEqual(SIGNED_LAYERS);
     const rest = SIZES.map(([, height, font]) => primaryLabel('light', height, font).rest);
     expect(rest.map((value) => round(value, 3))).toEqual(SIGNED_REST);
     expect(rest.filter((value) => value < 4.5)).toEqual([]);
   });
 
   it('F45: подпись главной под волной — не ниже 3 : 1, светлая', () => {
-    expectLayers();
+    expect(LAYERS).toEqual(SIGNED_LAYERS);
     const wave = SIZES.map(([, height, font]) => primaryLabel('light', height, font).wave);
     expect(wave.map((value) => round(value, 3))).toEqual(SIGNED_WAVE);
     expect(wave.filter((value) => value < 3)).toEqual([]);
   });
 
   it('F45: тёмная схема — в покое 10,0–10,1, под волной 6,74–6,79', () => {
-    expectLayers();
+    expect(LAYERS).toEqual(SIGNED_LAYERS);
     const dark = SIZES.map(([, height, font]) => primaryLabel('dark', height, font));
     for (const { rest, wave } of dark) {
       expect(rest).toBeGreaterThanOrEqual(10);
