@@ -488,6 +488,72 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false  # токен не остаётся в .git/config (A100)
+      # ВРЕМЕННО — 6в-2б, проба Г к CI 46894868341 (том базы проекта `ai-geo-audit` до отказа
+      # первого `up`): заводит ли `docker compose run --rm --no-deps` том сервиса из `depends_on` —
+      # вывод третьей 2026-12-02 по чтению кода compose, проверить первым. Свой проект
+      # `c2b-probe-g`, маленький файл compose: db с именованным томом, app с `depends_on: db` и
+      # контроль solo без зависимостей; образ — db файла compose по дайджесту. Только на запросе,
+      # джобу не роняет; уборка — `down -v` своего проекта, сверка, что томов, сетей и контейнеров
+      # проекта не осталось, и образ, если его не было. Снимается тем же срезом: на его вершине
+      # шага нет.
+      - name: Проба Г — тома после compose run --no-deps (временно, 6в-2б)
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          probe="$RUNNER_TEMP/probe-g"
+          mkdir -p "$probe"
+          image="$(sed -n 's/^    image: \(postgres:.*\)$/\1/p' docker-compose.yml)"
+          cat > "$probe/compose.yml" <<EOF
+          services:
+            db:
+              image: $image
+              volumes:
+                - db-data:/var/lib/postgresql/data
+            app:
+              image: $image
+              depends_on:
+                - db
+              entrypoint: ["true"]
+            solo:
+              image: $image
+              entrypoint: ["true"]
+          volumes:
+            db-data:
+          EOF
+          ours="label=com.docker.compose.project=c2b-probe-g"
+          compose() { docker compose -p c2b-probe-g -f "$probe/compose.yml" "$@"; }
+          counts() {
+            volumes="$(docker volume ls -q --filter "$ours" | wc -l)"
+            networks="$(docker network ls -q --filter "$ours" | wc -l)"
+            containers="$(docker ps -aq --filter "$ours" | wc -l)"
+            echo "тома $volumes, сети $networks, контейнеры $containers"
+          }
+          listed() {
+            docker volume ls --filter "$ours" --format '   том {{.Name}} {{json .Labels}}'
+            docker network ls --filter "$ours" --format '   сеть {{.Name}}'
+            docker ps -a --filter "$ours" --format '   контейнер {{.Names}} {{.State}}'
+          }
+          had=0
+          if docker image inspect "$image" > /dev/null 2>&1; then had=1; fi
+          cleanup() {
+            code=0
+            compose down -v --remove-orphans || code=$?
+            echo "== уборка: down -v — код $code; проекта осталось: $(counts)"
+            if [ "$had" = 0 ]; then
+              docker image rm "$image" > /dev/null && echo "== уборка: образ снят"
+            fi
+          }
+          trap cleanup EXIT
+          server="$(docker version --format '{{.Server.Version}}')"
+          echo "== $(date -u +%H:%M:%SZ) docker $server, compose $(docker compose version --short)"
+          echo "== образ был: $had; до run: $(counts)"
+          for service in solo app; do
+            code=0
+            compose run --rm -T --no-deps "$service" || code=$?
+            echo "== $(date -u +%H:%M:%SZ) run --rm -T --no-deps $service: код $code; $(counts)"
+            listed
+          done
       - name: Оракул стека (A60–A67, A69, A73, A77–A84, A86–A89)
         run: python3 scripts/stack_oracle.py
       # Живые env-init, put-secret и last (A182, A183) и отказы up (A187, только на запросе —
