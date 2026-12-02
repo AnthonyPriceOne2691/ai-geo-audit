@@ -11,23 +11,27 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Iterable, Mapping
-from typing import Final, override
+from typing import Final, cast, override
 
 import httpcore
 import httpx
 
 from ai_geo_audit import config
 from ai_geo_audit.net import addresses
+from ai_geo_audit.net.body import (
+    INFLATE_STEP,
+    CappedStream,
+    answer_headers,
+    bounded_accept,
+    deadline_error,
+    decoder_for,
+)
 
 #: «Не открылась» для обхода: отказ защиты, сбой сети и срок — `httpx.HTTPError`; адрес, который
 #: не разбирает сам httpx, падает до транспорта — `httpx.InvalidURL`.
 NOT_OPENED: Final = (httpx.HTTPError, httpx.InvalidURL)
 #: Аргументы фабрики, которые защиту не трогают.
 ALLOWED: Final = "verify, headers, default_encoding, follow_redirects"
-
-
-class ResponseDeadlineError(httpx.TimeoutException):
-    """Ответ дольше предела целиком — оборван, соединение закрыто."""
 
 
 class _PublicPeerOnly(httpcore.AnyIOBackend):
@@ -69,8 +73,9 @@ def _public_only_transport(verify: bool) -> httpx.AsyncBaseTransport:
 
 class GuardedTransport(httpx.AsyncBaseTransport):
     """Транспорт защиты: каждый запрос, включая шаг перенаправления, — проверка адреса в потоке
-    (пока система ищет имя одного сайта, остальные запросы процесса не стоят); проверка и ответ
-    внутреннего транспорта — не дольше `deadline` секунд."""
+    (пока система ищет имя одного сайта, остальные запросы процесса не стоят); один срок по часам
+    цикла — `deadline` секунд — на проверку, соединение, заголовки и каждый кусок тела; тело — под
+    потолком `max_response_bytes` распакованных байт."""
 
     def __init__(
         self,
@@ -78,23 +83,46 @@ class GuardedTransport(httpx.AsyncBaseTransport):
         *,
         verify: bool = True,
         deadline: float | None = None,
+        max_response_bytes: int | None = None,
     ) -> None:
         self._inner = inner or _public_only_transport(verify)
-        self.deadline = config.crawl.deadline_seconds if deadline is None else deadline
+        settings = config.crawl
+        self.deadline = settings.deadline_seconds if deadline is None else deadline
+        self.max_response_bytes = (
+            settings.max_response_bytes if max_response_bytes is None else max_response_bytes
+        )
 
     @override
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        deadline_at = asyncio.get_running_loop().time() + self.deadline
+        request.headers["Accept-Encoding"] = bounded_accept(request.headers.get("Accept-Encoding"))
         try:
-            async with asyncio.timeout(self.deadline) as limit:
+            async with asyncio.timeout_at(deadline_at) as limit:
                 await asyncio.to_thread(addresses.check_url, request.url)
-                return await self._inner.handle_async_request(request)
+                response = await self._inner.handle_async_request(request)
         except TimeoutError:
             if not limit.expired():
                 raise
-            shown = f"{self.deadline:g}".replace(".", ",")
-            raise ResponseDeadlineError(
-                f"ответ дольше {shown} с — оборван", request=request
-            ) from None
+            raise deadline_error(self.deadline, request) from None
+        # Шаг не больше потолка и не ноль: для zlib `max_length=0` — «без предела».
+        step = max(1, min(INFLATE_STEP, self.max_response_bytes))
+        decoder = decoder_for(response, request.url, step)
+        stream = CappedStream(
+            cast(httpx.AsyncByteStream, response.stream),
+            limit=self.max_response_bytes,
+            decoder=decoder,
+            deadline=(self.deadline, deadline_at),
+            request=request,
+        )
+        answer = httpx.Response(
+            status_code=response.status_code,
+            headers=answer_headers(response, decoded=decoder is not None),
+            stream=stream,
+            extensions=response.extensions,
+            request=request,
+        )
+        stream.marks = answer.extensions
+        return answer
 
     @override
     async def aclose(self) -> None:

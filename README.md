@@ -302,6 +302,34 @@ React с Vite и Mantine, pytest, docker compose.
   docker compose exec -T redis sh -c 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli ping'
   ```
 
+## Защита исходящих запросов
+
+- Запрос сервиса к сайту — только клиентом `net.transport.guarded_client()`: `httpx.AsyncClient`
+  с транспортом защиты, пределами и потолком из настроек обхода; `trust_env` выключен, сертификат
+  проверяется. Аргументы — `verify`, `headers`, `default_encoding`, `follow_redirects`; иной
+  (`transport`, `mounts`, `proxy`…) — `TypeError` до создания клиента: защиту аргументом не снять.
+- Каждый запрос и каждый шаг перенаправления проверяется до соединения (`net.addresses.check_url`):
+  схема — `http` или `https`; служебные имена (`metadata`, `metadata.goog`) и зоны (`localhost`,
+  `internal`, `local`, `home.arpa` — имя и всё под ним) — отказ до распознавания; внутренний адрес
+  вместо имени — отказ; имя распознаётся, и хоть один внутренний адрес ответа — отказ. Открытое
+  соединение проверяется ещё раз, по адресу сокета: подмена DNS после проверки внутрь не уводит.
+- Тело — не больше `CRAWL_MAX_RESPONSE_BYTES` распакованных байт: лишнее не читается и не
+  распаковывается, у обрезанного ответа `response.extensions["guard_truncated"]` — сколько байт
+  отдано. gzip и deflate распаковывает транспорт шагами не длиннее 64 КБ и у сайта просит только
+  их; иное сжатие с непустым телом — отказ. charset, которым текст не читается, убран из
+  `Content-Type`.
+- Отказы — наследники ошибок httpx. В `net.addresses`: `UnsafeUrlError` (`httpx.RequestError`) —
+  схема, служебное имя, внутренний адрес; `NameNotResolvedError` (`httpx.ConnectError`) — имя не
+  распознано, запрос не ушёл. В `net.body`: `ResponseDeadlineError` (`httpx.TimeoutException`) —
+  ответ дольше `CRAWL_DEADLINE_SECONDS`, соединение закрыто; `UnboundedEncodingError`
+  (`httpx.DecodingError`) — сжатие, которое с пределом не распаковать. «Страница не открыта» —
+  `except NOT_OPENED` (`net.transport`: `httpx.HTTPError` и `httpx.InvalidURL` — адрес, который не
+  разбирает сам httpx, падает до транспорта).
+- Настройки — блок обхода в `.env.example`: `CRAWL_MAX_RESPONSE_BYTES` (10 МБ),
+  `CRAWL_TIMEOUT_SECONDS` (15 с — одна операция: соединение, чтение, запись),
+  `CRAWL_DEADLINE_SECONDS` (30 с — ответ целиком: проверка, соединение, заголовки и тело одного
+  шага), `CRAWL_MAX_REDIRECTS` (10); негодное значение — отказ словами с именем переменной.
+
 ## Фронт
 
 - Node 24 (`frontend/.nvmrc`); пакеты — `cd frontend && npm ci`: только по lock, скрипты

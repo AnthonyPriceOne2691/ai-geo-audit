@@ -125,12 +125,21 @@ class CrawlSettings(Settings):
     (`net`); домен заведён заранее, чтобы регистрация в пакете `config` не входила в дифф поставок
     Части 4. Дробь в отказе — с запятой, как в текстах спеки."""
 
+    #: Потолок ответа по распакованным байтам: больше — обрезка с отметкой `guard_truncated`.
+    max_response_bytes: int = Field(10_485_760, validation_alias="CRAWL_MAX_RESPONSE_BYTES")
     #: Предел одной операции httpx: соединение, чтение, запись, пул.
     timeout_seconds: float = Field(15, validation_alias="CRAWL_TIMEOUT_SECONDS")
     #: Предел ответа целиком: проверка, соединение, заголовки и тело одного шага.
     deadline_seconds: float = Field(30, validation_alias="CRAWL_DEADLINE_SECONDS")
     #: Перенаправлений в цепочке одного адреса.
     max_redirects: int = Field(10, validation_alias="CRAWL_MAX_REDIRECTS")
+
+    @field_validator("max_response_bytes")
+    @classmethod
+    def _cap_in_bounds(cls, value: int) -> int:
+        if not 65_536 <= value <= 104_857_600:
+            raise ValueError(f"от 65536 до 104857600 байт, а не {value}")
+        return value
 
     @field_validator("timeout_seconds")
     @classmethod
