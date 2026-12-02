@@ -91,11 +91,15 @@ describe('нажатие', () => {
     expect(own.filter((head) => head.includes(':active'))).toEqual([`.root${LIVE}:active`]);
   });
 
-  it('F42: отпускание — пружиной за 420 мс; пружина — только у отпускания', () => {
+  // Без своей кривой нажатие берёт кривую перехода корня — пружину, и вдавливание проскакивает
+  // 0,96 (проба 2026-12-02). Правило нажатия ставит общую кривую вместе со своими 70 мс.
+  it('F42, F50: отпускание — пружиной за 420 мс, нажатие — общей кривой; пружина — только у отпускания', () => {
     const moves = flat(rule('.root')['transition']).split(', ');
     expect(moves.at(-1)).toBe('transform var(--audit-motion-release) var(--audit-motion-spring)');
     const springs = own.filter((head) => JSON.stringify(rule(head)).includes('motion-spring'));
     expect(springs).toEqual(['.root']);
+    const press = rule(`.root${LIVE}:active`);
+    expect(flat(press['transition-timing-function'])).toBe('var(--audit-motion-ease)');
     expect(tokens['--audit-motion-release']).toBe('420ms');
   });
 
