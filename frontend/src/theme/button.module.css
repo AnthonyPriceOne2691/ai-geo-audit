@@ -100,12 +100,14 @@
   }
 }
 
-/* Нажатие — вдавливание за 70 мс; отпускание — пружиной за 420 мс правилом корня (F42). */
+/* Нажатие — вдавливание за 70 мс общей кривой; отпускание — пружиной за 420 мс правилом корня
+   (F42, F50). Без своей кривой нажатие брало бы пружину корня и проскакивало 0,96. */
 .root:not(:disabled, [data-disabled], [data-loading]):active {
   transform: scale(var(--audit-press-scale));
   transition-duration:
     var(--audit-motion-base), var(--audit-motion-base), var(--audit-motion-base),
     var(--audit-motion-base), var(--audit-motion-press);
+  transition-timing-function: var(--audit-motion-ease);
 }
 
 /* Волна от точки нажатия — её ставит ripple.ts: цвета подписи, под подписью (F43). */
