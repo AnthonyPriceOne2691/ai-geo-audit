@@ -1386,14 +1386,8 @@ def base_images(ctx: Context, config: Mapping[str, Any]) -> str:
     return ", ".join(states)
 
 
-#: Разовые контейнеры `up` — имя с приставкой проекта и свой предел; упёрся — `docker rm -f`.
-ONE_OFF, START_TIMEOUT = f"{PROJECT}-up-", 180.0
-#: Разовый старт — третьим файлом поверх двух наших, только у этой команды: `depends_on` migrate и
-#: api сброшен (`!reset`). Без сброса `compose run --no-deps` заводит том базы — зависимость
-#: сервиса (проба Г, CI 46899919472), и проверка копии видит «том есть, контейнера нет»; со
-#: сбросом томов нет (проба Д, CI 46904191776). Боевому подъёму нужен порядок `depends_on` — у
-#: него два файла; том базы `up` не снимает ни при каком условии (решение ведущей 2026-12-02).
-ONE_OFF_FILE = "deploy/one-off-start.yml"
+#: Разовые `up`: приставка имени, предел (упёрся — `docker rm -f`), файл сброса `depends_on`.
+ONE_OFF, START_TIMEOUT, ONE_OFF_FILE = f"{PROJECT}-up-", 180.0, "deploy/one-off-start.yml"
 RULES_MODULE = ("-m", "ai_geo_audit.ops.stack_rules", "--prod")
 
 
@@ -1470,15 +1464,13 @@ def start_refusal(service: str, done: Result) -> str:
 def first_start(ctx: Context, refs: Sequence[str]) -> str:
     """Разовый старт migrate и api с новыми образами и файлом сервера (A187, строка 5): разбор
     конфига процесса без старта разовым контейнером compose; образы — окружением процесса compose,
-    файл сервера не тронут; годность — по stdout (L184). Третий файл — сброс `depends_on`: том
-    базы разовый старт не заводит (`ONE_OFF_FILE`)."""
-    env = images_env(refs)
-    head = (*compose_head(ctx), "--file", str(ctx.paths.service / ONE_OFF_FILE))
+    файл сервера не тронут; годность — по stdout (L184); третий файл — сброс `depends_on`."""
+    env, extra = images_env(refs), ("--file", str(ctx.paths.service / ONE_OFF_FILE))
     said = []
     for service in ("migrate", "api"):
         name = ONE_OFF + service
         run = ("run", "--rm", "-T", "--no-deps", "--name", name, service, *CONFIG_CHECK, service)
-        done = one_off(ctx, name, (*head, *run), env=env)
+        done = one_off(ctx, name, (*compose_head(ctx), *extra, *run), env=env)
         good = GOOD_CONFIG.fullmatch(done.out.strip())
         if done.code or not good or good[1] != service:
             raise RefusedError(f"разовый старт {service}: {start_refusal(service, done)}")
