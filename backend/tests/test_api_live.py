@@ -87,12 +87,19 @@ async def stop(process: asyncio.subprocess.Process) -> None:
         await process.wait()
 
 
+#: Только клиентские соединения: воркер автоочистки базы копии стоит в `pg_stat_activity` с её
+#: `datname` и пустым именем — под нагрузкой тест застал его сразу после выхода сервера (проба
+#: 2026-12-02: `autovacuum worker`, имя пустое; с `client backend` — ноль строк).
+LEFT = (
+    "SELECT application_name FROM pg_stat_activity"
+    " WHERE datname = $1 AND backend_type = 'client backend'"
+)
+
+
 async def connections_left() -> list[str]:
     server = await asyncpg.connect(dbtools._raw(dbtools.server_url()))
     try:
-        rows = await server.fetch(
-            "SELECT application_name FROM pg_stat_activity WHERE datname = $1", dbtools.own_name()
-        )
+        rows = await server.fetch(LEFT, dbtools.own_name())
     finally:
         await server.close()
     return [str(row["application_name"]) for row in rows]
