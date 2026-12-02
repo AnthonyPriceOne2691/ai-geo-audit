@@ -265,19 +265,21 @@ def test_a183_live_helper_leaks_names_values_of_the_server_file(
 ) -> None:
     """A183, как у A172 (6в-2б, срез 3): `leaks` ищет значения файла сервера от шести знаков в
     тексте со входа, в истории и в журналах хода `.deploy/` — печатает только имена или «0»;
-    короткое значение и строка-заметка мимо; файла сервера нет — отказ."""
+    значение ровно в шесть знаков — ищется, короткое и строка-заметка мимо; файла сервера нет —
+    отказ."""
     assert helper.main(["leaks"]) == 2
     assert "leaks: FileNotFoundError" in capsys.readouterr().err
     (helper.SERVICE / ".deploy").mkdir(parents=True)
     values = {"ALPHA": "value-alpha", "BETA_URL": "value-beta-x", "GAMMA": "value-gamma"}
+    values |= {"SIX": "sixsix"}
     lines = [f"{k}={v}" for k, v in values.items()] + ["WEB_PORT=18100", "# заметка=value-delta"]
     (helper.SERVICE / ".env").write_text("".join(f"{row}\n" for row in lines), encoding="utf-8")
     helper.BACKUPS.mkdir()
     (helper.BACKUPS / "history.jsonl").write_text('{"why":"value-beta-x"}\n', encoding="utf-8")
     (helper.SERVICE / ".deploy" / "1-up.log").write_text("value-gamma 18100\n", encoding="utf-8")
-    monkeypatch.setattr(sys, "stdin", io.StringIO("вывод up: value-alpha, value-delta\n"))
+    monkeypatch.setattr(sys, "stdin", io.StringIO("вывод up: value-alpha, sixsix, value-delta\n"))
     assert helper.main(["leaks"]) == 0
-    assert capsys.readouterr().out == "ALPHA, BETA_URL, GAMMA\n"
+    assert capsys.readouterr().out == "ALPHA, BETA_URL, GAMMA, SIX\n"
     (helper.SERVICE / ".deploy" / "1-up.log").write_text("18100\n", encoding="utf-8")
     (helper.BACKUPS / "history.jsonl").write_text("{}\n", encoding="utf-8")
     monkeypatch.setattr(sys, "stdin", io.StringIO("вывод up без значений\n"))
@@ -289,17 +291,21 @@ def test_a183_live_helper_mask_hides_values_in_a_line_to_print(
     helper: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """A183 (6в-2б, срез 3, разбор третьей 2026-12-02): `mask` — текст со входа, значения файла
-    сервера от шести знаков — «<значение>»; короткое значение и заметка — как были; так шаг
-    печатает строку отказа `up`. Файла сервера нет — отказ, текста нет."""
+    сервера от шести знаков — «<значение>», длинные первыми: значение внутри другого (пароль в
+    адресе) не оставляет хвостов длинного; ровно шесть знаков — под маской, короткое значение и
+    заметка — как были; так шаг печатает строку отказа `up`. Файла сервера нет — отказ, текста
+    нет (приёмка третьей к `d59a1f1`)."""
     assert helper.main(["mask"]) == 2
     assert "mask: FileNotFoundError" in capsys.readouterr().err
     helper.SERVICE.mkdir()
-    rows = ["ALPHA=value-alpha", "WEB_PORT=18100", "# заметка=value-delta"]
+    rows = ["ALPHA=value-alpha", "OUTER=zz-value-alpha-zz", "SIX=sixsix", "WEB_PORT=18100"]
+    rows.append("# заметка=value-delta")
     (helper.SERVICE / ".env").write_text("".join(f"{row}\n" for row in rows), encoding="utf-8")
-    said = "итог: отказ — value-alpha, 18100, value-delta\n"
+    said = "итог: отказ — value-alpha, zz-value-alpha-zz, sixsix, 18100, value-delta\n"
     monkeypatch.setattr(sys, "stdin", io.StringIO(said))
     assert helper.main(["mask"]) == 0
-    assert capsys.readouterr().out == "итог: отказ — <значение>, 18100, value-delta\n"
+    shown = "итог: отказ — <значение>, <значение>, <значение>, 18100, value-delta\n"
+    assert capsys.readouterr().out == shown
 
 
 def real_check(tmp_path: Path, port: int, subnet: str, **change: Any) -> tuple[int, str]:
