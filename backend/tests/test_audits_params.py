@@ -162,6 +162,7 @@ def test_a346_pair_outside_the_list_is_refused() -> None:
         (params(country="U\u0410"), COUNTRY),
         (params(country=None), COUNTRY),
         (without("country"), COUNTRY),
+        (params(language=None, country=None), LANGUAGE),  # язык раньше страны (порча второй Q07)
         (params(mode="fast"), MODE),
         (without("mode"), MODE),
         (params(mode=None), MODE),

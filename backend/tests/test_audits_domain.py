@@ -88,22 +88,49 @@ def test_a341_domain_to_canon_view_and_notes(
     assert normalize_domain(display(domain.canon)).canon == canon
 
 
+@pytest.mark.parametrize("raw", ["example.com/a", "example.com?q=1", "example.com#top"])
+def test_a341_path_query_or_fragment_alone_gives_the_note(raw: str) -> None:
+    """A341, сверх строк примера (живые мутанты mutmut у `rest`): путь, запрос или фрагмент по
+    отдельности — та же пометка; строки плана давали их только вместе."""
+    assert normalize_domain(raw).notes == (PATH,)
+
+
 def test_a341_ace_with_a_deviation_keeps_the_ace_view() -> None:
     """A341: раскрытые метки — `stra\u00dfe` и деванагари с U+200D после вирамы: вид — ACE."""
     assert address.unfold("xn--strae-oqa") == "stra\u00dfe"
     assert address.unfold("xn--11b2ezcw70k") == "\u0915\u094d\u200d\u0937"
 
 
+def test_a341_ace_whose_unicode_form_maps_to_another_ace_keeps_the_ace() -> None:
+    """A341, сверх строк примера (порча второй D25): `xn--cher-zra77610b` раскрывается в
+    `\uff42\u00fccher` без отклонения и класса, но `nameprep` сводит U+FF42 к `b` и даёт другой
+    ACE — домен принят, канон и вид — ACE, как дан."""
+    raw = "xn--cher-zra77610b.example"
+    assert address.unfold("xn--cher-zra77610b") == "\uff42\u00fccher"
+    assert address.to_ascii("\uff42\u00fccher") == "xn--bcher-kva"
+    assert (normalize_domain(raw), display(raw)) == ((raw, raw, ()), raw)
+
+
+#: Батут порч: mutmut 3.8.1 вписывает эту строку в модуль под раскладкой `mutants/` — она не импорт
+#: поставки (CI 46902411213: «Left contains one more item» — чистый прогон mutmut падал до порч).
+TRAMPOLINE = "mutmut.mutation.trampoline"
+
+
 def test_a341_modules_import_only_the_standard_library() -> None:
     """A341, строка импортов: модули поставки берут только стандартную библиотеку и модули
-    `audits` этой поставки."""
+    `audits` этой поставки. Под `mutants/` строка батута mutmut не в счёт, иной импорт — в счёт."""
     found = set()
     for name in ("domain", "address", "params"):
-        tree = ast.parse(Path(address.__file__).with_name(f"{name}.py").read_text("utf-8"))
-        for node in ast.walk(tree):
+        path = Path(address.__file__).with_name(f"{name}.py")
+        generated = "mutants" in path.parts
+        for node in ast.walk(ast.parse(path.read_text("utf-8"))):
             if isinstance(node, ast.Import):
                 found |= {alias.name for alias in node.names}
-            elif isinstance(node, ast.ImportFrom) and node.module:
+            elif (
+                isinstance(node, ast.ImportFrom)
+                and node.module
+                and not (generated and node.module == TRAMPOLINE)
+            ):
                 found.add(node.module)
     assert sorted(n for n in found if n.split(".")[0] not in sys.stdlib_module_names) == [
         "ai_geo_audit.audits",
@@ -229,6 +256,32 @@ def test_a342_credentials_in_any_form_are_refused_without_the_password(raw: str)
 def test_a342_neighbours_of_the_refusals_pass(raw: str, canon: str) -> None:
     """A342: соседние годные (L53) — метки 63, домен 253 байта, порт 80, иврит без латиницы."""
     assert normalize_domain(raw).canon == canon
+
+
+def test_a342_zone_number_is_judged_by_the_last_label() -> None:
+    """A342, сверх строк примера (живые мутанты mutmut `labels[+1]`, `labels[-2]`): зона — последняя
+    метка — `blog.example.123` и `example.0x1f` — отказ; число в первой метке — годно."""
+    zone = "зона домена — не из одних цифр — укажите домен"
+    assert (refusal("blog.example.123"), refusal("example.0x1f")) == (zone, zone)
+    assert normalize_domain("123.example").canon == "123.example"
+
+
+def test_a342_input_of_2048_passes_and_of_2049_is_refused() -> None:
+    """A342, граница ввода с обеих сторон (порча второй D30): 2048 знаков — домен в пробелах —
+    годен (длина — у ввода до обрезки), на знак длиннее — отказ."""
+    raw = " " * 2037 + "example.com"
+    assert (len(raw), normalize_domain(raw).canon) == (2048, "example.com")
+    assert refusal(" " + raw) == "адрес длиннее 2048 знаков — укажите домен"
+
+
+@pytest.mark.parametrize("point", [0x3164, 0xFFA0])
+def test_a342_ace_with_a_hangul_filler_is_refused(point: int) -> None:
+    """A342, сверх строки примера (порча verify d11): раскрытая метка `xn--` несёт сам филлер
+    хангыля (U+3164, U+FFA0) — тот же отказ, что у Unicode-вида; у Unicode-вида NFKC сводит их к
+    U+1160, и без этого случая порча «филлер убран из класса» выживает."""
+    label = "exa" + chr(point) + "mple"
+    ace = "xn--" + label.encode("punycode").decode("ascii")
+    assert (address.unfold(ace), refusal(ace + ".example")) == (label, WITHOUT)
 
 
 def invisible_class() -> list[str]:
