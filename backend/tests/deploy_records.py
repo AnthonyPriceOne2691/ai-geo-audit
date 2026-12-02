@@ -481,6 +481,30 @@ RUN_MIGRATE_FAILED = RUN_NOISE + (
     'authentication failed for user "audit_migrate"\n'
     "(Background on this error at: https://sqlalche.me/e/21/dbapi)\n\n"
 )
+#: Отказ `run` на ревизии, которой нет в образе (живой сбой 6в-2б; решение ведущей 2026-11-30, (а)):
+#: проба Б — временный шаг джобы `stack`, CI 46852584626 на `564fa91`, 2026-12-02T09:36:31Z (docker
+#: 28.0.4, compose v2.38.2), свой проект `c2b-probe` на наложении, ревизия `ffffffffffff`
+#: суперпользователем через сокет db. Код 255 за 1,9 с; stdout — одна строка `FAILED: …`; stderr —
+#: compose, две строки INFO и строка ERROR alembic журналом JSON, пустая строка; имя проекта —
+#: наше. Код 255 — и на машине исполнителя (проба A, 09:21:36Z, compose v5.7.1); контейнера по
+#: имени после выхода нет — снят `--rm`.
+RUN_MIGRATE_UNKNOWN_OUT = "FAILED: Can't locate revision identified by 'ffffffffffff'\n"
+RUN_MIGRATE_UNKNOWN = (
+    " Container ai-geo-audit-db-1  Running\n"
+    + alembic(*PASS)
+    + json.dumps(
+        {
+            "ts": "2026-12-02T09:36:31.563+0000",
+            "level": "ERROR",
+            "logger": "alembic.util.messaging",
+            "message": "Can't locate revision identified by 'ffffffffffff'",
+            "request_id": "",
+            "audit_id": "",
+        },
+        ensure_ascii=False,
+    )
+    + "\n\n"
+)
 #: Подъём `up -d --no-build --wait` (срез 3): второй `up` того же — Id прежние, migrate — пустой
 #: проход (П3, 14:35:04Z, compose 5.7.1, 22 строки; так же у раннера, «up 2», прогон 46440029653);
 #: упавший migrate внутри `up` — код 1 (П5-е, 14:35:55Z).
