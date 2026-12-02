@@ -118,3 +118,9 @@ class ApiSettings(Settings):
     def trusted_proxies(self) -> list[str]:
         """Адреса и сети прокси списком — так их ждёт uvicorn."""
         return [part.strip() for part in self.trusted_proxies_text.split(",")]
+
+
+class CrawlSettings(Settings):
+    """Обход: пределы исходящего запроса. Поля приходят со своим потребителем — первые с Ч4.1а
+    (`net`); домен заведён заранее, чтобы регистрация в пакете `config` не входила в дифф поставок
+    Части 4."""
