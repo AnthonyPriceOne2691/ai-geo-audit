@@ -202,9 +202,13 @@ def test_a373_scenario_over_its_limit_is_red_and_its_group_is_gone(tmp_path: Pat
 
 
 TERM_DEFAULT = "import time; open({ready!r}, 'w').close(); time.sleep(60)"
+#: Выход кодом 0 на `SIGTERM` — без обработчика Python: сигнал заблокирован до `ready` и ждётся
+#: `sigwait`, выход — `os._exit(0)`. Обработчик с `sys.exit(0)` под покрытием подпроцессов (CI)
+#: терял `SystemExit`, сработав внутри трассировщика (`concurrency` greenlet), или ждал конца
+#: `time.sleep`, придя перед самым сном: ребёнок не выходил, тест ловил `killpg` (проба 2026-12-02).
 TERM_EXITS = (
-    "import signal, sys, time; signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); "
-    "open({ready!r}, 'w').close(); time.sleep(60)"
+    "import os, signal; signal.pthread_sigmask(signal.SIG_BLOCK, {{signal.SIGTERM}}); "
+    "open({ready!r}, 'w').close(); signal.sigwait({{signal.SIGTERM}}); os._exit(0)"
 )
 TERM_IGNORED = (
     "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
@@ -740,16 +744,15 @@ raise SystemExit(smoke_run.smoke(run, only, {{}}, Path({package!r})))
 """
 
 #: Подставной сервер: готов — файл `ready`; на `SIGTERM` — файл `term` и выход через 1 с: второй
-#: сигнал тест шлёт, пока уборка ждёт сервер.
+#: сигнал тест шлёт, пока уборка ждёт сервер. `SIGTERM` — `sigwait`, как у `TERM_EXITS`.
 LINGERING = """
-import signal, sys, time
-def term(*_):
-    open({term!r}, "w").close()
-    time.sleep(1)
-    sys.exit(0)
-signal.signal(signal.SIGTERM, term)
+import os, signal, time
+signal.pthread_sigmask(signal.SIG_BLOCK, {{signal.SIGTERM}})
 open({ready!r}, "w").close()
-time.sleep(60)
+signal.sigwait({{signal.SIGTERM}})
+open({term!r}, "w").close()
+time.sleep(1)
+os._exit(0)
 """
 
 
