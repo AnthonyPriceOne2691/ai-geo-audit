@@ -1,13 +1,16 @@
 """Клиент фабрики (A427 — клиент, A431, A432, A437): сбой распознавания — отказ без соединения,
 следующий запрос того же клиента проходит; настройки обхода с границами с обеих сторон и клиент
 при умолчаниях; набор ловушек тремя путями — внутрь ни одного соединения; белый список аргументов
-фабрики. Тексты — строками спеки, целиком."""
+фабрики, `verify` доходит до TLS; окружение — ни прокси, ни корни сертификатов — не читают ни
+клиент, ни транспорт. Тексты — строками спеки, целиком."""
 
 from __future__ import annotations
 
 import ssl
 from collections.abc import Callable
+from pathlib import Path
 
+import certifi
 import httpx
 import pytest
 from net_fakes import Answer, FakeDns, InnerService, Router, Site, install_dns
@@ -232,6 +235,43 @@ async def test_a437_proxy_in_the_environment_is_not_taken(
         assert (await client.get("https://site.example/")).status_code == 200
         assert (client._mounts, client.trust_env) == ({}, False)
     assert [str(request.url) for request in site.requests] == ["https://site.example/"]
+
+
+def tls_context(client: httpx.AsyncClient) -> ssl.SSLContext:
+    """SSL-контекст внутреннего транспорта у клиента фабрики."""
+    guard = client._transport
+    assert isinstance(guard, GuardedTransport)
+    return guard._inner._pool._ssl_context  # type: ignore[attr-defined, no-any-return]
+
+
+def roots(context: ssl.SSLContext) -> frozenset[bytes]:
+    """Корни проверки сертификата у контекста — сертификаты байтами DER."""
+    return frozenset(context.get_ca_certs(binary_form=True))
+
+
+@pytest.mark.parametrize("variable", ["SSL_CERT_FILE", "SSL_CERT_DIR"])
+async def test_a437_certificate_roots_are_not_taken_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, variable: str
+) -> None:
+    """A437: в окружении `SSL_CERT_FILE` — файла нет, или `SSL_CERT_DIR` — пустая папка: клиент
+    создаётся, корни проверки сертификата — certifi; у транспорта httpx свой `trust_env`, и
+    окружение не читает и он (проба 12)."""
+    for name in ("SSL_CERT_FILE", "SSL_CERT_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    place = tmp_path / "ca.pem" if variable == "SSL_CERT_FILE" else tmp_path
+    monkeypatch.setenv(variable, str(place))
+    certifi_roots = roots(ssl.create_default_context(cafile=certifi.where()))
+    async with guarded_client() as client:
+        assert roots(tls_context(client)) == certifi_roots
+
+
+async def test_a437_verify_reaches_the_tls_context() -> None:
+    """A437: `verify=False` — у SSL-контекста транспорта `CERT_NONE` без проверки имени; по
+    умолчанию — `CERT_REQUIRED` с проверкой имени."""
+    async with guarded_client(verify=False) as loose, guarded_client() as strict:
+        unchecked, checked = tls_context(loose), tls_context(strict)
+    assert (unchecked.verify_mode, unchecked.check_hostname) == (ssl.CERT_NONE, False)
+    assert (checked.verify_mode, checked.check_hostname) == (ssl.CERT_REQUIRED, True)
 
 
 async def test_a437_allowed_arguments_pass(dns: FakeDns, site: Site) -> None:
