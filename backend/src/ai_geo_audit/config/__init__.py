@@ -11,6 +11,7 @@ from ai_geo_audit.config.domains import (
     AlertSettings,
     ApiSettings,
     AppSettings,
+    CrawlSettings,
     KeySettings,
     LogSettings,
     StorageSettings,
@@ -23,6 +24,7 @@ keys = KeySettings()
 logs = LogSettings()
 api = ApiSettings()
 alerts = AlertSettings()
+crawl = CrawlSettings()
 
 DOMAINS: tuple[type[Settings], ...] = (
     AppSettings,
@@ -32,6 +34,7 @@ DOMAINS: tuple[type[Settings], ...] = (
     LogSettings,
     ApiSettings,
     AlertSettings,
+    CrawlSettings,
 )
 
 
@@ -46,6 +49,7 @@ __all__ = [
     "AlertSettings",
     "ApiSettings",
     "AppSettings",
+    "CrawlSettings",
     "KeySettings",
     "LogSettings",
     "Settings",
@@ -54,6 +58,7 @@ __all__ = [
     "alerts",
     "api",
     "app",
+    "crawl",
     "env_names",
     "keys",
     "logs",

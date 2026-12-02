@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { Button } from '@mantine/core';
 import { cleanup, render, screen, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it } from 'vitest';
 
@@ -12,6 +13,7 @@ import { StubPage } from './StubPage';
 import { reply, sample } from './test/contract';
 import { renderWithProviders } from './test/render';
 import { answer } from './test/server';
+import buttonClasses from './theme/button.module.css';
 import { cssVar } from './theme/tokens';
 import { words } from './words';
 
@@ -108,5 +110,39 @@ describe('образцы вида', () => {
     const cells = [...table.getAllByRole('columnheader'), ...table.getAllByRole('cell')];
     expect(cells.map((cell) => cell.style.textAlign)).toEqual(Array(12).fill('center'));
     expect(document.body.textContent).not.toMatch(/скоро/i);
+  });
+});
+
+describe('образцы кнопок', () => {
+  it('F46: на заглушке — кнопки трёх видов, «Спросить ещё раз» — обычная из темы', async () => {
+    renderWithProviders(<StubPage />);
+    const { buttons } = words.samples;
+    const names = [buttons.primary, buttons.plain, buttons.link, words.connection.retry];
+    const found = await Promise.all(names.map((name) => screen.findByRole('button', { name })));
+    expect(found.map((button) => button.getAttribute('data-variant'))).toEqual([
+      'filled',
+      'default',
+      'link',
+      'default',
+    ]);
+  });
+
+  it('F43: волну ставят провайдеры приложения — нажатие на кнопку темы даёт волну, снятие — нет', () => {
+    const { unmount } = renderWithProviders(<Button>Волна</Button>);
+    const button = screen.getByRole('button', { name: 'Волна' });
+    button.getBoundingClientRect = () => new DOMRect(0, 0, 100, 40);
+    const press = () =>
+      button.dispatchEvent(
+        new MouseEvent('pointerdown', { bubbles: true, clientX: 50, clientY: 20 }),
+      );
+    const waves = () => button.querySelectorAll(`.${buttonClasses.ripple ?? 'нет класса ripple'}`);
+    press();
+    expect(waves()).toHaveLength(1);
+    // Провайдеры сняты — слушателя на документе нет, кнопка в документе остаётся.
+    unmount();
+    document.body.append(button);
+    press();
+    expect(waves()).toHaveLength(1);
+    button.remove();
   });
 });
