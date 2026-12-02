@@ -148,13 +148,15 @@ def test_a420_first_deploy_makes_the_backups_root_700_and_copy_null(ctx: Any) ->
 
 
 def test_a420_prior_lines_kept_byte_for_byte(ctx: Any) -> None:
-    """A420: прежние строки — побайтно, новая — в конце."""
-    before = seed(ctx, deployed(), refused())
+    """A420: прежние строки — побайтно, новая — в конце; строки всех трёх исходов скрипт читает
+    обратно своим разбором — и «обрыв» (находка третьей 2026-12-02)."""
+    broke = {**refused(outcome="обрыв"), "why": "обрыв"}
+    before = seed(ctx, deployed(), refused(), broke)
     code, _log = up(ctx, *GOOD)
     assert code == 0
     after = history(ctx).read_bytes()
     assert after.startswith(before)
-    assert [row["outcome"] for row in lines(ctx)] == ["выкат", "отказ", "выкат"]
+    assert [row["outcome"] for row in lines(ctx)] == ["выкат", "отказ", "обрыв", "выкат"]
 
 
 @pytest.mark.parametrize(("error", "kind"), WRITE_FAILURES)
@@ -221,6 +223,27 @@ def test_a421_interrupt_after_changes_writes_the_break_line(ctx: Any) -> None:
     rows_after = lines(ctx)
     assert [row["outcome"] for row in rows_after] == ["выкат", "обрыв"]
     assert rows_after[-1]["done"] == DONE and rows_after[-1]["why"] == "обрыв"
+
+
+@pytest.mark.parametrize(("error", "kind"), WRITE_FAILURES)
+def test_a421_break_line_not_written_is_said_with_the_break(
+    ctx: Any, monkeypatch: pytest.MonkeyPatch, error: BaseException, kind: str
+) -> None:
+    """A421: строка «обрыв» не записалась — строкой к обрыву «история не записана — <вид
+    ошибки>», обрыв прежний: Ctrl-C наружу, прежний выкат и что сделано (находка третьей
+    2026-12-02)."""
+    before = seed(ctx, deployed())
+    failing_write(monkeypatch, error)
+    ctx.runner.answers["run migrate"] = KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        up(ctx, *GOOD)
+    said = rows(ctx.out.getvalue())
+    assert said[-3:] == [
+        f"история не записана — {kind}",
+        PREVIOUS,
+        f"обрыв после изменений: сделано — {LIST_ROLES}",
+    ]
+    assert history(ctx).read_bytes() == before
 
 
 def test_a421_no_line_before_changes(ctx: Any) -> None:
@@ -297,6 +320,15 @@ def test_a421_refusal_line_not_written_is_said_with_the_refusal(
     assert found[-1] == f"итог: отказ — {WHY}"
 
 
+#: Каталог копии по виду имени — для строки с лишним знаком после него.
+COPY = "20261201T100000000000Z-" + OLD[:12]
+
+
+def unfit(record: dict[str, Any], case: str) -> Any:
+    """Строка истории с полем не того вида — каноническая запись, отказ «поля не того вида»."""
+    return pytest.param(canon(record).encode(), "поля не того вида, строка 1", id=case)
+
+
 #: Испорченная история: что лежит, как назван отказ.
 BROKEN = [
     pytest.param(
@@ -337,6 +369,16 @@ BROKEN = [
     pytest.param(
         canon({**deployed(), "backend": ""}).encode(), "поля не того вида, строка 1", id="no-image"
     ),
+    # Вид каждого поля — своим случаем (находка третьей 2026-12-02): пустой web, образ не строкой,
+    # `why` не строкой, пункт `done` не строкой; лишний знак после SHA, времени и каталога копии —
+    # против порчи «`match` вместо `fullmatch`».
+    unfit({**deployed(), "web": ""}, "no-web"),
+    unfit({**deployed(), "backend": 1}, "image-type"),
+    unfit({**refused(), "why": 1}, "why-type"),
+    unfit({**refused(), "done": ["строки", 1]}, "done-item"),
+    unfit({**deployed(), "sha": OLD + "0"}, "sha-tail"),
+    unfit({**deployed(), "time": "2026-12-01T10:00:00Zx"}, "time-tail"),
+    unfit({**deployed(), "copy": COPY + "x"}, "copy-tail"),
     pytest.param(
         canon(deployed()).encode() + json.dumps(deployed()).encode() + b"\n",
         "не каноническая запись, строка 2",
@@ -383,6 +425,22 @@ def test_a422_history_file_rights_and_owner(ctx: Any, setup: Any, reason: str) -
     setup(ctx)
     code, log = up(ctx, *GOOD)
     assert code == 1
+    assert (
+        rows(log)[-1] == f"итог: отказ — история выкатов не прочитана — {reason}; поправить руками"
+    )
+    assert rows(log)[-3] == UNKNOWN and ctx.runner.calls == []
+
+
+@pytest.mark.parametrize(
+    "mode", [0o640, 0o620, 0o610, 0o604, 0o602, 0o601], ids=lambda mode: f"{mode:o}"
+)
+def test_a422_history_wider_than_600_by_any_one_bit(ctx: Any, mode: int) -> None:
+    """A422: права шире 600 любым одним битом группы или прочих — отказ первым шагом; по биту на
+    случай: каждый ломает одно условие сверки (L225, находка третьей 2026-12-02)."""
+    seed(ctx, deployed(), mode=mode)
+    code, log = up(ctx, *GOOD)
+    assert code == 1
+    reason = "права шире 600 — chmod 600"
     assert (
         rows(log)[-1] == f"итог: отказ — история выкатов не прочитана — {reason}; поправить руками"
     )
