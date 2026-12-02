@@ -16,7 +16,7 @@ import pytest
 from deploy_fakes import server_values, tool, write_env
 from test_deploy_history import PREVIOUS, UNKNOWN, deployed, history, lines, seed
 from test_deploy_raise import FIRST, stack_ctx
-from test_deploy_up import END, GOOD, NO_DIGEST, PATH, TAGGED, UNTOUCHED, rows, up
+from test_deploy_up import END, GOOD, NO_DIGEST, PATH, PINNED, TAGGED, UNTOUCHED, rows, up
 
 #: Репетиция — флаг без дайджестов: образы прогона под метками `<путь>:<SHA>` (проба 1 6в-2а).
 REHEARSAL = (rec.SHA, "--rehearsal")
@@ -116,6 +116,17 @@ def test_a194_second_rehearsal_check_takes_the_labels_left_by_the_first(ctx: Any
     assert code == 0
     assert "образы: ок" in rows(log)
     assert [row["outcome"] for row in lines(ctx)] == ["выкат", "выкат"]
+
+
+def test_a181_rehearsal_takes_a_digest_as_well_as_a_label(ctx: Any) -> None:
+    """Расхождение 10, A181 (decisions 2026-12-02T11:25Z): на репетиции дайджест пускается наравне
+    с меткой — строка образа файла сервера по дайджесту и строка истории «выкат» по дайджесту, `up
+    --rehearsal` — код 0 (находка третьей 2026-12-02)."""
+    write_env(ctx, server_values(**(LABELS | {"BACKEND_IMAGE": PINNED["backend"]})))
+    seed(ctx, deployed())
+    code, log = up(ctx, *REHEARSAL)
+    assert code == 0
+    assert "образы: ок" in rows(log)
 
 
 @pytest.mark.parametrize("role", ["backend", "web"])

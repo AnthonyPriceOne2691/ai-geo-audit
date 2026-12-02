@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import inspect
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -60,8 +62,9 @@ def helper(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> ModuleType:
     (tmp_path / "clone" / "deploy").mkdir(parents=True)
     (tmp_path / "clone" / "deploy" / "deploy.py").write_text("# выкат\n", encoding="utf-8")
     places = {"ROOT": "clone", "SERVICE": "srv/ai-geo-audit", "ETC": "etc/ai-geo-audit"}
+    places |= {"BACKUPS": "srv/ai-geo-audit-backups"}
     for name, rel in (places | {"NEIGHBOR": "srv/nb-oracle"}).items():
-        monkeypatch.setattr(module, name, tmp_path / rel)
+        monkeypatch.setattr(module, name, tmp_path / rel, raising=False)  # корня копий до 6в-2б нет
     (tmp_path / "srv").mkdir()
     (tmp_path / "etc").mkdir()
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
@@ -76,8 +79,8 @@ def helper(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> ModuleType:
         ({"GITHUB_ACTIONS": None}, "только на машине джобы CI"),
         ({"GITHUB_ACTIONS": "false", "argv": ["owner"]}, "только на машине джобы CI"),
         ({"uid": 1001, "argv": ["clean"]}, "нужен root"),
-        ({"argv": ["drop"]}, "режим — roots, owner или clean"),
-        ({"argv": ["roots", "clean"]}, "режим — roots, owner или clean"),
+        ({"argv": ["drop"]}, "режим — roots, owner, read, leaks или clean"),
+        ({"argv": ["roots", "clean"]}, "режим — roots, owner, read, leaks или clean"),
         ({"NB_DECLARED_PORT": "порт"}, "нет в окружении: NB_DECLARED_PORT"),
     ],
     ids=["нет-CI", "CI-false", "не-root", "режим", "два-режима", "порт-соседа"],
@@ -105,12 +108,13 @@ def test_a185_live_helper_refuses_before_any_write(
 
 
 @pytest.mark.parametrize("kind", ["каталог", "ссылка"])
-@pytest.mark.parametrize("root", ["SERVICE", "ETC", "NEIGHBOR"])
+@pytest.mark.parametrize("root", ["SERVICE", "ETC", "BACKUPS", "NEIGHBOR"])
 def test_a185_live_helper_refuses_when_a_root_or_the_neighbor_exists(
     helper: ModuleType, capsys: pytest.CaptureFixture[str], tmp_path: Path, root: str, kind: str
 ) -> None:
-    """A185: корень сервиса, свой `/etc` или каталог соседа уже есть — каталогом или висячей
-    ссылкой — отказ «машина не чистая», ничего не тронуто (ведущая и третья, 2026-11-27)."""
+    """A185: корень сервиса, свой `/etc`, корень копий (история выкатов, 6в-2б) или каталог
+    соседа уже есть — каталогом или висячей ссылкой — отказ «машина не чистая», ничего не тронуто
+    (ведущая и третья, 2026-11-27)."""
     path: Path = getattr(helper, root)
     if kind == "каталог":
         path.mkdir()
@@ -127,15 +131,18 @@ def test_a185_live_helper_roots_then_clean_take_exactly_their_paths(
 ) -> None:
     """A185, план «Исполнение рисковых путей»: корень сервиса — копия клона, вымышленный сосед
     `/srv/nb-oracle` (decisions) — порт строкой с умолчанием из окружения и порт переменной без
-    умолчания; свой `/etc` заводит `env-init`; уборка снимает ровно корень, `/etc` и соседа."""
+    умолчания; свой `/etc` заводит `env-init`, корень копий — `up` (6в-2б); уборка снимает ровно
+    корень, `/etc`, корень копий и соседа."""
     for other in ("srv/other", "etc/other"):
         (tmp_path / other).mkdir()
     assert helper.main(["roots"]) == 0
     assert (helper.SERVICE / "deploy" / "deploy.py").is_file() and not helper.ETC.exists()
+    assert not helper.BACKUPS.exists()
     text = (helper.NEIGHBOR / "docker-compose.yml").read_text(encoding="utf-8")
     assert '"127.0.0.1:${NB_WEB_PORT:-18123}:80"' in text
     assert '"127.0.0.1:${NB_API_PORT}:8000"' in text
     (helper.ETC / "incoming").mkdir(parents=True)
+    (helper.BACKUPS / "predeploy").mkdir(parents=True)
     assert helper.main(["clean"]) == 0
     assert tree(tmp_path / "srv") == ["other"] and tree(tmp_path / "etc") == ["other"]
     assert helper.main(["roots"]) == helper.main(["clean"]) == 0  # `env-init` не дошёл: `/etc` нет
@@ -224,6 +231,58 @@ def test_a185_live_helper_owner_names_are_the_owner_names_of_the_sample() -> Non
     block = text.split("## задаёт владелец\n", 1)[1].split("## ", 1)[0]
     names = [line[2:].split("=", 1)[0] for line in block.splitlines() if line.startswith("# ")]
     assert list(load_helper().OWNER) == names
+
+
+#: Каталоги копий живого подъёма — по виду имени `up` (A188): время UTC и 12 знаков SHA.
+COPIES = ("20261202T100000000000Z-a1b2c3d4a1b2", "20261202T110000000000Z-a1b2c3d4a1b2")
+
+
+def test_a420_live_helper_read_prints_history_and_copies_without_writing(
+    helper: ModuleType, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """A420, A188 (6в-2б, срез 3): `read` — строки истории как есть и копии: имя каталога, права
+    файла копии и начало `PGDMP`; каталог без файла копии мимо; ничего не пишет. Файлы — 600
+    root: шагу их читает помощник."""
+    assert helper.main(["read"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"history": [], "copies": []}
+    lines = ['{"outcome":"выкат"}', '{"outcome":"отказ"}']
+    (helper.BACKUPS / "predeploy" / "без-копии").mkdir(parents=True)
+    (helper.BACKUPS / "history.jsonl").write_text("".join(f"{row}\n" for row in lines), "utf-8")
+    for name, head, mode in zip(COPIES, (b"PGDMP\x01", b"junk"), (0o600, 0o644), strict=True):
+        (helper.BACKUPS / "predeploy" / name).mkdir()
+        dump = helper.BACKUPS / "predeploy" / name / "db.dump"
+        dump.write_bytes(head)
+        dump.chmod(mode)
+    before = tree(tmp_path)
+    assert helper.main(["read"]) == 0
+    copies = [[COPIES[0], "600", True], [COPIES[1], "644", False]]
+    assert json.loads(capsys.readouterr().out) == {"history": lines, "copies": copies}
+    assert tree(tmp_path) == before
+
+
+def test_a183_live_helper_leaks_names_values_of_the_server_file(
+    helper: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A183, как у A172 (6в-2б, срез 3): `leaks` ищет значения файла сервера от шести знаков в
+    тексте со входа, в истории и в журналах хода `.deploy/` — печатает только имена или «0»;
+    короткое значение и строка-заметка мимо; файла сервера нет — отказ."""
+    assert helper.main(["leaks"]) == 2
+    assert "leaks: FileNotFoundError" in capsys.readouterr().err
+    (helper.SERVICE / ".deploy").mkdir(parents=True)
+    values = {"ALPHA": "value-alpha", "BETA_URL": "value-beta-x", "GAMMA": "value-gamma"}
+    lines = [f"{k}={v}" for k, v in values.items()] + ["WEB_PORT=18100", "# заметка=value-delta"]
+    (helper.SERVICE / ".env").write_text("".join(f"{row}\n" for row in lines), encoding="utf-8")
+    helper.BACKUPS.mkdir()
+    (helper.BACKUPS / "history.jsonl").write_text('{"why":"value-beta-x"}\n', encoding="utf-8")
+    (helper.SERVICE / ".deploy" / "1-up.log").write_text("value-gamma 18100\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "stdin", io.StringIO("вывод up: value-alpha, value-delta\n"))
+    assert helper.main(["leaks"]) == 0
+    assert capsys.readouterr().out == "ALPHA, BETA_URL, GAMMA\n"
+    (helper.SERVICE / ".deploy" / "1-up.log").write_text("18100\n", encoding="utf-8")
+    (helper.BACKUPS / "history.jsonl").write_text("{}\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "stdin", io.StringIO("вывод up без значений\n"))
+    assert helper.main(["leaks"]) == 0
+    assert capsys.readouterr().out == "0\n"
 
 
 def real_check(tmp_path: Path, port: int, subnet: str, **change: Any) -> tuple[int, str]:
@@ -355,9 +414,11 @@ def test_a183_sudo_keeps_values_in_the_environment(
     и не аргументами: argv видны в списке процессов. Сбой запуска — красное с видом ошибки."""
     module = importlib.import_module("stack_oracle_check")
     seen: list[tuple[list[str], dict[str, str]]] = []
+    given: list[tuple[float, str | None]] = []
 
     def fake_run(command: list[str], **kwargs: Any) -> Any:
         seen.append((command, kwargs["env"]))
+        given.append((kwargs.get("timeout", 0), kwargs.get("input")))
         if failure is not None:
             raise failure
         return subprocess.CompletedProcess(command, 0, "", "")
@@ -372,6 +433,10 @@ def test_a183_sudo_keeps_values_in_the_environment(
     keep = "--preserve-env=GITHUB_ACTIONS,WEB_PORT,SITE_DOMAIN"
     assert seen[0][0] == ["sudo", "-n", keep, "python3", "-I", "/x/helper.py", "owner"]
     assert (seen[0][1]["WEB_PORT"], seen[0][1]["SITE_DOMAIN"]) == ("18123", "example.test")
+    # 6в-2б: вход и предел — свои у вызова; до кода — красное на утверждении (L199)
+    assert {"limit", "data"} <= set(inspect.signature(module.sudo).parameters)
+    module.sudo("/x/helper.py", "leaks", limit=1200, data="вывод up")
+    assert given == [(300, None), (1200, "вывод up")]
 
 
 @pytest.mark.parametrize(
