@@ -29,6 +29,8 @@ PROJECT, SERVICE = "ai-geo-audit", "/srv/ai-geo-audit"
 NAMES = tuple(f"{PROJECT}-{service}-1" for service in ("api", "web", "db", "redis"))
 FILES, OVERLAY = "com.docker.compose.project.config_files", "docker-compose.prod.yml"
 REVISION = "SELECT version_num FROM alembic_version"
+#: Строки контейнера, которого нет: Id, здоровья и файлов compose нет.
+ABSENT = ("", "", "")
 STATE = "{{.Name}} {{.Id}} {{if .State.Health}}{{.State.Health.Status}}{{else}}-{{end}} "
 STATE += "{{json .Config.Labels}}"
 #: Ревизия, которой нет в образе, и ответ alembic на неё (пробы A и Б, decisions 6в-2б).
@@ -76,9 +78,11 @@ def run_labels(run: Run, core: ModuleType) -> tuple[str, dict[str, str]]:
 
 
 def stack(run: Run) -> dict[str, tuple[str, str, str]]:
-    """Контейнеры api, web, db и redis: Id, здоровье и файлы compose — метка `config_files`."""
+    """Контейнеры api, web, db и redis: Id, здоровье и файлы compose — метка `config_files`.
+    Контейнера нет — нет и строки: `docker inspect` отвечает кодом 1, найденные — в выводе."""
     found = {}
-    for row in run.docker("inspect", "--format", STATE, *NAMES, limit="docker").splitlines():
+    out = run.docker("inspect", "--format", STATE, *NAMES, limit="docker", check=False)
+    for row in out.splitlines():
         name, ident, health, labels = row.split(" ", 3)
         found[name.lstrip("/")] = (ident, health, str(json.loads(labels).get(FILES, "")))
     return found
@@ -98,11 +102,33 @@ def files() -> tuple[list[dict[str, Any]], list[list[Any]]]:
     return [json.loads(row) for row in found["history"]], found["copies"]
 
 
-def up(sha: str, said: list[str]) -> tuple[int, list[str]]:
-    """`deploy.py up --rehearsal` того же SHA: код и строки без времени; вывод — в `said`."""
+def up(sha: str, said: list[str]) -> tuple[int, list[str], str]:
+    """`deploy.py up --rehearsal` того же SHA: код, строки без времени и строка итога (нет её —
+    последняя строка stderr); вывод — в `said`."""
     done = sudo(DEPLOY, "up", "--rehearsal", sha, limit=UP_LIMIT)
     said.append(done.stdout + done.stderr)
-    return done.returncode, [line.split(" ", 1)[-1] for line in done.stdout.splitlines()]
+    rows = [line.split(" ", 1)[-1] for line in done.stdout.splitlines()]
+    last = next((row for row in reversed(rows) if row.startswith("итог: ")), "")
+    return done.returncode, rows, last or (done.stderr.strip().splitlines() or ["вывода нет"])[-1]
+
+
+def shown(line: str) -> str:
+    """Строка вывода `up` для красного — значения файла сервера под маской помощника (A183)."""
+    done = sudo(HELPER, "mask", data=line)
+    return (
+        done.stdout.strip() if not done.returncode else f"строка не показана: код {done.returncode}"
+    )
+
+
+def ran(label: str, code: int, last: str) -> None:
+    """Код `up` не 0 — красное сразу, его строкой итога: контейнеры сверяются только после кода 0
+    (разбор третьей к CI 46888987134)."""
+    if code:
+        raise StepError(f"{label}: код {code}; {shown(last)}")
+
+
+def gone(state: dict[str, tuple[str, str, str]], names: tuple[str, ...] = NAMES) -> list[str]:
+    return [f"{name}: нет контейнера" for name in names if name not in state]
 
 
 def verdict(label: str, wrong: list[str]) -> None:
@@ -113,12 +139,13 @@ def verdict(label: str, wrong: list[str]) -> None:
 def first_up(run: Run, sha: str, images: dict[str, str], said: list[str]) -> dict[str, Any]:
     """A401; A188, вторая строка: первый выкат — копии нет, стек на боевом наложении, api
     здоров (вход ролью сервиса по паролям `env-init`), migrate — код 0; одна строка «выкат»."""
-    code, rows = up(sha, said)
-    wrong = [f"код {code}"] if code else []
-    wrong += [f"нет «{text}»" for text in (FIRST, *DONE) if text not in rows]
+    code, rows, last = up(sha, said)
+    ran("первый up", code, last)
+    wrong = [f"нет «{text}»" for text in (FIRST, *DONE) if text not in rows]
     state = stack(run)
-    wrong += [f"{name}: не на наложении" for name in NAMES if OVERLAY not in state[name][2]]
-    wrong += [] if state[NAMES[0]][1] == "healthy" else ["api не здоров"]
+    wrong += gone(state)
+    wrong += [f"{n}: не на наложении" for n in NAMES if n in state and OVERLAY not in state[n][2]]
+    wrong += [] if state.get(NAMES[0], ABSENT)[1] == "healthy" else ["api не здоров"]
     history, copies = files()
     want = {"outcome": "выкат", "copy": None, "backend": images["BACKEND_IMAGE"]}
     want |= {"web": images["WEB_IMAGE"]}
@@ -131,11 +158,12 @@ def first_up(run: Run, sha: str, images: dict[str, str], said: list[str]) -> dic
 def second_up(run: Run, sha: str, before: dict[str, Any], said: list[str]) -> None:
     """A194, первая строка; A188, первая: повтор того же SHA — Id прежние, ревизия прежняя,
     копия новая, 600 и начало `PGDMP`; вторая строка «выкат» — с её каталогом."""
-    code, rows = up(sha, said)
-    wrong = [f"код {code}"] if code else []
-    wrong += [f"нет «{text}»" for text in DONE if text not in rows]
+    code, rows, last = up(sha, said)
+    ran("второй up", code, last)
+    wrong = [f"нет «{text}»" for text in DONE if text not in rows]
     state, ids = stack(run), before["state"]
-    wrong += [f"{name}: Id сменился" for name in NAMES if state[name][0] != ids[name][0]]
+    wrong += gone(state)
+    wrong += [f"{n}: Id сменился" for n in NAMES if n in state and state[n][0] != ids[n][0]]
     wrong += [] if database(run, REVISION) == before["revision"] else ["ревизия сменилась"]
     history, copies = files()
     if len(copies) != 1 or copies[0][1:] != ["600", True]:
@@ -151,20 +179,25 @@ def third_up(run: Run, sha: str, before: dict[str, Any], said: list[str]) -> str
     — прежний выкат; журнал migrate читается (`journalctl`, подсказка 6в-2а)."""
     database(run, PLANT)
     since = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
-    code, rows = up(sha, said)
-    head = "итог: отказ — разовый migrate: код "
-    refusal = next((row for row in rows if row.startswith(head)), "")
-    wrong = [] if code == 1 and refusal else [f"код {code}, отказа migrate нет"]
+    code, rows, last = up(sha, said)
+    refusal = last if last.startswith("итог: отказ — разовый migrate: код ") else ""
+    if code != 1 or not refusal:
+        raise StepError(f"третий up: код {code}, отказа migrate нет; {shown(last)}")
     back = f"прежний выкат — {sha[:12]}; вернуть дерево — git checkout --detach {sha}"
-    wrong += [] if back in rows else ["нет «прежний выкат» первых up"]
-    api = stack(run)[NAMES[0]]
-    wrong += [] if api[0] == before["state"][NAMES[0]][0] else ["Id api сменился"]
-    wrong += [] if api[1] == "healthy" else ["api не здоров"]
+    wrong = [] if back in rows else ["нет «прежний выкат» первых up"]
+    state = stack(run)
+    api = state.get(NAMES[0], ABSENT)
+    if absent := gone(state, NAMES[:1]):
+        wrong += absent
+    else:
+        wrong += [] if api[0] == before["state"][NAMES[0]][0] else ["Id api сменился"]
+        wrong += [] if api[1] == "healthy" else ["api не здоров"]
     wrong += [] if database(run, REVISION) == FAKE else ["ревизия — не выдуманная"]
     history, copies = files()
     wrong += [] if len(copies) == 2 else [f"новой копии нет: копий {len(copies)}"]
-    last = history[-1].get("outcome") if history else None
-    wrong += [] if last == "отказ" and len(history) == 3 else [f"последняя строка — {last}"]
+    outcome = history[-1].get("outcome") if history else None
+    if outcome != "отказ" or len(history) != 3:
+        wrong.append(f"последняя строка — {outcome}")
     tail = ("journalctl", "-o", "cat", "--no-pager", "-t", f"{PROJECT}-migrate", "--since", since)
     journal = root(*tail)
     if FAILED not in journal.stdout:

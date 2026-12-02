@@ -108,17 +108,33 @@ def read() -> int:
     return 0
 
 
-def leaks() -> int:
-    """Значения файла сервера от шести знаков — в тексте со входа, в истории и в журналах хода
-    `.deploy/`: печатает имена найденных или «0», значения наружу не идут (A183, как у A172)."""
+def server_values() -> dict[str, str]:
+    """Значения файла сервера от шести знаков, без заметок (A183, как у A172)."""
     rows = (SERVICE / ".env").read_text(encoding="utf-8").splitlines()
     pairs = [row.partition("=") for row in rows if not row.startswith("#")]
-    values = {name: value for name, sep, value in pairs if sep and len(value) >= SHORTEST}
+    return {name: value for name, sep, value in pairs if sep and len(value) >= SHORTEST}
+
+
+def leaks() -> int:
+    """Значения файла сервера — в тексте со входа, в истории и в журналах хода `.deploy/`:
+    печатает имена найденных или «0», значения наружу не идут."""
+    values = server_values()
     logs = sorted((SERVICE / ".deploy").glob("*.log"))
     places = (BACKUPS / "history.jsonl", *logs)
     texts = [path.read_text(encoding="utf-8") for path in places if path.is_file()]
     whole = "\n".join([sys.stdin.read(), *texts])
     print(", ".join(sorted(name for name, value in values.items() if value in whole)) or "0")
+    return 0
+
+
+def mask() -> int:
+    """Текст со входа, значения файла сервера в нём — «<значение>»: так шаг печатает строку отказа
+    `up` (A183; разбор третьей 2026-12-02)."""
+    values = sorted(server_values().values(), key=len, reverse=True)
+    text = sys.stdin.read()
+    for value in values:
+        text = text.replace(value, "<значение>")
+    print(text, end="")
     return 0
 
 
@@ -138,6 +154,7 @@ MODES: dict[str, Callable[[], int]] = {
     "owner": owner,
     "read": read,
     "leaks": leaks,
+    "mask": mask,
     "clean": clean,
 }
 
@@ -148,7 +165,7 @@ def main(argv: list[str]) -> int:
     if os.geteuid() != 0:
         return refuse("нужен root — sudo -n из шага оракула")
     if len(argv) != 1 or argv[0] not in MODES:
-        return refuse("режим — roots, owner, read, leaks или clean")
+        return refuse("режим — roots, owner, read, leaks, mask или clean")
     try:
         return MODES[argv[0]]()
     except (OSError, UnicodeDecodeError) as failure:
