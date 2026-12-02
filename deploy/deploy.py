@@ -121,6 +121,11 @@ class Paths:
         return self.service / ".deploy"
 
     @property
+    def history(self) -> Path:
+        """История выкатов — в корне копий: переживает новый клон (A420)."""
+        return self.backups / "history.jsonl"
+
+    @property
     def sample(self) -> Path:
         return self.service / ".env.example"
 
@@ -1550,10 +1555,12 @@ def version_text(sha: str, live: Mapping[str, str]) -> str:
     return f"# копия перед выкатом UP_SHA; {says}\n" + "".join(f"{row}\n" for row in rows)
 
 
-def take_copy(ctx: Context, sha: str, env: Mapping[str, str], live: Mapping[str, str]) -> str:
+def take_copy(
+    ctx: Context, sha: str, env: Mapping[str, str], live: Mapping[str, str]
+) -> tuple[str, str]:
     """Копия `pg_dump -Fc` потоком во временный файл 600; код 0, начало `PGDMP` и чтение целиком
     (`pg_restore`) — переименование; рядом — ревизия и версия; затем старшие свои копии сверх
-    пяти. Не снялась или не читается — каталог копии снят."""
+    пяти. Не снялась или не читается — каталог копии снят. Ответ — имя каталога и строка хода."""
     root = ctx.paths.backups / PREDEPLOY
     ctx.files.mkdir(ctx.paths.backups)
     ctx.files.mkdir(root)
@@ -1598,7 +1605,7 @@ def take_copy(ctx: Context, sha: str, env: Mapping[str, str], live: Mapping[str,
         ctx.files.remove_dir(root / stale)
     broken = len(mine) - len(whole)
     rest = f"; каталогов без копии {broken} — разобрать руками" if broken else ""
-    return f"{name}, {said}; старших копий снято {len(old)}{rest}"
+    return name, f"{name}, {said}; старших копий снято {len(old)}{rest}"
 
 
 def predeploy_copy(
@@ -1608,17 +1615,17 @@ def predeploy_copy(
     env: Mapping[str, str],
     config: Mapping[str, Any],
     done: list[str],
-) -> bool:
+) -> str:
     """A188: тома нет — первый выкат; том есть, контейнера db нет — отказ до изменений; db не
     здоров — `compose start --wait` прежнего контейнера (без `up`: тот пересоздал бы db деревом
-    нового SHA); затем копия."""
+    нового SHA); затем копия. Ответ — имя каталога копии, у первого выката — пусто."""
     name = db_volume(config)
     volumes = ("docker", "volume", "ls", "--filter", f"name={name}", "--format", VOLUME_FORMAT)
     if not any(
         row.get("name") == name for row in docker_json(ctx.runner, volumes, "docker volume ls")
     ):
         rep.line("копия базы: базы нет — копии нет: первый выкат")
-        return False
+        return ""
     mine = our_containers(ctx)
     db = mine.get("db")
     if db is None:
@@ -1643,8 +1650,9 @@ def predeploy_copy(
             else "db ещё не был здоров — дождались здоровья прежнего контейнера"
         )
     live = {name: getattr(mine.get(svc), "image", "") for name, svc in SERVICES.items()}
-    rep.line(f"копия базы: {take_copy(ctx, sha, env, live)}")
-    return True
+    copy, said = take_copy(ctx, sha, env, live)
+    rep.line(f"копия базы: {said}")
+    return copy
 
 
 #: db и redis — по дайджестам файла compose; скрипт ролей — команда README «Роли базы», как у
@@ -1730,7 +1738,7 @@ MIGRATE_LOG = "journalctl -t ai-geo-audit-migrate"
 
 
 def raise_stack(
-    ctx: Context, rep: Report, env: Mapping[str, str], done: list[str], copied: bool
+    ctx: Context, rep: Report, env: Mapping[str, str], done: list[str], copied: str
 ) -> None:
     """A190 (вторая строка): разовый migrate до пересоздания api — отказ называет migrate и код,
     подъёма нет: api прежний, копия на месте; на сигнале и пределе разовый контейнер снимается по
@@ -1812,26 +1820,159 @@ def checked_images(
     return urls, before, refs, config
 
 
-def stop_lines(rep: Report, done: list[str], stop: str) -> None:
-    """Подсказка отказа и обрыва `up` после изменений — одним кодом (приёмка третьей, решение
-    ведущей 2026-12-01): куда вернуть дерево — прежний выкат из истории, до 6в-2б её нет, — и что
-    сделано."""
-    rep.line("прежнего выката нет")
+#: История выкатов (A420–A422; слово владельца 2026-12-02T09:17:54Z): файл в корне копий, строка —
+#: каноническая запись JSON на исход `up` после первого изменения; читается первым шагом `up`.
+DEPLOYED, REFUSED, BROKEN_OFF = "выкат", "отказ", "обрыв"
+HISTORY_KEYS = {
+    DEPLOYED: frozenset({"time", "outcome", "sha", "backend", "web", "copy"}),
+    REFUSED: frozenset({"time", "outcome", "sha", "done", "why"}),
+    BROKEN_OFF: frozenset({"time", "outcome", "sha", "done", "why"}),
+}
+STAMP_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
+UNKNOWN_PREVIOUS = "прежний выкат — неизвестен: история не прочитана"
+
+
+class HistoryError(RefusedError):
+    """История выкатов не прочитана или не записана: своей строки «отказ» у отказа нет."""
+
+
+def canonical(record: Mapping[str, Any]) -> str:
+    """Строка истории — каноническая запись: одна запись — одни байты (решение ведущей
+    2026-12-02)."""
+    return json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+
+
+def not_read(what: str, number: int = 0) -> HistoryError:
+    where = f", строка {number}" if number else ""
+    return HistoryError(f"история выкатов не прочитана — {what}{where}; поправить руками")
+
+
+def fields_fit(row: dict[str, Any]) -> bool:
+    """Поля строки — ключи своего исхода и их вид (спека, In scope)."""
+    outcome = row.get("outcome")
+    if not isinstance(outcome, str) or frozenset(row) != HISTORY_KEYS.get(outcome, frozenset()):
+        return False
+    stamp, sha = row["time"], row["sha"]
+    if not (isinstance(stamp, str) and STAMP_RE.fullmatch(stamp)):
+        return False
+    if not (isinstance(sha, str) and SHA_RE.fullmatch(sha)):
+        return False
+    if row["outcome"] != DEPLOYED:
+        done = row["done"]
+        texts = isinstance(done, list) and all(isinstance(item, str) for item in done)
+        return texts and isinstance(row["why"], str)
+    refs = all(isinstance(row[key], str) and row[key] for key in ("backend", "web"))
+    copy = row["copy"]
+    return refs and (copy is None or (isinstance(copy, str) and bool(COPY_RE.fullmatch(copy))))
+
+
+def history_row(line: str, number: int) -> dict[str, Any]:
+    if not line:
+        raise not_read("пустая строка", number)
+    try:
+        row = json.loads(line)
+    except ValueError:
+        raise not_read("не JSON", number) from None
+    if not isinstance(row, dict) or not fields_fit(row):
+        raise not_read("поля не того вида", number)
+    if canonical(row) != f"{line}\n":
+        raise not_read("не каноническая запись", number)
+    return row
+
+
+def read_history(ctx: Context) -> list[dict[str, Any]]:
+    """A422: история — строго: свой обычный файл, владелец root, 600, UTF-8, деление только по
+    `\\n`, строка — каноническая запись своих полей; файла нет — выкатов не было."""
+    try:
+        text, info = ctx.files.read(ctx.paths.history)
+    except FileNotFoundError:
+        return []
+    except UnicodeDecodeError:
+        raise not_read("не UTF-8") from None
+    except RefusedError as exc:  # не обычный файл или ссылка
+        raise not_read(str(exc)) from None
+    except OSError as exc:  # корень копий — не каталог и иное: вид, без пути
+        raise not_read(type(exc).__name__) from None
+    if stat.S_IMODE(info.st_mode) & 0o077:
+        raise not_read("права шире 600 — chmod 600")
+    if info.st_uid != ctx.owner:
+        raise not_read("владелец не root — chown root")
+    *whole, rest = text.split("\n")
+    if rest:
+        raise not_read("нет перевода строки в конце", len(whole) + 1)
+    return [history_row(line, number) for number, line in enumerate(whole, 1)]
+
+
+def previous_line(rows: list[dict[str, Any]] | None) -> str:
+    """Куда вернуть дерево (A187, строки 4–5): SHA последней строки «выкат»."""
+    if rows is None:
+        return UNKNOWN_PREVIOUS
+    shas = [row["sha"] for row in rows if row["outcome"] == DEPLOYED]
+    if not shas:
+        return "прежнего выката нет"
+    back = shlex.join(("git", "checkout", "--detach", shas[-1]))
+    return f"прежний выкат — {shas[-1][:12]}; вернуть дерево — {back}"
+
+
+def add_history(ctx: Context, record: Mapping[str, Any]) -> None:
+    """Строка в конец истории: корень копий — 700 (первый выкат на чистой машине его заводит),
+    запись — временным файлом и переименованием (L82), прежние строки — побайтно."""
+    ctx.files.mkdir(ctx.paths.backups)
+    try:
+        before = ctx.files.read_bytes(ctx.paths.history)
+    except FileNotFoundError:
+        before = b""
+    ctx.files.write(ctx.paths.history, before + canonical(record).encode())
+
+
+def history_record(sha: str, outcome: str, **fields: Any) -> dict[str, Any]:
+    return {"time": utc_stamp(), "outcome": outcome, "sha": sha, **fields}
+
+
+def failure(exc: BaseException) -> str:
+    """Вид сбоя записи: свой отказ — его словами, ошибка ОС — только вид (текст несёт путь)."""
+    return str(exc) if isinstance(exc, RefusedError) else type(exc).__name__
+
+
+def deploy_line(ctx: Context, record: Mapping[str, Any]) -> None:
+    """A420: «выкат» — последним шагом удачного `up`; не записалась — отказ с готовой строкой для
+    ручной дописи, код 1; «стек поднят» остаётся строкой выше."""
+    try:
+        add_history(ctx, record)
+    except (OSError, RefusedError) as exc:
+        add = f"дописать руками в конец {ctx.paths.history} строку: {canonical(record)[:-1]}"
+        raise HistoryError(f"история не записана — {failure(exc)}; {add}") from None
+
+
+def stop_note(ctx: Context, rep: Report, record: Mapping[str, Any]) -> None:
+    """A421: строка «отказ» или «обрыв»; не записалась — строкой к отказу, отказ — прежний."""
+    try:
+        add_history(ctx, record)
+    except (OSError, RefusedError) as exc:
+        rep.line(f"история не записана — {failure(exc)}")
+
+
+def stop_lines(rep: Report, done: list[str], stop: str, previous: str) -> None:
+    """Подсказка отказа и обрыва `up` — одним кодом: куда вернуть дерево — прежний выкат истории
+    (A187, строки 4–5; A421), и что сделано, если изменения были."""
+    rep.line(previous)
     if done:
         rep.line(f"{stop} после изменений: сделано — {'; '.join(done)}")
 
 
 def cmd_up(ctx: Context, args: argparse.Namespace) -> int:
-    """Выкат по полному SHA и дайджестам (A187): вход, дерево и адрес `origin` — до первой
-    команды докера; затем `deploy.py check`, образы, правила, разовый старт, копия базы (A188),
-    строки образов в файле сервера, db и redis, скрипт ролей, разовый migrate (A190) и подъём
-    стека (A194); сверки в этой версии нет — 6в-3. Отказ шагов и обрыв после изменений говорят,
-    куда вернуть дерево (истории выкатов до 6в-2б нет), и что сделано, отказ до изменений — что
-    до изменений, — блок знает, где стоит, а сбой скрипта не знает (L205); след на машине — без
-    «не тронуты»."""
+    """Выкат по полному SHA и дайджестам (A187): история — первым шагом (A422); вход, дерево и
+    адрес `origin` — до первой команды докера; затем `deploy.py check`, образы, правила, разовый
+    старт, копия базы (A188), строки образов в файле сервера, db и redis, скрипт ролей, разовый
+    migrate (A190) и подъём стека (A194); сверки в этой версии нет — 6в-3; строка истории «выкат»
+    (A420). Отказ и обрыв говорят, куда вернуть дерево, после изменений — что сделано и пишут
+    строку истории (A421), отказ до изменений — что до изменений, — блок знает, где стоит, а сбой
+    скрипта не знает (L205); след на машине — без «не тронуты»."""
     with session(ctx, "up") as rep:
         done: list[str] = []
+        known: list[dict[str, Any]] | None = None
         try:
+            known = read_history(ctx)
             up_input(args)
             tree_on(ctx, args.sha)
             script = roles_script(ctx)
@@ -1847,16 +1988,23 @@ def cmd_up(ctx: Context, args: argparse.Namespace) -> int:
             if after.red:
                 raise RefusedError(line)
             rep.line(line)
+            rep.line("стек поднят; сверки в этой версии нет — 6в-3")
+            ours = {"backend": refs[0], "web": refs[1], "copy": copied or None}
+            deploy_line(ctx, history_record(args.sha, DEPLOYED, **ours))
         except RefusedError as exc:
-            stop_lines(rep, done, "отказ")
+            if done and not isinstance(exc, HistoryError):
+                why = {"done": list(done), "why": str(exc)}
+                stop_note(ctx, rep, history_record(args.sha, REFUSED, **why))
+            stop_lines(rep, done, "отказ", previous_line(known))
             if not done and not isinstance(exc, LeftoverError):
                 rep.line("отказ до изменений: стек и файл сервера не тронуты")
             raise
         except KeyboardInterrupt:  # «итога» у сессии на обрыве нет ни у одной команды (с 6а)
             if done:  # до изменений обрыв подсказки не даёт
-                stop_lines(rep, done, "обрыв")
+                why = {"done": list(done), "why": BROKEN_OFF}
+                stop_note(ctx, rep, history_record(args.sha, BROKEN_OFF, **why))
+                stop_lines(rep, done, "обрыв", previous_line(known))
             raise
-        rep.line("стек поднят; сверки в этой версии нет — 6в-3")
     return 0
 
 
