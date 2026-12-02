@@ -79,12 +79,14 @@ async def test_a435_slow_resolver_is_cut_at_the_deadline(monkeypatch: pytest.Mon
 
 @pytest.mark.usefixtures("public")
 async def test_a435_quick_answer_passes() -> None:
-    """A435: служба отвечает сразу — 200."""
+    """A435: служба отвечает сразу — 200; расширения ответа внутреннего транспорта на месте
+    (`network_stream` — для адреса собеседника у записи страниц)."""
     async with InnerService() as service:
         guard = GuardedTransport(deadline=0.3)
         async with httpx.AsyncClient(transport=guard, timeout=5) as client:
             response = await client.get(f"http://127.0.0.1:{service.port}/")
     assert (response.status_code, response.text) == (200, "ok")
+    assert "network_stream" in response.extensions
 
 
 SLOW_BODY = {"капает": drip, "замирает посреди тела": freeze}
@@ -166,13 +168,14 @@ class Stalls(httpx.AsyncByteStream):
 async def test_a435_deadline_refusal_carries_its_request_without_a_client(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A435: транспорт без клиента — отказ по сроку посреди тела и до заголовков (распознаватель
-    спит 1 с) несёт свой запрос: httpx клиента его бы приписал, транспорт — сам."""
+    """A435: транспорт без клиента — ответ и отказ по сроку посреди тела и до заголовков
+    (распознаватель спит 1 с) несут свой запрос: httpx клиента его бы приписал, транспорт — сам."""
     dns = install_dns(monkeypatch)
     request = httpx.Request("GET", "https://site.example/")
     inner = httpx.MockTransport(lambda sent: httpx.Response(200, stream=Stalls(), request=sent))
     guard = GuardedTransport(inner, deadline=0.3)
     response = await guard.handle_async_request(request)
+    assert response.request is request
     with pytest.raises(ResponseDeadlineError) as in_body:
         async for _ in response.stream:  # type: ignore[union-attr]
             pass

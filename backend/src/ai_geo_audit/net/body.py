@@ -177,7 +177,12 @@ class CappedStream(httpx.AsyncByteStream):
         self.marks: dict[str, object] = {}
 
     @override
-    async def __aiter__(self) -> AsyncIterator[bytes]:
+    def __aiter__(self) -> AsyncIterator[bytes]:
+        return self._capped()
+
+    async def _capped(self) -> AsyncGenerator[bytes]:
+        """Тело под потолком — вне метода с `@override`: функцию с декоратором mutmut 3.8.1 не
+        портит (проба 14)."""
         read = 0
         async with aclosing(self._pieces()) as pieces:
             async for piece in pieces:

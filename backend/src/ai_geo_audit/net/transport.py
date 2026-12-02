@@ -48,17 +48,35 @@ class _PublicPeerOnly(httpcore.AnyIOBackend):
         local_address: str | None = None,
         socket_options: Iterable[httpcore.SOCKET_OPTION] | None = None,
     ) -> httpcore.AsyncNetworkStream:
-        stream = await super().connect_tcp(
-            host, port, timeout=timeout, local_address=local_address, socket_options=socket_options
-        )
-        peer = stream.get_extra_info("server_addr")
-        if not peer:
-            await stream.aclose()
-            raise addresses.UnsafeUrlError(f"соединение с {host} не назвало адреса")
-        if addresses.is_inner(str(peer[0])):
-            await stream.aclose()
-            raise addresses.UnsafeUrlError(f"имя {host} привело соединение на адрес {peer[0]}")
-        return stream
+        return await _connect_public(self, host, port, timeout, local_address, socket_options)
+
+
+async def _connect_public(
+    backend: _PublicPeerOnly,
+    host: str,
+    port: int,
+    seconds: float | None,
+    local_address: str | None,
+    socket_options: Iterable[httpcore.SOCKET_OPTION] | None,
+) -> httpcore.AsyncNetworkStream:
+    """Тело `_PublicPeerOnly.connect_tcp`: соединение библиотекой, затем адрес открытого сокета.
+    Вне метода с `@override`: функцию с декоратором mutmut 3.8.1 не портит (проба 14). `seconds` —
+    предел соединения httpcore (`timeout` метода)."""
+    stream = await super(_PublicPeerOnly, backend).connect_tcp(
+        host,
+        port,
+        timeout=seconds,
+        local_address=local_address,
+        socket_options=socket_options,
+    )
+    peer = stream.get_extra_info("server_addr")
+    if not peer:
+        await stream.aclose()
+        raise addresses.UnsafeUrlError(f"соединение с {host} не назвало адреса")
+    if addresses.is_inner(str(peer[0])):
+        await stream.aclose()
+        raise addresses.UnsafeUrlError(f"имя {host} привело соединение на адрес {peer[0]}")
+    return stream
 
 
 def _public_only_transport(verify: bool) -> httpx.AsyncBaseTransport:
@@ -94,6 +112,11 @@ class GuardedTransport(httpx.AsyncBaseTransport):
 
     @override
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        return await self._guarded(request)
+
+    async def _guarded(self, request: httpx.Request) -> httpx.Response:
+        """Тело `handle_async_request` — вне метода с `@override`: функцию с декоратором mutmut
+        3.8.1 не портит (проба 14)."""
         deadline_at = asyncio.get_running_loop().time() + self.deadline
         request.headers["Accept-Encoding"] = bounded_accept(request.headers.get("Accept-Encoding"))
         try:

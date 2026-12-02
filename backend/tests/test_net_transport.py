@@ -1,13 +1,19 @@
 """Транспорт защиты (A428–A430): проверка на каждом шаге перенаправления — клиентом фабрики над
 Сайтом; адрес открытого соединения до первого байта — настоящий сокет на петле (подмена DNS,
 соединение без адреса, адрес, который правило считает публичным); распознавание — в потоке, цикл
-событий не стоит. Тексты отказов — строками спеки, целиком."""
+событий не стоит; имя, порт, свой адрес, опции сокета и предел соединения доходят до anyio. Тексты
+отказов — строками спеки, целиком."""
 
 from __future__ import annotations
 
 import asyncio
+import socket
 import threading
+import time
+from typing import Any
 
+import anyio
+import anyio.abc
 import httpcore
 import httpx
 import pytest
@@ -151,3 +157,61 @@ async def test_a430_name_is_resolved_off_the_event_loop(dns: FakeDns, site: Site
         with pytest.raises(UnsafeUrlError) as caught:
             await client.get("https://site.example/")
     assert str(caught.value) == "имя db.inner.test ведёт на внутренний адрес 10.1.2.3"
+
+
+class FakeSocket:
+    """Сокет подделки соединения: пишет опции, которые ему ставят."""
+
+    def __init__(self) -> None:
+        self.options: list[tuple[Any, ...]] = []
+
+    def setsockopt(self, *option: Any) -> None:
+        self.options.append(option)
+
+
+class FakeTcp:
+    """Поток `anyio.connect_tcp` подделки: адрес собеседника — публичный."""
+
+    def __init__(self) -> None:
+        self._raw_socket = FakeSocket()
+
+    def extra(self, attribute: object, default: object = None) -> object:
+        return (PUBLIC, 443) if attribute is anyio.abc.SocketAttribute.remote_address else default
+
+    async def aclose(self) -> None:
+        return None
+
+
+async def test_a429_connection_options_reach_anyio(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A429: соединение `_PublicPeerOnly` — имя, порт, свой адрес и опции сокета доходят до anyio;
+    адрес собеседника публичный — соединение отдано."""
+    calls: list[dict[str, object]] = []
+    tcp = FakeTcp()
+
+    async def connect(**options: object) -> FakeTcp:
+        calls.append(options)
+        return tcp
+
+    monkeypatch.setattr(anyio, "connect_tcp", connect)
+    option = (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    stream = await transport._PublicPeerOnly().connect_tcp(
+        "site.example", 443, timeout=5, local_address="127.0.0.1", socket_options=[option]
+    )
+    assert calls == [{"remote_host": "site.example", "remote_port": 443, "local_host": "127.0.0.1"}]
+    assert tcp._raw_socket.options == [option]
+    assert stream.get_extra_info("server_addr") == (PUBLIC, 443)
+
+
+async def test_a429_connect_timeout_reaches_anyio(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A429: предел соединения доходит до anyio: соединение за 0,5 с при пределе 0,1 с —
+    `httpcore.ConnectTimeout` не позже 0,4 с, а не поток через 0,5 с."""
+
+    async def slow(**_: object) -> FakeTcp:
+        await asyncio.sleep(0.5)
+        return FakeTcp()
+
+    monkeypatch.setattr(anyio, "connect_tcp", slow)
+    started = time.monotonic()
+    with pytest.raises(httpcore.ConnectTimeout):
+        await transport._PublicPeerOnly().connect_tcp("site.example", 443, timeout=0.1)
+    assert time.monotonic() - started < 0.4
