@@ -361,11 +361,15 @@ REDS = [
     ),
     (
         spoil_read(2, lambda found: found["history"].pop()),
-        "третий up: последняя строка — выкат",
+        "третий up: строк истории 2, последняя — выкат",
     ),
     (
         spoil_read(2, lambda found: found["history"].pop(0)),
-        "третий up: последняя строка — отказ",
+        "третий up: строк истории 2, последняя — отказ",
+    ),
+    (
+        spoil_read(2, lambda found: found["history"].append(found["history"][0])),
+        "третий up: строк истории 4, последняя — выкат",
     ),
     (
         lambda machine: machine.answers.__setitem__("read", (2, "")),
