@@ -7,3 +7,6 @@
 #
 #   # <причина>; by=human:owner at=ГГГГ-ММ-ДДTЧЧ:ММZ
 #   CVE-ГГГГ-NNNNN exp:ГГГГ-ММ-ДД
+# busybox r31 в web: уязвим OpenRC-сценарий httpd из busybox-extras-openrc, его в образе нет —
+# не затронут; r32 моложе 14 суток до 2026-12-15; by=human:owner at=2026-12-02T08:43Z
+CVE-2026-140044 exp:2026-12-16
