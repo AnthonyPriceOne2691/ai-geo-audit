@@ -190,7 +190,7 @@ async def test_a432_trap_set_never_reaches_inside(
                 for path in paths:
                     with pytest.raises(UnsafeUrlError):
                         await client.get(path)
-    assert len(traps) == 39
+    assert len(traps) == 40
     assert router.passed == []
     assert (service.connections, service.received) == (0, 0)
 

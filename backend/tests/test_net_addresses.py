@@ -69,13 +69,15 @@ INNER_ADDRESSES = [
     *("255.255.255.255", "[::1]", "[::]", "[fe80::1%25eth0]", "[fc00::1]", "[fd00:ec2::254]"),
     *("[ff02::1]", "[::ffff:127.0.0.1]", "[::127.0.0.1]", "[64:ff9b::7f00:1]", "[2002:7f00:1::]"),
     "[2001:0:4136:e378:8000:63bf:80ff:fffe]",
+    # Сверх спеки: зону IPv6 httpx в регистре не снимает (приёмка третьей, 2026-12-02).
+    "[fe80::1%X]",
 ]
 
 
 @pytest.mark.parametrize("address", INNER_ADDRESSES)
 def test_a424_inner_address_in_url_is_refused(dns: FakeDns, address: str) -> None:
-    """A424: каждый из 24 адресов строкой — «внутренний адрес X запрещён», распознаватель не
-    спрошен; отказ — `httpx.RequestError`, ловится `except httpx.HTTPError`."""
+    """A424: каждый из 24 адресов строкой и `[fe80::1%X]` — «внутренний адрес X запрещён»,
+    распознаватель не спрошен; отказ — `httpx.RequestError`, ловится `except httpx.HTTPError`."""
     assert refusal(f"http://{address}/") == f"внутренний адрес {address.strip('[]')} запрещён"
     assert dns.calls == []
 
@@ -108,10 +110,12 @@ def test_a425_service_names_and_zones_are_refused(dns: FakeDns, name: str, shown
     assert dns.calls == []
 
 
-def test_a425_name_outside_service_zones_passes(dns: FakeDns) -> None:
-    """A425: `internal.example` — не зона `internal`: проходит, ложный DNS — публичный."""
-    check_url("http://internal.example/")
-    assert dns.calls == ["internal.example"]
+@pytest.mark.parametrize("name", ["internal.example", "notlocal"])
+def test_a425_name_outside_service_zones_passes(dns: FakeDns, name: str) -> None:
+    """A425: `internal.example` — не зона `internal`, `notlocal` — не зона `local`: слово зоны без
+    точки перед ним — не зона; проходит, ложный DNS — публичный."""
+    check_url(f"http://{name}/")
+    assert dns.calls == [name]
 
 
 CARRIER = "100.100.100.200"
