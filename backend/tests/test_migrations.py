@@ -127,7 +127,9 @@ def chain_model(numbers: list[int]) -> list[tuple[str, str]]:
     return sorted(gaps + repeats)
 
 
-@settings(max_examples=200)
+# Без срока примера, как у A112: пример пишет файлы ревизий на диск, и под нагрузкой диска первый
+# вызов шёл до 1,5 с при сроке 200 мс — `FlakyFailure` «Unreliable test timings» (проба 2026-12-02).
+@settings(max_examples=200, deadline=None)
 @given(numbers=st.lists(st.integers(1, 9), min_size=1, max_size=10))
 def test_a119_findings_are_exactly_the_model_gaps_and_repeats(numbers: list[int]) -> None:
     """A119: свойство над `chain_problems` — номера ревизий со случайными пропусками и повторами, у
