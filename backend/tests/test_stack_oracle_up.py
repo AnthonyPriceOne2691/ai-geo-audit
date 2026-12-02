@@ -54,13 +54,15 @@ LINE = (
 )
 
 
-def state(api: str = "healthy", files: str = FILES, moved: str = "") -> str:
+def state(
+    api: str = "healthy", files: str = FILES, moved: str = "", missing: tuple[str, ...] = ()
+) -> str:
     """Ответ `docker inspect` по формату шага: имя, Id, здоровье, метки JSON; `moved` — контейнер
-    с новым Id."""
+    с новым Id, `missing` — контейнеров нет: их строк нет, `inspect` — код 1 (как на раннере)."""
     labels = {"com.docker.compose.project": "ai-geo-audit", LABEL: files}
     labels_json = json.dumps(labels, separators=(",", ":"))
     rows = []
-    for name in NAMES:
+    for name in (name for name in NAMES if name not in missing):
         ident = "e" * 64 if name == moved else IDS[name]
         health = api if name.endswith("-api-1") else "healthy"
         rows.append(f"/{name} {ident} {health} {labels_json}\n")
@@ -118,7 +120,12 @@ class Machine:
     def __call__(self, *args: str, limit: str, check: bool = True) -> str:
         self.calls.append(("docker", *args))
         if args[0] == "inspect":
-            return self.states.pop(0)
+            found = self.states.pop(0)
+            lost = [name for name in NAMES if f"/{name} " not in found]
+            if check and lost:  # обёртка docker оракула: код не 0 — красное хвостом stderr
+                tail = " | ".join(f"Error: No such object: {name}" for name in lost)
+                raise compose_mod.StepError(f"docker inspect — код 1: {tail}")
+            return found
         if args[0] == "exec":
             return self.queries.pop(0) + "\n"
         if args[:2] == ("volume", "ls"):
@@ -135,6 +142,8 @@ class Machine:
         self.calls.append(("sudo", *argv))
         self.given.append((limit, data))
         self.rooted.append((argv, dict(env or {})))
+        if argv[1] == "mask":
+            return subprocess.CompletedProcess(list(argv), 0, data or "", "")
         if argv[1] == "up":
             code, out = self.ups.pop(0)
             self.served.append((code, out))
@@ -259,6 +268,18 @@ REDS = [
     ),
     (put("states", 0, state(api="starting")), "первый up: api не здоров"),
     (
+        put("states", 0, state(missing=("ai-geo-audit-web-1",))),
+        "первый up: ai-geo-audit-web-1: нет контейнера",
+    ),
+    (
+        put("states", 1, state(missing=("ai-geo-audit-db-1",))),
+        "второй up: ai-geo-audit-db-1: нет контейнера",
+    ),
+    (
+        put("states", 2, state(missing=("ai-geo-audit-api-1",))),
+        "третий up: ai-geo-audit-api-1: нет контейнера",
+    ),
+    (
         spoil_read(0, lambda found: found["history"].clear()),
         "первый up: история — не одна строка «выкат» с метками, без копии: строк 0",
     ),
@@ -281,7 +302,7 @@ REDS = [
     ),
     (
         lambda machine: machine.ups.__setitem__(2, machine.ups[1]),
-        "третий up: код 0, отказа migrate нет; нет «прежний выкат» первых up",
+        "третий up: код 0, отказа migrate нет; итог: ок",
     ),
     (put("states", 2, state(moved="ai-geo-audit-api-1")), "третий up: Id api сменился"),
     (put("states", 2, state(api="unhealthy")), "третий up: api не здоров"),
@@ -352,7 +373,7 @@ def test_a401_red_before_teardown_keeps_its_reason(
     machine.answers["clean"] = (2, "")
     machine.ups[0] = (1, machine.ups[0][1])
     with pytest.raises(
-        compose_mod.StepError, match=r"^первый up: код 1; уборка: не снято — корни$"
+        compose_mod.StepError, match=r"^первый up: код 1; итог: ок; уборка: не снято — корни$"
     ):
         live(step, monkeypatch, machine)
 
@@ -393,3 +414,41 @@ def test_a401_skips_outside_a_pull_request_in_words(
             monkeypatch.setenv(name, value)
     assert live(step, monkeypatch, machine).startswith(said)
     assert machine.calls == []
+
+
+def refused_up(tmp_path: Path) -> tuple[int, str]:
+    """Настоящий отказ `up --rehearsal` ядра до стека — A400: `GITHUB_ACTIONS` не «true»."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.delenv("GITHUB_ACTIONS", raising=False)
+        ctx = stack_ctx(tmp_path, patch)
+        ctx.runner.become(rec.server_machine())
+        ctx.out = io.StringIO()
+        return tool.main(["up", rec.SHA, "--rehearsal"], ctx), ctx.out.getvalue()
+
+
+REFUSED = "итог: отказ — вход: режим репетиции — только на машине джобы CI"
+
+
+@pytest.mark.parametrize(("at", "label"), [(0, "первый up"), (1, "второй up")])
+def test_a401_up_refused_before_the_stack_names_its_result_line(
+    step: ModuleType | None,
+    monkeypatch: pytest.MonkeyPatch,
+    machine: Machine,
+    tmp_path: Path,
+    at: int,
+    label: str,
+) -> None:
+    """Разбор третьей 2026-12-02 (CI 46888987134): `up` отказал до стека — красное сразу, с кодом и
+    строкой «итог» его вывода под маской помощника, а не «No such object» сверки контейнеров:
+    контейнеры сверяются только после кода 0. Уборка — и тут."""
+    assert step is not None, STEP
+    code, said = refused_up(tmp_path / "refused")
+    assert (code, REFUSED in said) == (1, True)
+    machine.ups[at] = (code, said)
+    machine.states[at] = state(missing=NAMES)
+    with pytest.raises(compose_mod.StepError) as red:
+        live(step, monkeypatch, machine)
+    assert str(red.value) == f"{label}: код 1; {REFUSED}"
+    assert machine.modes()[-1] == "clean"
+    given = zip(machine.given, machine.modes(), strict=True)
+    assert [data for (_limit, data), mode in given if mode == "mask"] == [REFUSED]

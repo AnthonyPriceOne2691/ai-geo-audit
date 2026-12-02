@@ -79,8 +79,8 @@ def helper(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> ModuleType:
         ({"GITHUB_ACTIONS": None}, "только на машине джобы CI"),
         ({"GITHUB_ACTIONS": "false", "argv": ["owner"]}, "только на машине джобы CI"),
         ({"uid": 1001, "argv": ["clean"]}, "нужен root"),
-        ({"argv": ["drop"]}, "режим — roots, owner, read, leaks или clean"),
-        ({"argv": ["roots", "clean"]}, "режим — roots, owner, read, leaks или clean"),
+        ({"argv": ["drop"]}, "режим — roots, owner, read, leaks, mask или clean"),
+        ({"argv": ["roots", "clean"]}, "режим — roots, owner, read, leaks, mask или clean"),
         ({"NB_DECLARED_PORT": "порт"}, "нет в окружении: NB_DECLARED_PORT"),
     ],
     ids=["нет-CI", "CI-false", "не-root", "режим", "два-режима", "порт-соседа"],
@@ -283,6 +283,23 @@ def test_a183_live_helper_leaks_names_values_of_the_server_file(
     monkeypatch.setattr(sys, "stdin", io.StringIO("вывод up без значений\n"))
     assert helper.main(["leaks"]) == 0
     assert capsys.readouterr().out == "0\n"
+
+
+def test_a183_live_helper_mask_hides_values_in_a_line_to_print(
+    helper: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A183 (6в-2б, срез 3, разбор третьей 2026-12-02): `mask` — текст со входа, значения файла
+    сервера от шести знаков — «<значение>»; короткое значение и заметка — как были; так шаг
+    печатает строку отказа `up`. Файла сервера нет — отказ, текста нет."""
+    assert helper.main(["mask"]) == 2
+    assert "mask: FileNotFoundError" in capsys.readouterr().err
+    helper.SERVICE.mkdir()
+    rows = ["ALPHA=value-alpha", "WEB_PORT=18100", "# заметка=value-delta"]
+    (helper.SERVICE / ".env").write_text("".join(f"{row}\n" for row in rows), encoding="utf-8")
+    said = "итог: отказ — value-alpha, 18100, value-delta\n"
+    monkeypatch.setattr(sys, "stdin", io.StringIO(said))
+    assert helper.main(["mask"]) == 0
+    assert capsys.readouterr().out == "итог: отказ — <значение>, 18100, value-delta\n"
 
 
 def real_check(tmp_path: Path, port: int, subnet: str, **change: Any) -> tuple[int, str]:
