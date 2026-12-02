@@ -60,8 +60,9 @@ class _PublicPeerOnly(httpcore.AnyIOBackend):
 def _public_only_transport(verify: bool) -> httpx.AsyncBaseTransport:
     """Обычный транспорт httpx, но соединения открывает `_PublicPeerOnly`: своей настройки для этого
     у httpx нет, а пул пришлось бы собирать заново со всеми умолчаниями. Имена внутри библиотек
-    сменятся — упадёт тест на настоящем сокете (A429)."""
-    transport = httpx.AsyncHTTPTransport(verify=verify)
+    сменятся — упадёт тест на настоящем сокете (A429). `trust_env` у транспорта свой: включённый,
+    он берёт корни сертификатов из `SSL_CERT_FILE` и `SSL_CERT_DIR`, а не из certifi (проба 12)."""
+    transport = httpx.AsyncHTTPTransport(verify=verify, trust_env=False)
     transport._pool._network_backend = _PublicPeerOnly()
     return transport
 
@@ -109,7 +110,8 @@ def guarded_client(
     **foreign: object,
 ) -> httpx.AsyncClient:
     """Клиент для походов по чужим адресам: транспорт защиты, переходы по перенаправлениям с их
-    пределом, пределы операций и ответа — из настроек обхода; окружение (прокси) клиент не читает.
+    пределом, пределы операций и ответа — из настроек обхода; окружение — ни прокси, ни корни
+    сертификатов — не читают ни клиент, ни транспорт.
     `verify` идёт в транспорт: у клиента с готовым транспортом свой `verify` не действует (проба
     3б). Аргумент вне белого списка — `TypeError` словами до создания клиента, все имена разом."""
     if foreign:
