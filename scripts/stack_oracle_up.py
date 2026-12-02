@@ -197,7 +197,7 @@ def third_up(run: Run, sha: str, before: dict[str, Any], said: list[str]) -> str
     wrong += [] if len(copies) == 2 else [f"новой копии нет: копий {len(copies)}"]
     outcome = history[-1].get("outcome") if history else None
     if outcome != "отказ" or len(history) != 3:
-        wrong.append(f"последняя строка — {outcome}")
+        wrong.append(f"строк истории {len(history)}, последняя — {outcome}")
     tail = ("journalctl", "-o", "cat", "--no-pager", "-t", f"{PROJECT}-migrate", "--since", since)
     journal = root(*tail)
     if FAILED not in journal.stdout:
