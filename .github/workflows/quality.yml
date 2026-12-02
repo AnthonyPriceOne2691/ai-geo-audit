@@ -488,41 +488,47 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false  # токен не остаётся в .git/config (A100)
-      # ВРЕМЕННО — 6в-2б, проба Г к CI 46894868341 (том базы проекта `ai-geo-audit` до отказа
-      # первого `up`): заводит ли `docker compose run --rm --no-deps` том сервиса из `depends_on` —
-      # вывод третьей 2026-12-02 по чтению кода compose, проверить первым. Свой проект
-      # `c2b-probe-g`, маленький файл compose: db с именованным томом, app с `depends_on: db` и
-      # контроль solo без зависимостей; образ — db файла compose по дайджесту. Только на запросе,
-      # джобу не роняет; уборка — `down -v` своего проекта, сверка, что томов, сетей и контейнеров
-      # проекта не осталось, и образ, если его не было. Снимается тем же срезом: на его вершине
-      # шага нет.
-      - name: Проба Г — тома после compose run --no-deps (временно, 6в-2б)
+      # ВРЕМЕННО — 6в-2б, проба Д (решение ведущей 2026-12-02): разовый старт `up` без тома базы
+      # — третий файл compose со сбросом `depends_on: !reset []`. Свой проект `c2b-probe-d`,
+      # маленький файл compose: db с именованным томом и проверкой здоровья, app с `depends_on: db`
+      # в длинной форме, как у migrate; `run --rm -T --no-deps app` со сбросом — ждём томов 0,
+      # затем контроль без сброса — том 1, как в пробе Г (CI 46899919472); образ — db файла compose
+      # по дайджесту. Затем наши два файла и файл сброса: `config` с выбором migrate и api —
+      # `depends_on` пуст, тома `db-data` среди ресурсов нет; контроль — два файла. Только на
+      # запросе, джобу не роняет; уборка — `down -v` своего проекта, сверка остатка и образ, если
+      # его не было. Снимается тем же срезом: на его вершине шага нет.
+      - name: Проба Д — тома после compose run --no-deps со сбросом depends_on (временно, 6в-2б)
         if: github.event_name == 'pull_request'
         continue-on-error: true
         timeout-minutes: 5
         run: |
-          probe="$RUNNER_TEMP/probe-g"
+          probe="$RUNNER_TEMP/probe-d"
           mkdir -p "$probe"
           image="$(sed -n 's/^    image: \(postgres:.*\)$/\1/p' docker-compose.yml)"
           cat > "$probe/compose.yml" <<EOF
           services:
             db:
               image: $image
+              healthcheck:
+                test: ["CMD", "true"]
               volumes:
                 - db-data:/var/lib/postgresql/data
             app:
               image: $image
               depends_on:
-                - db
-              entrypoint: ["true"]
-            solo:
-              image: $image
+                db:
+                  condition: service_healthy
               entrypoint: ["true"]
           volumes:
             db-data:
           EOF
-          ours="label=com.docker.compose.project=c2b-probe-g"
-          compose() { docker compose -p c2b-probe-g -f "$probe/compose.yml" "$@"; }
+          cat > "$probe/reset.yml" <<'EOF'
+          services:
+            app:
+              depends_on: !reset []
+          EOF
+          ours="label=com.docker.compose.project=c2b-probe-d"
+          compose() { docker compose -p c2b-probe-d -f "$probe/compose.yml" "$@"; }
           counts() {
             volumes="$(docker volume ls -q --filter "$ours" | wc -l)"
             networks="$(docker network ls -q --filter "$ours" | wc -l)"
@@ -548,11 +554,41 @@ jobs:
           server="$(docker version --format '{{.Server.Version}}')"
           echo "== $(date -u +%H:%M:%SZ) docker $server, compose $(docker compose version --short)"
           echo "== образ был: $had; до run: $(counts)"
-          for service in solo app; do
-            code=0
-            compose run --rm -T --no-deps "$service" || code=$?
-            echo "== $(date -u +%H:%M:%SZ) run --rm -T --no-deps $service: код $code; $(counts)"
-            listed
+          code=0
+          compose -f "$probe/reset.yml" run --rm -T --no-deps app || code=$?
+          echo "== $(date -u +%H:%M:%SZ) run --no-deps app со сбросом: код $code; $(counts)"
+          listed
+          code=0
+          compose run --rm -T --no-deps app || code=$?
+          echo "== $(date -u +%H:%M:%SZ) run --no-deps app без сброса: код $code; $(counts)"
+          listed
+          cat > "$probe/one-off-start.yml" <<'EOF'
+          services:
+            migrate:
+              depends_on: !reset []
+            api:
+              depends_on: !reset []
+          EOF
+          cat > "$probe/show.py" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          deps = sorted(data["services"][sys.argv[2]].get("depends_on") or {})
+          names, volumes = sorted(data["services"]), sorted(data.get("volumes") or {})
+          print(f"   {sys.argv[2]}: сервисы {names}, depends_on {deps}, тома {volumes}")
+          PY
+          real=(-p c2b-probe-d -f docker-compose.yml -f docker-compose.prod.yml)
+          for service in migrate api; do
+            for files in two three; do
+              extra=()
+              if [ "$files" = three ]; then extra=(-f "$probe/one-off-start.yml"); fi
+              code=0
+              docker compose "${real[@]}" "${extra[@]}" config --no-interpolate --format json \
+                "$service" > "$probe/config.json" || code=$?
+              echo "== config $service, файлов: $files — код $code"
+              if [ "$code" = 0 ]; then
+                python3 -I "$probe/show.py" "$probe/config.json" "$service"
+              fi
+            done
           done
       - name: Оракул стека (A60–A67, A69, A73, A77–A84, A86–A89)
         run: python3 scripts/stack_oracle.py
