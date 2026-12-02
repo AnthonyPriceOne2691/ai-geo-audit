@@ -45,6 +45,84 @@ def base_images() -> dict[str, str]:
     return {service: compose_services()[service]["image"] for service in ("db", "redis")}
 
 
+#: Сброс compose `!reset` в разборе файла: при слиянии файлов значение снимается (пробы Г и Д).
+RESET = "<!reset>"
+
+
+class ComposeLoader(yaml.SafeLoader):
+    """Разбор файлов compose с тегами слияния: `!reset` — метка `RESET`, `!override` — значение
+    как есть."""
+
+
+def _reset(_loader: yaml.SafeLoader, _node: yaml.Node) -> str:
+    return RESET
+
+
+def _override(loader: yaml.SafeLoader, node: yaml.Node) -> Any:
+    if isinstance(node, yaml.MappingNode):
+        return loader.construct_mapping(node, deep=True)
+    if isinstance(node, yaml.SequenceNode):
+        return loader.construct_sequence(node, deep=True)
+    if isinstance(node, yaml.ScalarNode):
+        return loader.construct_scalar(node)
+    raise AssertionError(f"тег !override на узле {type(node).__name__}")
+
+
+ComposeLoader.add_constructor("!reset", _reset)
+ComposeLoader.add_constructor("!override", _override)
+
+
+@functools.cache
+def compose_file(relative: str) -> dict[str, Any]:
+    """Файл compose копии по пути от корня — с тегами слияния compose; файла нет — красное
+    словами, а не ошибкой чтения."""
+    path = ROOT / relative
+    if not path.is_file():
+        raise AssertionError(f"файла compose нет в копии: {relative}")
+    return dict(yaml.load(path.read_text(encoding="utf-8"), Loader=ComposeLoader) or {})
+
+
+def from_service(path: str) -> str:
+    """Путь файла команды compose от корня копии: всё после каталога сервиса `…/ai-geo-audit/` —
+    на машине теста каталог сервиса временный, файлы в нём — наши."""
+    parts = Path(path).parts
+    at = len(parts) - 1 - parts[::-1].index("ai-geo-audit")
+    return str(Path(*parts[at + 1 :]))
+
+
+def with_depends(files: list[str], service: str) -> set[str]:
+    """Сервис и все его `depends_on` по файлам команды — слиянием по порядку, `!reset` снимает:
+    набор compose до отбора `--no-deps`."""
+    merged: dict[str, set[str]] = {}
+    for relative in files:
+        for name, conf in (compose_file(relative).get("services") or {}).items():
+            if "depends_on" in conf:
+                given = conf["depends_on"]
+                merged[name] = set() if given == RESET else merged.get(name, set()) | set(given)
+    found: set[str] = set()
+    todo = [service]
+    while todo:
+        if (name := todo.pop()) not in found:
+            found.add(name)
+            todo.extend(merged.get(name, ()))
+    return found
+
+
+def named_volumes(files: list[str], services: set[str]) -> list[str]:
+    """Именованные тома сервисов набора: источник привязки объявлен в `volumes:` файла."""
+    declared = {name for relative in files for name in compose_file(relative).get("volumes") or {}}
+    found: list[str] = []
+    for relative in files:
+        for name, conf in (compose_file(relative).get("services") or {}).items():
+            if name not in services:
+                continue
+            for mount in conf.get("volumes") or ():
+                source = mount.split(":", 1)[0] if isinstance(mount, str) else mount.get("source")
+                if source in declared and source not in found:
+                    found.append(source)
+    return found
+
+
 def load_tool() -> ModuleType:
     """Модуль скрипта по пути файла; в `sys.modules` — до исполнения, этого ждут dataclasses."""
     spec = importlib.util.spec_from_file_location("deploy_tool", SCRIPT)
@@ -316,6 +394,7 @@ class FakeRunner:
             return self.raise_base_on_machine()
         if key and key.startswith("start "):
             self.start_networks(key.removeprefix("start "))
+            self.run_volumes(argv, key.removeprefix("start "))
         if key == "compose up" and self.on_up is not None:
             self.on_up()
         if key in self.answers:
@@ -356,6 +435,17 @@ class FakeRunner:
             if (name := f"ai-geo-audit_{short}") not in have:
                 self.networks.append(rec.network_line(name, "ai-geo-audit"))
                 have.add(name)
+
+    def run_volumes(self, argv: tuple[str, ...], service: str) -> None:
+        """`compose run --no-deps` заводит именованные тома сервиса и его `depends_on` по файлам
+        команды, которых нет, — до запуска контейнера, и на его отказе тоже: без сброса у migrate
+        и api — том db (проба Г, CI 46899919472), со сбросом `!reset` — ни одного (проба Д, CI
+        46904191776)."""
+        files = [from_service(argv[at + 1]) for at, arg in enumerate(argv) if arg == "--file"]
+        have = {json.loads(line)["name"] for line in self.volumes}
+        for short in named_volumes(files, with_depends(files, service)):
+            if (name := f"ai-geo-audit_{short}") not in have:
+                self.volumes.append(rec.volume_line(name, "ai-geo-audit"))
 
     def drop_network(self, name: str) -> Any:
         """`docker network rm`: к сети подключено чужое — код 1, иначе сети больше нет."""
