@@ -834,6 +834,9 @@ IMAGES = ("BACKEND_IMAGE", "WEB_IMAGE")
 #: Сервис образа: файл версии копии — образы живых api и web.
 SERVICES = dict(zip(IMAGES, ("api", "web"), strict=True))
 IMAGE_RE = re.compile(r"[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}")
+#: Метка репетиции — `docker tag` образа прогона `<путь>:<SHA>` (проба 1 6в-2а): только при
+#: `--rehearsal` на машине джобы CI (расхождение 10).
+REHEARSAL_RE = re.compile(r"[a-z0-9][a-z0-9._/:-]*:[0-9a-f]{40}")
 PORT_RE, LIMIT_RE = re.compile(r"[0-9]{1,5}"), re.compile(r"([0-9]+)([kmg]?)b?")
 #: Переменная compose: `${VAR}`, `${VAR:-умолчание}`, `${VAR-умолчание}`, `${VAR:?…}`, `$VAR`.
 VARIABLE_RE = re.compile(r"\$\{(\w+)(?:(:?-)([^}]*)|[^}]*)\}|\$(\w+)")
@@ -872,9 +875,15 @@ def verdict(topic: str, reasons: Sequence[str], fine: str = "ок") -> Line:
     return (topic, "отказ — " + "; ".join(reasons), True) if reasons else (topic, fine, False)
 
 
-def file_verdicts(ctx: Context, env: EnvFile) -> list[Line]:
-    """Файл сервера (A185), образы (A181, третья строка), пары «пароль — адрес» (A189, вторая:
-    после раскодирования `%XX`; адрес, что разборщики читают по-разному, судит старт, L32)."""
+def image_fits(ref: str, rehearsal: bool) -> bool:
+    """Строка образа «пишет выкат» — по дайджесту; метка — только на репетиции (расхождение 10)."""
+    return bool(IMAGE_RE.fullmatch(ref) or (rehearsal and REHEARSAL_RE.fullmatch(ref)))
+
+
+def file_verdicts(ctx: Context, env: EnvFile, rehearsal: bool) -> list[Line]:
+    """Файл сервера (A185), образы (A181, третья строка; на репетиции и метки — расхождение 10),
+    пары «пароль — адрес» (A189, вторая: после раскодирования `%XX`; адрес, что разборщики читают
+    по-разному, судит старт, L32)."""
     values, pairs = env.values, []
     for url, password in PAIRS.items():
         try:
@@ -885,7 +894,8 @@ def file_verdicts(ctx: Context, env: EnvFile) -> list[Line]:
         if given != values.get(password, ""):
             pairs.append(f"пароль в {url} не равен {password}")
     images = {name: values.get(name, "") for name in IMAGES}
-    bad = [f"{k}: не <путь>@sha256:<64 знака>" for k in IMAGES if not IMAGE_RE.fullmatch(images[k])]
+    form = "не <путь>@sha256:<64 знака>" + (" и не метка <путь>:<SHA>" if rehearsal else "")
+    bad = [f"{k}: {form}" for k in IMAGES if not image_fits(images[k], rehearsal)]
     first = ("образы", "образов ещё нет — первый выкат", False)
     problems = env_problems(env, owner=ctx.owner, may_be_empty=frozenset(IMAGES))
     lines = [verdict("файл окружения", problems)]
@@ -1166,13 +1176,14 @@ def machine_verdicts(ctx: Context, values: Env) -> list[Line]:
     ]
 
 
-def preflight(ctx: Context, rep: Report) -> EnvFile:
+def preflight(ctx: Context, rep: Report, rehearsal: bool = False) -> EnvFile:
     """Предполётная проверка в открытом ходе — одна для команд `check` и `up` (A185; A181, третья
     строка; A189, вторая строка; A187): строка на тему — «ок», отказ с причинами или названное
-    исключение; машину и соседа только читает. Отказ хоть в одной строке — отказ хода."""
+    исключение; машину и соседа только читает. Отказ хоть в одной строке — отказ хода. О
+    репетиции знает только от `up --rehearsal`: команда `check` метку не пускает никогда."""
     env = read_env(ctx.files, ctx.paths.env_file)
     site_name(env.values.get("SITE_DOMAIN", ""))  # A184: до любой команды
-    lines = file_verdicts(ctx, env)
+    lines = file_verdicts(ctx, env, rehearsal)
     for topic, text, _bad in lines:
         rep.line(f"{topic}: {text}")
     urls = env.values.get("NEIGHBOR_HEALTH_URLS", "")
@@ -1203,14 +1214,27 @@ SHA_RE, DIGEST_RE = re.compile(r"[0-9a-f]{40}"), re.compile(r"sha256:[0-9a-f]{64
 PART_RE = re.compile(r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*")
 
 
-def up_input(args: argparse.Namespace) -> None:
-    """Вход `up` (A187, первая строка): полный SHA и оба дайджеста — до любой команды."""
+def rehearsal_on(args: argparse.Namespace) -> bool:
+    """Режим репетиции (A400): флаг `--rehearsal` на машине джобы CI — `GITHUB_ACTIONS` ровно
+    «true», как у живых помощников; одна переменная режим не включает (расхождение 10)."""
+    return bool(args.rehearsal) and os.environ.get("GITHUB_ACTIONS") == "true"
+
+
+def up_input(args: argparse.Namespace, rehearsal: bool) -> None:
+    """Вход `up` (A187, первая строка): полный SHA и оба дайджеста — до любой команды; репетиция
+    — только на машине джобы CI (A400) и без дайджестов: образы прогона — по метке SHA."""
     problems = [] if SHA_RE.fullmatch(args.sha) else ["SHA — не 40 знаков hex строчными"]
+    if args.rehearsal and not rehearsal:
+        problems.append("режим репетиции — только на машине джобы CI")
     for flag, given in (
         ("--backend-digest", args.backend_digest),
         ("--web-digest", args.web_digest),
     ):
-        if given is None:
+        if args.rehearsal:
+            if given is not None:
+                why = "на репетиции не нужен — образы прогона по метке SHA; по реестру — 6в-5"
+                problems.append(f"{flag} {why}")
+        elif given is None:
             problems.append(f"нет {flag} — дайджест из итога публикации")
         elif not DIGEST_RE.fullmatch(given):
             problems.append(f"{flag} — не sha256:<64 знака hex>")
@@ -1312,6 +1336,17 @@ def pull_image(ctx: Context, role: str, path: str, sha: str, digest: str) -> str
             f"образ {role}: дайджест в реестре не тот, что в итоге публикации — {fix}"
         )
     return f"{path}@{digest}"
+
+
+def rehearsal_image(ctx: Context, role: str, path: str, sha: str) -> str:
+    """Образ `role` репетиции (расхождение 10): метка `docker tag` образа прогона `<путь>:<SHA>` на
+    машине, без реестра — `RepoDigests` у неё на раннере пуст (проба 1 6в-2а). Возвращает метку."""
+    label = f"{path}:{sha}"
+    if ctx.runner.run(("docker", "image", "inspect", "--format", "{{.Id}}", label)).code:
+        raise RefusedError(
+            f"образ {role}: метки репетиции нет на машине — docker tag образа прогона"
+        )
+    return label
 
 
 def stack_config(ctx: Context) -> tuple[str, dict[str, Any]]:
@@ -1800,19 +1835,26 @@ def api_state(ctx: Context) -> str:
 
 
 def checked_images(
-    ctx: Context, rep: Report, args: argparse.Namespace, paths: Sequence[str]
+    ctx: Context, rep: Report, args: argparse.Namespace, paths: Sequence[str], rehearsal: bool
 ) -> tuple[str, Snapshot, list[str], dict[str, Any]]:
     """Порядок A187 до копии: `deploy.py check` → снимок соседа → backend и web по метке SHA со
-    сверкой дайджестов → db и redis, только если их нет → правила `--prod` в образе → разовый
-    старт. Снимок соседа после — в конце `up` (A186): адреса, снимок до, ссылки и конфиг."""
-    urls = preflight(ctx, rep).values.get("NEIGHBOR_HEALTH_URLS", "")
+    сверкой дайджестов (на репетиции — метки прогона на машине) → db и redis, только если их нет
+    → правила `--prod` в образе → разовый старт. Снимок соседа после — в конце `up` (A186):
+    адреса, снимок до, ссылки и конфиг."""
+    urls = preflight(ctx, rep, rehearsal).values.get("NEIGHBOR_HEALTH_URLS", "")
     before = neighbor_snapshot(ctx, urls)
-    digests = (args.backend_digest, args.web_digest)
-    refs = [
-        pull_image(ctx, role, path, args.sha, digest)
-        for role, path, digest in zip(("backend", "web"), paths, digests, strict=True)
-    ]
-    rep.line("образы backend и web: скачаны по метке SHA, дайджесты сверены")
+    roles, digests = ("backend", "web"), (args.backend_digest, args.web_digest)
+    if rehearsal:
+        refs = [
+            rehearsal_image(ctx, r, path, args.sha) for r, path in zip(roles, paths, strict=True)
+        ]
+        rep.line("образы backend и web: метки репетиции на машине, без реестра")
+    else:
+        refs = [
+            pull_image(ctx, role, path, args.sha, digest)
+            for role, path, digest in zip(roles, paths, digests, strict=True)
+        ]
+        rep.line("образы backend и web: скачаны по метке SHA, дайджесты сверены")
     raw, config = stack_config(ctx)
     rep.line(f"образы db и redis: {base_images(ctx, config)}")
     rep.line(f"правила --prod в образе: {prod_rules(ctx, refs[0], raw)}")
@@ -1847,8 +1889,9 @@ def not_read(what: str, number: int = 0) -> HistoryError:
     return HistoryError(f"история выкатов не прочитана — {what}{where}; поправить руками")
 
 
-def fields_fit(row: dict[str, Any]) -> bool:
-    """Поля строки — ключи своего исхода и их вид (спека, In scope)."""
+def fields_fit(row: Mapping[str, Any], rehearsal: bool) -> bool:
+    """Поля строки — ключи своего исхода и их вид (спека, In scope); образы — по дайджесту, метка —
+    только на репетиции: пятое место границы расхождения 10."""
     outcome = row.get("outcome")
     if not isinstance(outcome, str) or frozenset(row) != HISTORY_KEYS.get(outcome, frozenset()):
         return False
@@ -1861,28 +1904,31 @@ def fields_fit(row: dict[str, Any]) -> bool:
         done = row["done"]
         texts = isinstance(done, list) and all(isinstance(item, str) for item in done)
         return texts and isinstance(row["why"], str)
-    refs = all(isinstance(row[key], str) and row[key] for key in ("backend", "web"))
+    refs = all(
+        isinstance(row[k], str) and image_fits(row[k], rehearsal) for k in ("backend", "web")
+    )
     copy = row["copy"]
     return refs and (copy is None or (isinstance(copy, str) and bool(COPY_RE.fullmatch(copy))))
 
 
-def history_row(line: str, number: int) -> dict[str, Any]:
+def history_row(line: str, number: int, rehearsal: bool) -> dict[str, Any]:
     if not line:
         raise not_read("пустая строка", number)
     try:
         row = json.loads(line)
     except ValueError:
         raise not_read("не JSON", number) from None
-    if not isinstance(row, dict) or not fields_fit(row):
+    if not isinstance(row, dict) or not fields_fit(row, rehearsal):
         raise not_read("поля не того вида", number)
     if canonical(row) != f"{line}\n":
         raise not_read("не каноническая запись", number)
     return row
 
 
-def read_history(ctx: Context) -> list[dict[str, Any]]:
+def read_history(ctx: Context, rehearsal: bool) -> list[dict[str, Any]]:
     """A422: история — строго: свой обычный файл, владелец root, 600, UTF-8, деление только по
-    `\\n`, строка — каноническая запись своих полей; файла нет — выкатов не было."""
+    `\\n`, строка — каноническая запись своих полей; файла нет — выкатов не было. Строка с меткой
+    читается только на репетиции."""
     try:
         text, info = ctx.files.read(ctx.paths.history)
     except FileNotFoundError:
@@ -1900,7 +1946,7 @@ def read_history(ctx: Context) -> list[dict[str, Any]]:
     *whole, rest = text.split("\n")
     if rest:
         raise not_read("нет перевода строки в конце", len(whole) + 1)
-    return [history_row(line, number) for number, line in enumerate(whole, 1)]
+    return [history_row(line, number, rehearsal) for number, line in enumerate(whole, 1)]
 
 
 def previous_line(rows: list[dict[str, Any]] | None) -> str:
@@ -1934,9 +1980,12 @@ def failure(exc: BaseException) -> str:
     return str(exc) if isinstance(exc, RefusedError) else type(exc).__name__
 
 
-def deploy_line(ctx: Context, record: Mapping[str, Any]) -> None:
+def deploy_line(ctx: Context, record: Mapping[str, Any], rehearsal: bool) -> None:
     """A420: «выкат» — последним шагом удачного `up`; не записалась — отказ с готовой строкой для
-    ручной дописи, код 1; «стек поднят» остаётся строкой выше."""
+    ручной дописи, код 1; «стек поднят» остаётся строкой выше. Строку, что `up` сам не прочтёт
+    (метка вне репетиции), не пишет — и не предлагает дописать."""
+    if not fields_fit(record, rehearsal):
+        raise HistoryError("история не записана — поля не того вида")
     try:
         add_history(ctx, record)
     except (OSError, RefusedError) as exc:
@@ -1971,14 +2020,16 @@ def cmd_up(ctx: Context, args: argparse.Namespace) -> int:
     with session(ctx, "up") as rep:
         done: list[str] = []
         known: list[dict[str, Any]] | None = None
+        rehearsal = rehearsal_on(args)
         try:
-            known = read_history(ctx)
-            up_input(args)
+            known = read_history(ctx, rehearsal)
+            up_input(args, rehearsal)
             tree_on(ctx, args.sha)
             script = roles_script(ctx)
             paths = image_paths(git(ctx, "remote", "get-url", "origin"))  # \n убирает urlsplit
-            rep.line("вход сверен: SHA, оба дайджеста, дерево на SHA, адрес origin")
-            urls, before, refs, config = checked_images(ctx, rep, args, paths)
+            said = "репетиция без дайджестов" if rehearsal else "оба дайджеста"
+            rep.line(f"вход сверен: SHA, {said}, дерево на SHA, адрес origin")
+            urls, before, refs, config = checked_images(ctx, rep, args, paths, rehearsal)
             env = images_env(refs)
             copied = predeploy_copy(ctx, rep, args.sha, env, config, done)
             raise_base(ctx, rep, env, done, script)
@@ -1990,7 +2041,7 @@ def cmd_up(ctx: Context, args: argparse.Namespace) -> int:
             rep.line(line)
             rep.line("стек поднят; сверки в этой версии нет — 6в-3")
             ours = {"backend": refs[0], "web": refs[1], "copy": copied or None}
-            deploy_line(ctx, history_record(args.sha, DEPLOYED, **ours))
+            deploy_line(ctx, history_record(args.sha, DEPLOYED, **ours), rehearsal)
         except RefusedError as exc:
             if done and not isinstance(exc, HistoryError):
                 why = {"done": list(done), "why": str(exc)}
@@ -2026,8 +2077,11 @@ ARGUMENTS: dict[str, tuple[tuple[str, str], ...]] = {
         ("sha", "полный SHA выката — 40 знаков hex"),
         ("--backend-digest", "дайджест образа backend из итога публикации"),
         ("--web-digest", "дайджест образа web из итога публикации"),
+        ("--rehearsal", "репетиция на машине джобы CI: образы прогона по метке SHA, без реестра"),
     ),
 }
+#: Флаги без значения.
+SWITCHES = frozenset({"--rehearsal"})
 
 
 def main(argv: Sequence[str] | None = None, ctx: Context | None = None) -> int:
@@ -2036,7 +2090,10 @@ def main(argv: Sequence[str] | None = None, ctx: Context | None = None) -> int:
     for name, (_command, summary) in COMMANDS.items():
         sub = commands.add_parser(name, help=summary)
         for argument, about in ARGUMENTS.get(name, ()):
-            sub.add_argument(argument, help=about)
+            if argument in SWITCHES:
+                sub.add_argument(argument, help=about, action="store_true")
+            else:
+                sub.add_argument(argument, help=about)
     args = parser.parse_args(argv)
     try:
         return COMMANDS[args.command][0](ctx or Context(), args)
