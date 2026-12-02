@@ -122,6 +122,8 @@ describe('F43: волна не копится', () => {
     expect(waves(button)).toHaveLength(1);
     firstWave(button).dispatchEvent(new Event('animationend', { bubbles: true }));
     expect(waves(button)).toHaveLength(0);
+    // Срок волны снят вместе с ней: висящего таймера на удалённый узел не остаётся.
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('F43: без конца анимации волна уходит через 650 мс, не раньше', () => {
