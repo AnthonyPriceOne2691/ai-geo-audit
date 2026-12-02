@@ -7,10 +7,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import socket
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from typing import Any
 
 import httpx
@@ -71,19 +72,35 @@ def _info(address: str, port: Any) -> tuple[Any, ...]:
     return (socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port or 0))
 
 
+class Slices(httpx.AsyncByteStream):
+    """Тело кусками по `size` байт — как с сети мелкими пакетами."""
+
+    def __init__(self, body: bytes, size: int) -> None:
+        self.body, self.size = body, size
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for start in range(0, len(self.body), self.size):
+            yield self.body[start : start + self.size]
+
+
 class Site(httpx.AsyncBaseTransport):
     """Сайт: ответ по «хост/путь» — код и заголовки, тело — `body`; иного пути нет — 200.
-    `requests` — запросы, которые дошли до внутреннего транспорта."""
+    `requests` — запросы, которые дошли до внутреннего транспорта. Тело — потоком, как с сети, с
+    `Content-Length`: ответ с `content=` httpx читает и распаковывает сразу, сам (проба 13);
+    `piece` — кусок сети в байтах, 0 — тело одним куском."""
 
     def __init__(self, routes: dict[str, tuple[int, dict[str, str]]] | None = None) -> None:
         self.routes = dict(routes or {})
         self.body = b"ok"
+        self.piece = 0
         self.requests: list[httpx.Request] = []
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
         status, headers = self.routes.get(f"{request.url.host}{request.url.path}", (200, {}))
-        return httpx.Response(status, headers=headers, content=self.body, request=request)
+        headers = {"Content-Length": str(len(self.body)), **headers}
+        stream = Slices(self.body, self.piece) if self.piece else httpx.ByteStream(self.body)
+        return httpx.Response(status, headers=headers, stream=stream, request=request)
 
 
 class Router(httpx.AsyncBaseTransport):
@@ -104,13 +121,18 @@ class Router(httpx.AsyncBaseTransport):
         await self.real.aclose()
 
 
+#: Ответ службы сценарием: читает и пишет сам, возвращается, когда клиент закрыл соединение.
+Script = Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]]
+
+
 class InnerService:
     """Внутренняя служба: настоящий сокет на `127.0.0.1`, считает соединения и принятые байты;
-    отвечает `ok` или, с `silent`, принимает и молчит; `client_closed` — клиент закрыл соединение,
-    пока служба молчала."""
+    отвечает `ok`, или, с `silent`, принимает и молчит, или — сценарием `answer`; `client_closed` —
+    клиент закрыл соединение, пока служба молчала или шла по сценарию."""
 
-    def __init__(self, *, silent: bool = False) -> None:
+    def __init__(self, *, silent: bool = False, answer: Script | None = None) -> None:
         self.silent = silent
+        self.answer = answer
         self.connections = 0
         self.received = 0
         self.client_closed = asyncio.Event()
@@ -141,6 +163,11 @@ class InnerService:
         if self.silent:
             if not await reader.read():
                 self.client_closed.set()
+            return
+        if self.answer is not None:
+            with contextlib.suppress(ConnectionError):
+                await self.answer(reader, writer)
+            self.client_closed.set()
             return
         writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
         await writer.drain()

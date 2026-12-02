@@ -60,6 +60,7 @@ CASES = [
     ("API_TRUSTED_PROXIES", "10.9.9.9", config.ApiSettings, "trusted_proxies_text", "10.9.9.9"),
     ("ALERT_TELEGRAM_BOT_TOKEN", "123:bot-token-x", config.AlertSettings, "bot_token", None),
     ("ALERT_TELEGRAM_CHAT_ID", "-1009", config.AlertSettings, "chat_id", "-1009"),
+    ("CRAWL_MAX_RESPONSE_BYTES", "65536", config.CrawlSettings, "max_response_bytes", 65536),
     ("CRAWL_TIMEOUT_SECONDS", "2", config.CrawlSettings, "timeout_seconds", 2),
     ("CRAWL_DEADLINE_SECONDS", "45", config.CrawlSettings, "deadline_seconds", 45),
     ("CRAWL_MAX_REDIRECTS", "5", config.CrawlSettings, "max_redirects", 5),

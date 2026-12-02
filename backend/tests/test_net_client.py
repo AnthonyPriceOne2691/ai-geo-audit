@@ -72,21 +72,32 @@ async def test_a427_not_opened_catches_each_way_a_page_does_not_open(
 
 
 def test_a431_crawl_settings_defaults_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A431: без переменных — 15, 30, 10; переменные читаются по имени."""
+    """A431: без переменных — 10485760, 15, 30, 10; переменные читаются по имени."""
     defaults = config.CrawlSettings()
-    assert (defaults.timeout_seconds, defaults.deadline_seconds, defaults.max_redirects) == (
-        15,
-        30,
-        10,
-    )
+    assert (
+        defaults.max_response_bytes,
+        defaults.timeout_seconds,
+        defaults.deadline_seconds,
+        defaults.max_redirects,
+    ) == (10_485_760, 15, 30, 10)
+    monkeypatch.setenv("CRAWL_MAX_RESPONSE_BYTES", "65536")
     monkeypatch.setenv("CRAWL_TIMEOUT_SECONDS", "2")
     monkeypatch.setenv("CRAWL_DEADLINE_SECONDS", "5")
     monkeypatch.setenv("CRAWL_MAX_REDIRECTS", "3")
     read = config.CrawlSettings()
-    assert (read.timeout_seconds, read.deadline_seconds, read.max_redirects) == (2, 5, 3)
+    assert (read.max_response_bytes, read.timeout_seconds, read.deadline_seconds) == (65536, 2, 5)
+    assert read.max_redirects == 3
 
 
 BAD = {
+    "потолок 65535": (
+        {"CRAWL_MAX_RESPONSE_BYTES": "65535"},
+        "CRAWL_MAX_RESPONSE_BYTES — от 65536 до 104857600 байт, а не 65535",
+    ),
+    "потолок 104857601": (
+        {"CRAWL_MAX_RESPONSE_BYTES": "104857601"},
+        "CRAWL_MAX_RESPONSE_BYTES — от 65536 до 104857600 байт, а не 104857601",
+    ),
     "операция 0,5": (
         {"CRAWL_TIMEOUT_SECONDS": "0.5"},
         "CRAWL_TIMEOUT_SECONDS — от 1 до 120 с, а не 0,5",
@@ -110,6 +121,8 @@ BAD = {
     ),
 }
 GOOD = {
+    "потолок 65536": {"CRAWL_MAX_RESPONSE_BYTES": "65536"},
+    "потолок 104857600": {"CRAWL_MAX_RESPONSE_BYTES": "104857600"},
     "операция 1": {"CRAWL_TIMEOUT_SECONDS": "1"},
     "операция 120": {"CRAWL_TIMEOUT_SECONDS": "120", "CRAWL_DEADLINE_SECONDS": "120"},
     "ответ 1 при операции 1": {"CRAWL_TIMEOUT_SECONDS": "1", "CRAWL_DEADLINE_SECONDS": "1"},
@@ -144,6 +157,7 @@ def test_a431_good_edge_passes(monkeypatch: pytest.MonkeyPatch, env: dict[str, s
         "CRAWL_DEADLINE_SECONDS": "deadline_seconds",
     }
     fields["CRAWL_MAX_REDIRECTS"] = "max_redirects"
+    fields["CRAWL_MAX_RESPONSE_BYTES"] = "max_response_bytes"
     assert {name: getattr(settings, fields[name]) for name in env} == {
         name: float(value) for name, value in env.items()
     }
@@ -151,13 +165,14 @@ def test_a431_good_edge_passes(monkeypatch: pytest.MonkeyPatch, env: dict[str, s
 
 async def test_a431_client_takes_its_limits_from_crawl_settings() -> None:
     """A431: клиент при умолчаниях — транспорт `GuardedTransport`, переходы включены, предел 10,
-    пределы операций — 15 с, ответа — 30 с, проверка сертификата — `CERT_REQUIRED` с проверкой
-    имени; у транспорта без аргументов — тоже."""
+    пределы операций — 15 с, ответа — 30 с, потолок — 10 МБ, проверка сертификата —
+    `CERT_REQUIRED` с проверкой имени; у транспорта без аргументов — тоже."""
     async with guarded_client() as client:
         guard = client._transport
         assert isinstance(guard, GuardedTransport)
         assert (client.follow_redirects, client.max_redirects) == (True, 10)
         assert (client.timeout, guard.deadline) == (httpx.Timeout(15), 30)
+        assert guard.max_response_bytes == 10_485_760
         context = guard._inner._pool._ssl_context  # type: ignore[attr-defined]
         assert (context.verify_mode, context.check_hostname) == (ssl.CERT_REQUIRED, True)
     bare = GuardedTransport()
