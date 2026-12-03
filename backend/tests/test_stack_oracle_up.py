@@ -451,6 +451,39 @@ def test_a401_roots_refused_is_red_without_teardown(
     assert machine.images == list(TAGGED.values())
 
 
+def test_a401_origin_not_of_github_form_is_red_before_any_command(
+    step: ModuleType | None, monkeypatch: pytest.MonkeyPatch, machine: Machine
+) -> None:
+    """Путь меток — ядром выката от `origin` клона джобы (расхождение 10): адрес не вида
+    https://github.com/<владелец>/<имя> — красное с отказом ядра до меток и корней: шаг ничего
+    не тронул."""
+    assert step is not None, STEP
+    plain = ORIGIN.replace("https://", "http://", 1)
+    monkeypatch.setattr(step, "git", lambda *argv: rec.SHA if argv[0] == "rev-parse" else plain)
+    with pytest.raises(compose_mod.StepError) as red:
+        live(step, monkeypatch, machine)
+    form = "https://github.com/<владелец>/<имя>"
+    assert str(red.value) == f"адрес origin клона: адрес origin — не {form}: схема не https"
+    assert (machine.calls, machine.images) == ([], [])
+
+
+def test_a401_git_reads_the_job_clone_and_names_its_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """`git` шага только читает клон джобы — `git -C <клон>`: ответ без перевода строки; код не 0
+    — красное с подкомандой и кодом; `git` не запустился — с именем сбоя, без текста исключения."""
+    module = importlib.import_module("stack_oracle_up")
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "remote", "add", "origin", ORIGIN], check=True)
+    monkeypatch.setattr(module, "CLONE", tmp_path)
+    assert module.git("remote", "get-url", "origin") == ORIGIN
+    with pytest.raises(compose_mod.StepError, match=r"^git rev-parse: код 128$"):
+        module.git("rev-parse", "HEAD")
+    monkeypatch.setenv("PATH", "")
+    with pytest.raises(compose_mod.StepError, match=r"^git remote: FileNotFoundError$"):
+        module.git("remote", "get-url", "origin")
+
+
 @pytest.mark.parametrize(
     ("env", "said"),
     [

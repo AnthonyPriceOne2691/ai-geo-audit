@@ -252,6 +252,26 @@ def test_a186_core_missing_in_the_copy_is_red(tmp_path: Path) -> None:
         module.load_core(SimpleNamespace(copy=tmp_path))
 
 
+def test_a401_live_up_takes_the_core_of_the_copy_of_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A401: шаг таблицы — живой подъём на ядре копии прогона: путь меток образов — её
+    `image_paths`, а не ядра машины; строка шага — итог подъёма."""
+    module = importlib.import_module("stack_oracle_deploy")
+    seen: list[tuple[Any, ModuleType]] = []
+
+    def live_up(run: Any, core: ModuleType) -> str:
+        seen.append((run, core))
+        return "итог подъёма"
+
+    monkeypatch.setattr(module, "step_live_up", live_up)
+    run = SimpleNamespace(copy=dbtools.ROOT)
+    assert module.step_live_up_on_core(run) == "итог подъёма"
+    [(given, core)] = seen
+    assert given is run
+    assert Path(core.__file__) == dbtools.ROOT / "deploy" / "deploy.py"
+
+
 def test_a186_a189_step_on_the_live_stack_after_web_and_before_hardening() -> None:
     """A186, A189: шаг — на живом стеке после шагов web (адрес web отвечает) и до шагов защиты
     стека; в таблице один, с номерами A186 и A189; следующим шагам он не нужен. За ним — живой
