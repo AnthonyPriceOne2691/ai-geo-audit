@@ -102,6 +102,17 @@ def test_a3_short_secret_is_refused(monkeypatch: pytest.MonkeyPatch, master_key:
     assert [(p.env_name, "короче 32 байт" in p.why) for p in found] == [("JWT_SECRET", True)]
 
 
+def test_a3_secret_rule_counts_bytes_on_both_sides_of_32() -> None:
+    """A3: открытое правило секрета (`secret_problem`, шаг 0 Ч1.7б) — ровно 32 байта годны, 31 —
+    «короче 32 байт»; 16 кириллических букв — те же 32 байта: счёт по байтам UTF-8, не по знакам."""
+    purpose = "подпись пропусков"
+    assert sc.secret_problem("JWT_SECRET", "a" * 32, purpose) is None
+    assert sc.secret_problem("JWT_SECRET", "щ" * 16, purpose) is None
+    assert sc.secret_problem("JWT_SECRET", "a" * 31, purpose) == sc.Problem(
+        "JWT_SECRET", "короче 32 байт — подпись пропусков"
+    )
+
+
 def test_a3_master_key_file_must_exist(monkeypatch: pytest.MonkeyPatch, master_key: str) -> None:
     """A3: путь к мастер-ключу задан, а файла нет — отказ с этим путём."""
     env = full_env(master_key) | {"KEYS_MASTER_KEY_FILE": "/nonexistent/master.key"}
@@ -203,14 +214,15 @@ GOOD = [
     db("pa%40ss-word-123456"),
     db("pass-word-123456", "db:5432/au%2Fdit", user="audit%5Fmigrate"),
     db(quote("пароль-длин1")),
+    db("pass-word-123456", "/audit?host=/run/postgresql"),
 ]
 
 
 @pytest.mark.parametrize("url", GOOD)
 def test_a21_good_db_urls_pass_both_parsers(monkeypatch: pytest.MonkeyPatch, url: str) -> None:
     """A21: годные адреса — заглавные в имени хоста, IPv6 в скобках, без порта, параметры после
-    «?», `%40` в пароле, имя и база в процентной записи, пароль кириллицей в 12 знаков — старт:
-    сверка двух разборщиков не даёт ложного отказа."""
+    «?», `%40` в пароле, имя и база в процентной записи, пароль кириллицей в 12 знаков, адрес без
+    хоста (сокет в параметре `host`) — старт: сверка двух разборщиков не даёт ложного отказа."""
     assert prod(monkeypatch, "migrate", DATABASE_URL=url) == []
 
 
