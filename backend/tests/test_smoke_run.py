@@ -948,12 +948,12 @@ def test_a379_leader_identity_does_not_depend_on_the_language_of_the_run(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A379, L97: время старта и команда лидера — одна строка при любом языке прогона: запись под
-    одним `LC_ALL` и сверка под другим совпадают (проба второй проверяющей: C, ru_RU.UTF-8 и
+    одним `LC_ALL` и сверка под другим совпадают (проба второй проверяющей: C, de_DE.UTF-8 и
     en_GB.UTF-8 давали три разные строки)."""
     server = subprocess.Popen(SLEEPER, start_new_session=True)
     found = []
     try:
-        for language in ("C", "ru_RU.UTF-8", "en_GB.UTF-8"):
+        for language in ("C", "de_DE.UTF-8", "en_GB.UTF-8"):
             monkeypatch.setenv("LC_ALL", language)
             monkeypatch.setenv("LANG", language)
             found.append(smoke_run.identity(server.pid))
