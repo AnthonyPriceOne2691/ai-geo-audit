@@ -22,6 +22,8 @@ import dbtools
 import deploy_records as rec
 import pytest
 from deploy_fakes import ROOT, make_ctx, server_values, tool, write_env
+from test_deploy_raise import stack_ctx
+from test_deploy_up import PATH, TAGGED, up
 
 sys.path.insert(0, str(dbtools.ROOT / "scripts"))
 compose_mod = importlib.import_module("stack_oracle_compose")
@@ -305,6 +307,50 @@ def test_a183_live_helper_mask_hides_values_in_a_line_to_print(
     monkeypatch.setattr(sys, "stdin", io.StringIO(said))
     assert helper.main(["mask"]) == 0
     shown = "итог: отказ — <значение>, <значение>, <значение>, 18100, value-delta\n"
+    assert capsys.readouterr().out == shown
+
+
+def test_a183_a188_live_helper_leaks_after_a_rehearsal_up_skips_the_image_refs(
+    helper: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A183, A188 (6в-2б, срез 3; CI 46912749890 — «значения в выводе, истории или журнале хода:
+    BACKEND_IMAGE, WEB_IMAGE»; решение ведущей 2026-12-03): первый `up --rehearsal` на чистой
+    машине — ядро настоящее, машина подставная, её корни — корни помощника — пишет метки образов
+    в файл сервера и в строку истории «выкат»; `leaks` по выводу `up`, истории и журналу хода —
+    «0»: ссылки на образы пишет история (A188), иных значений файла сервера там нет."""
+    ctx = stack_ctx(tmp_path, monkeypatch)
+    ctx.runner.become(rec.server_machine())
+    ctx.runner.volumes = []
+    for label in TAGGED.values():
+        ctx.runner.images[label] = (0, rec.repo_digests())
+    assert up(ctx, rec.SHA, "--rehearsal")[0] == 0
+    history = [json.loads(row) for row in ctx.paths.history.read_text("utf-8").splitlines()]
+    assert [(row["backend"], row["web"]) for row in history] == [(TAGGED["backend"], TAGGED["web"])]
+    capsys.readouterr()
+    monkeypatch.setattr(sys, "stdin", io.StringIO(ctx.out.getvalue()))
+    assert helper.main(["leaks"]) == 0
+    assert capsys.readouterr().out == "0\n"
+
+
+def test_a183_a188_live_helper_mask_leaves_the_image_refs_by_their_names(
+    helper: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A183, A188 (6в-2б, срез 3; решение ведущей 2026-12-03): ссылки на образы `BACKEND_IMAGE` и
+    `WEB_IMAGE` файла сервера пишет и строка истории «выкат» (A188) — `mask` оставляет их как есть;
+    исключение — ровно по этим именам: ссылка того же вида под иным именем (`BACKEND_IMAGE_OLD`
+    владельца) — под маской, как прочие значения от шести знаков."""
+    helper.SERVICE.mkdir()
+    old = f"{PATH}-backend:{'0' * 40}"
+    rows = [f"BACKEND_IMAGE={TAGGED['backend']}", f"WEB_IMAGE={TAGGED['web']}"]
+    rows += [f"BACKEND_IMAGE_OLD={old}", "ALPHA=value-alpha"]
+    (helper.SERVICE / ".env").write_text("".join(f"{row}\n" for row in rows), encoding="utf-8")
+    said = f"итог: отказ — {TAGGED['backend']}, {TAGGED['web']}, {old}, value-alpha\n"
+    monkeypatch.setattr(sys, "stdin", io.StringIO(said))
+    assert helper.main(["mask"]) == 0
+    shown = f"итог: отказ — {TAGGED['backend']}, {TAGGED['web']}, <значение>, <значение>\n"
     assert capsys.readouterr().out == shown
 
 
