@@ -2,10 +2,13 @@
 следующий запрос того же клиента проходит; настройки обхода с границами с обеих сторон и клиент
 при умолчаниях; набор ловушек тремя путями — внутрь ни одного соединения; белый список аргументов
 фабрики, `verify` доходит до TLS; окружение — ни прокси, ни корни сертификатов — не читают ни
-клиент, ни транспорт. Тексты — строками спеки, целиком."""
+клиент, ни транспорт. Сверх примеров спеки: закрытый клиент закрывает соединения своего пула.
+Тексты — строками спеки, целиком."""
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import ssl
 from collections.abc import Callable
 from pathlib import Path
@@ -18,7 +21,7 @@ from pydantic import ValidationError
 from test_net_addresses import FAILURES, INNER_ADDRESSES, SERVICE
 
 from ai_geo_audit import config
-from ai_geo_audit.net import transport
+from ai_geo_audit.net import addresses, transport
 from ai_geo_audit.net.addresses import NameNotResolvedError, UnsafeUrlError
 from ai_geo_audit.net.transport import NOT_OPENED, GuardedTransport, guarded_client
 from ai_geo_audit.refusal import invalid_settings
@@ -178,6 +181,32 @@ async def test_a431_client_takes_its_limits_from_crawl_settings() -> None:
     bare = GuardedTransport()
     assert bare._inner._pool._ssl_context.verify_mode == ssl.CERT_REQUIRED  # type: ignore[attr-defined]
     await bare.aclose()
+
+
+async def keep_alive(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    """«ok» без `Connection: close`: соединение остаётся в пуле, пока клиент его не закроет."""
+    writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+    await writer.drain()
+    await reader.read()
+
+
+async def test_closed_client_closes_the_connection_its_pool_kept(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """После ответа пул транспорта держит свободное соединение со службой; клиент фабрики закрыт —
+    служба видит закрытие в пределах 1 с: закрытие клиента доходит через транспорт защиты до пула.
+    Адрес службы — публичный подменой правила. Сверх примеров спеки."""
+    monkeypatch.setattr(addresses, "is_inner", lambda address: False)
+    async with InnerService(answer=keep_alive) as service:
+        async with guarded_client() as client:
+            assert (await client.get(f"http://127.0.0.1:{service.port}/")).text == "ok"
+            kept = client._transport._inner._pool.connections  # type: ignore[attr-defined]
+            kept_idle = [connection.is_idle() for connection in kept]
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(service.client_closed.wait(), timeout=1)
+        closed_with_the_client = service.client_closed.is_set()
+    assert kept_idle == [True]
+    assert closed_with_the_client
 
 
 async def test_a432_trap_set_never_reaches_inside(

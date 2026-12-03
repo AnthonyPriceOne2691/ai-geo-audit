@@ -2,7 +2,9 @@
 каждый кусок тела — служба молчит, капает по байту, замирает посреди тела, распознаватель спит:
 `ResponseDeadlineError` в рамке времени (L226), соединение закрыто, отказ несёт свой запрос и без
 клиента; быстрый ответ — 200; чужой `TimeoutError` до предела — до заголовков и посреди тела — как
-есть. Предел ответа 0,3 с, пределы операций 5 с; адрес службы — публичный подменой правила."""
+есть. Сверх примеров спеки: заголовки медленные, тело капает после них — срок тот же, от начала
+запроса. Предел ответа 0,3 с, у медленных заголовков — 0,6 с; пределы операций 5 с; адрес службы —
+публичный подменой правила."""
 
 from __future__ import annotations
 
@@ -108,6 +110,33 @@ async def test_a435_slow_body_is_cut_at_the_deadline(answer: Script) -> None:
         await asyncio.wait_for(service.client_closed.wait(), timeout=2.5)
     assert str(caught.value) == CUT
     assert 0.3 <= elapsed <= 1
+
+
+async def late_drip(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    """Заголовки через 0,4 с — две трети предела 0,6 с, затем по байту каждые 50 мс 2 с."""
+    await asyncio.sleep(0.4)
+    await drip(reader, writer)
+
+
+@pytest.mark.usefixtures("public")
+async def test_body_after_slow_headers_is_cut_at_the_first_deadline() -> None:
+    """Предел ответа 0,6 с, заголовки — через 0,4 с, затем тело капает: обрыв по сроку от начала
+    запроса, а не от заголовков — «ответ дольше 0,6 с — оборван» не раньше 0,6 с и раньше 0,9 с
+    (срок от заголовков оборвал бы не раньше 1,0 с), соединение закрыто; заголовки пришли раньше
+    предела — тело читается под тем же сроком. Сверх примеров спеки."""
+    async with InnerService(answer=late_drip) as service:
+        guard = GuardedTransport(deadline=0.6)
+        async with httpx.AsyncClient(transport=guard, timeout=5) as client:
+            started = time.monotonic()
+            async with client.stream("GET", f"http://127.0.0.1:{service.port}/") as response:
+                headers_at = time.monotonic() - started
+                with pytest.raises(ResponseDeadlineError) as caught:
+                    await response.aread()
+                elapsed = time.monotonic() - started
+        await asyncio.wait_for(service.client_closed.wait(), timeout=2.5)
+    assert str(caught.value) == "ответ дольше 0,6 с — оборван"
+    assert 0.4 <= headers_at < 0.6
+    assert 0.6 <= elapsed < 0.9
 
 
 class TimesOut(httpx.AsyncBaseTransport):

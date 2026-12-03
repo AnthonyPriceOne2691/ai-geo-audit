@@ -2,8 +2,9 @@
 бомба gzip — по куску на шаг и малым пиком памяти, gzip и deflate с обёрткой zlib и без — целиком
 и мелкими кусками сети; непрошеное сжатие — отказ, `identity` и пустое — не сжатие,
 `Accept-Encoding` — только из того, что распаковываем; charset, которым текст не читается, —
-убран с параметрами, прочие заголовки — на месте. Сайт — подмена внутреннего транспорта; потолок —
-аргументом или из настроек."""
+убран с параметрами, прочие заголовки — на месте. Сверх примеров спеки: обрезанный ответ
+закрывает свой внутренний поток, имя сжатия — без регистра. Сайт — подмена внутреннего
+транспорта; потолок — аргументом или из настроек."""
 
 from __future__ import annotations
 
@@ -11,7 +12,7 @@ import asyncio
 import gzip
 import tracemalloc
 import zlib
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 
 import httpx
 import pytest
@@ -54,6 +55,34 @@ async def test_a433_body_is_cut_at_the_cap_and_marked(dns: FakeDns) -> None:
     async with over(site_with(b"x" * 5000), 1000) as client:
         response = await client.get(URL)
     assert (len(response.content), response.extensions["guard_truncated"]) == (1000, 1000)
+
+
+class ClosedFlag(httpx.AsyncByteStream):
+    """Внутренний поток: 5000 байт одним куском; `closed` — позван ли его `aclose`. Свой `aclose`, а
+    не соединение настоящей службы: поток httpcore закрывают и финализаторы асинхронных генераторов
+    — без `aclose` обёртки служба видит закрытие на миллисекунду позже (проба 18)."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield b"x" * 5000
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+async def test_cut_response_closes_the_inner_stream(dns: FakeDns) -> None:
+    """5000 байт при потолке 1000 — 1000 байт, отметка, и закрытый ответ закрыл внутренний поток
+    ещё при живом клиенте: иначе соединение обрезанного ответа отпускает сборщик, а не обёртка.
+    Сверх примеров спеки."""
+    inner_stream = ClosedFlag()
+    inner = httpx.MockTransport(lambda sent: httpx.Response(200, stream=inner_stream, request=sent))
+    async with httpx.AsyncClient(transport=GuardedTransport(inner, max_response_bytes=1000)) as c:
+        response = await c.get(URL)
+        closed_while_client_lives = inner_stream.closed
+    assert (len(response.content), response.extensions["guard_truncated"]) == (1000, 1000)
+    assert closed_while_client_lives
 
 
 async def test_a433_gzip_bomb_is_cut_by_decompressed_bytes(dns: FakeDns) -> None:
@@ -175,6 +204,16 @@ async def test_a434_unasked_compression_with_a_body_is_refused(dns: FakeDns, cod
     assert isinstance(caught.value, httpx.DecodingError)
 
 
+@pytest.mark.parametrize("coding", ["GZIP", "Gzip"])
+async def test_compression_name_is_case_insensitive(dns: FakeDns, coding: str) -> None:
+    """Имя сжатия — без регистра (RFC 9110 §8.4.1): `Content-Encoding: GZIP` и `Gzip` — тело
+    целиком, без `content-encoding`, а не отказ непрошеному сжатию. Сверх примеров спеки."""
+    async with over(site_with(gzip.compress(PAGE), Content_Encoding=coding)) as client:
+        response = await client.get(URL)
+    assert response.content == PAGE
+    assert "content-encoding" not in response.headers
+
+
 async def test_a434_unasked_compression_with_an_empty_body_passes(dns: FakeDns) -> None:
     """A434: `br` с пустым телом — 200, тело пустое."""
     async with over(site_with(b"", Content_Encoding="br")) as client:
@@ -183,18 +222,20 @@ async def test_a434_unasked_compression_with_an_empty_body_passes(dns: FakeDns) 
 
 
 BROKEN = {
-    "gzip": "incorrect header check",
-    "deflate": "invalid block type",
+    "gzip": ("gzip", b"not gzip at all", "incorrect header check"),
+    "deflate": ("deflate", b"not gzip at all", "invalid block type"),
+    "метка gzip, данные zlib": ("gzip", zlib.compress(b"plain"), "incorrect header check"),
 }
 
 
-@pytest.mark.parametrize(("coding", "reason"), list(BROKEN.items()), ids=list(BROKEN))
+@pytest.mark.parametrize(("coding", "sent", "reason"), list(BROKEN.values()), ids=list(BROKEN))
 async def test_a434_broken_compression_is_a_decoding_error(
-    dns: FakeDns, coding: str, reason: str
+    dns: FakeDns, coding: str, sent: bytes, reason: str
 ) -> None:
-    """A434: битый gzip и битый deflate — `httpx.DecodingError` «сжатый ответ (gzip) не
-    распаковывается: …» с причиной zlib."""
-    async with over(site_with(b"not gzip at all", Content_Encoding=coding)) as client:
+    """A434: битый gzip, битый deflate и данные zlib под меткой gzip — `httpx.DecodingError`
+    «сжатый ответ (gzip) не распаковывается: …» с причиной zlib: метка gzip — только gzip, вид по
+    заголовку не угадывается."""
+    async with over(site_with(sent, Content_Encoding=coding)) as client:
         with pytest.raises(httpx.DecodingError) as caught:
             await client.get(URL)
     assert str(caught.value) == (
