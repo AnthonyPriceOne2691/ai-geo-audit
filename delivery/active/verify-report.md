@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-03
 **Verifier:** agent:reviewer3-session
-**asserts_reviewed_by:** deferred (reason=дайджест — у владельца через ведущую, до сдачи)
+**asserts_reviewed_by:** human:owner at=2026-12-03T11:18:30Z
 <!-- Дайджест против main `af2100f` на `f7dcb7b`: 195 новых и изменённых утверждений, без примера
      спеки — 77 (раздел «Дайджест утверждений»). -->
 **CI run:** ветка `ch1-06c2b-history-live` — 12 прогонов до вершины сверки, по вершинам — раздел
