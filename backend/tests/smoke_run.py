@@ -145,7 +145,7 @@ def wait_gone(pgid: int, seconds: float) -> bool:
 
 def identity(pid: int) -> list[str] | None:
     """Время старта и команда процесса по `ps` в языке C: запись лидера и сверка с ней — одна
-    строка при любых `LC_ALL` и `LANG` прогонов (проба второй проверяющей 2026-11-24: C, ru_RU и
+    строка при любых `LC_ALL` и `LANG` прогонов (проба второй проверяющей 2026-11-24: C, de_DE и
     en_GB давали три разные строки времени); процесса нет — None."""
     found: list[str] = []
     for column in ("lstart=", "command="):
