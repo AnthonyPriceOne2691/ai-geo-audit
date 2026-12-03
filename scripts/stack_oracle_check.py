@@ -37,22 +37,33 @@ SVERIT = "у соседа порт не прочитан: переменная �
 SESSION = frozenset({"check", "устаревшая метка", "проверено строк", "итог"})
 
 
-def sudo(*argv: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-    """`sudo -n python3 -I <скрипт> <режим>`: без пароля, иначе код не 0; значения — окружением
-    через `--preserve-env=<имена>`, не `sudo env X=…` и не аргументами: argv видны всем (A183)."""
+def root(
+    *argv: str, env: dict[str, str] | None = None, limit: float = 300, data: str | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Команда от root — `sudo -n`: без пароля, иначе код не 0; значения — окружением через
+    `--preserve-env=<имена>`, не `sudo env X=…` и не аргументами: argv видны всем (A183)."""
     extra = env or {}
     command = ["sudo", "-n", "--preserve-env=" + ",".join(["GITHUB_ACTIONS", *extra])]
     try:
         return subprocess.run(  # noqa: S603 — список без оболочки, значения — окружением
-            [*command, "python3", "-I", *argv],
+            [*command, *argv],
             capture_output=True,
             text=True,
-            timeout=300,
+            timeout=limit,
             check=False,
             env=os.environ | extra,
+            input=data,
         )
     except (OSError, subprocess.SubprocessError) as failure:
-        raise StepError(f"sudo {argv[1]}: {type(failure).__name__}") from None
+        what = argv[3] if argv[:2] == ("python3", "-I") else argv[0]
+        raise StepError(f"sudo {what}: {type(failure).__name__}") from None
+
+
+def sudo(
+    *argv: str, env: dict[str, str] | None = None, limit: float = 300, data: str | None = None
+) -> subprocess.CompletedProcess[str]:
+    """`sudo -n python3 -I <скрипт> <режим>` — помощник или команда скрипта выката."""
+    return root("python3", "-I", *argv, env=env, limit=limit, data=data)
 
 
 def must(done: subprocess.CompletedProcess[str], what: str) -> None:
@@ -60,13 +71,13 @@ def must(done: subprocess.CompletedProcess[str], what: str) -> None:
         raise StepError(f"{what}: код {done.returncode}")
 
 
-def free_slot(run: Run) -> tuple[int, str]:
+def free_slot(run: Run, step: str = "check") -> tuple[int, str]:
     """Чистые значения: порт web и подсеть `front` из ряда A82 от имени шага — мимо подсетей сетей
     докера машины, стека прогона тоже."""
     ids = run.docker("network", "ls", "-q", limit="docker").split()
     show = ["network", "inspect", "--format", SUBNETS, *ids]
     nets = run.docker(*show, limit="docker").split() if ids else []
-    return web_slot(f"{run.name}-check", busy_on(nets))
+    return web_slot(f"{run.name}-{step}", busy_on(nets))
 
 
 def check_with(port: int, subnet: str, url: str) -> tuple[int, str, dict[str, str]]:

@@ -357,7 +357,8 @@ def version_of(ctx: Any, name: str) -> list[str]:
 def test_copy_names_the_deploy_sha_and_the_live_images(ctx: Any) -> None:
     """Сверх плана (решение ведущей 2026-11-30, по разведке 2026-11-30; пункт 8 приёмки
     2026-12-01): рядом с копией — файл версии: SHA выката целиком и образы живых контейнеров api
-    и web — с ними работала база; 600; значений файла сервера в нём нет."""
+    и web — с ними работала база; 600; значений файла сервера, кроме ссылок на образы, в нём
+    нет."""
     web = rec.inspect_line("ai-geo-audit-web-1", "ai-geo-audit", image=PRIOR_WEB)
     ctx.runner.become([*rec.server_machine(), *rec.ours(), web])
     write_env(ctx, server_values(BACKEND_IMAGE=PINNED["backend"], WEB_IMAGE=PINNED["web"]))

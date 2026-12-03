@@ -193,6 +193,7 @@ STEP_EXAMPLES |= {"A85", "A170", "A172"}
 STEP_EXAMPLES |= {"A171", "A173", "A380"}
 STEP_EXAMPLES |= {"A186", "A189"}
 STEP_EXAMPLES |= {"A185", "A183"}
+STEP_EXAMPLES |= {"A401", "A188", "A194", "A190"}
 
 
 def steps_problems(steps: list[tuple[str, str, object, bool]]) -> list[str]:
@@ -208,7 +209,8 @@ def test_a76_steps_table_has_exactly_the_oracle_examples() -> None:
     """A76, первая строка: таблица шагов оракула — у каждого шага номер своего примера; набор
     номеров — ровно A60, A61, A62, A63, A64, A65, A66, A67, A69 и A73, с Ч1.5б — A77, A78, A79,
     A80, A81, A82, A83, A84, A86 и A87, с Ч1.5в — A88 и A89, с «Учётками-1» — A85, A170 и
-    A172, с «Учётками-2» — A171, A173 и A380, с 6а-2 — A186 и A189, с 6а-3 — A185 и A183."""
+    A172, с «Учётками-2» — A171, A173 и A380, с 6а-2 — A186 и A189, с 6а-3 — A185 и A183, с
+    6в-2б — A401, A188, A194 и A190 (живой подъём, L212)."""
     assert steps_problems(oracle.STEPS) == []
 
 

@@ -44,14 +44,15 @@ repos:
         language: system
         entry: uv run --project backend --no-sync check-yaml
         types: [yaml]
-        # Боевое наложение несёт тег compose `!reset` (A181, 6а-2): безопасный разбор его не знает.
-        # Синтаксис наложения — следующий хук, смысл — `docker compose config` шага A89 оракула.
-        exclude: ^docker-compose\.prod\.yml$
+        # Боевое наложение (A181, 6а-2) и файл сброса разового старта (6в-2б) несут тег compose
+        # `!reset`: безопасный разбор его не знает. Синтаксис — следующий хук; смысл наложения —
+        # `docker compose config` шага A89 оракула, вид файла сброса — его тест.
+        exclude: ^(docker-compose\.prod\.yml|deploy/one-off-start\.yml)$
       - id: check-yaml-compose-tags
-        name: check yaml — синтаксис боевого наложения с тегами compose
+        name: check yaml — синтаксис файлов с тегами compose
         language: system
         entry: uv run --project backend --no-sync check-yaml --unsafe
-        files: ^docker-compose\.prod\.yml$
+        files: ^(docker-compose\.prod\.yml|deploy/one-off-start\.yml)$
       - id: check-json
         name: check json
         language: system

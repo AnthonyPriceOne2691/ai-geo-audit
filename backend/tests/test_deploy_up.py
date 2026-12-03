@@ -605,7 +605,8 @@ def test_first_start_of_migrate_and_api_then_its_networks_dropped(ctx: Any) -> N
     """A187, строка 5: разовый старт migrate и api — разбор конфига без старта
     (`ops.config_check`) разовым контейнером compose; новые образы — окружением процесса, файл
     сервера на время старта не тронут; годность — по stdout (L184). Сети, что завёл старт, сняты —
-    стек не тронут (решение ведущей 2026-11-30)."""
+    стек не тронут (решение ведущей 2026-11-30). Третий файл — сброс `depends_on`: без него
+    `run --no-deps` заводит том базы (пробы Г и Д, решение ведущей 2026-12-02)."""
     before = ctx.paths.env_file.read_bytes()
     ctx.runner.watch = ctx.paths.env_file
     code, log = up(ctx, *GOOD)
@@ -614,6 +615,7 @@ def test_first_start_of_migrate_and_api_then_its_networks_dropped(ctx: Any) -> N
     head = ("docker", "compose", "--project-name", "ai-geo-audit")
     head += ("--file", str(service / "docker-compose.yml"))
     head += ("--file", str(service / "docker-compose.prod.yml"))
+    head += ("--file", str(service / "deploy" / "one-off-start.yml"))
     env = {"BACKEND_IMAGE": PINNED["backend"], "WEB_IMAGE": PINNED["web"]}
     check = ("python", "-m", "ai_geo_audit.ops.config_check")
     run = ("run", "--rm", "-T", "--no-deps", "--name")

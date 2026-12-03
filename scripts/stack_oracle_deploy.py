@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from stack_oracle_check import step_live_check
 from stack_oracle_compose import StepError, compose_base, output, slot, stack_env
+from stack_oracle_up import step_live_up
 
 if TYPE_CHECKING:
     from stack_oracle import Run
@@ -128,9 +129,16 @@ def mine(core: ModuleType, shot: Any, ours: set[str]) -> Any:
     return core.Snapshot({k: v for k, v in shot.seen.items() if k in ours}, shot.codes)
 
 
+def step_live_up_on_core(run: Run) -> str:
+    """Живой подъём (6в-2б) на ядре копии прогона: путь меток образов — его `image_paths`."""
+    return step_live_up(run, load_core(run))
+
+
 #: Шаги скрипта выката — на живом стеке после шагов web (адрес web отвечает), до шагов защиты:
-#: снимок и разбор конфига, затем живой `deploy.py check` против стека прогона (6а-3).
+#: снимок и разбор конфига, живой `deploy.py check` против стека прогона (6а-3), затем живой
+#: подъём — три `up` репетиции, пока образы прогона живы (6в-2б).
 DEPLOY_STEPS: list[tuple[str, str, Callable[[Run], str], bool]] = [
     ("A186 A189", "скрипт выката: снимок соседа и разбор конфига", step_deploy_on_stack, False),
     ("A185 A183", "живой deploy.py check: столкновение и чистые значения", step_live_check, False),
+    ("A401 A188 A194 A190", "живой подъём: три up репетиции", step_live_up_on_core, False),
 ]
