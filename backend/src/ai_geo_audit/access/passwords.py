@@ -7,10 +7,11 @@
 граница та же. Пароль, который не кодируется в UTF-8 (одинокий суррогат), — отказ `encoding` у хеша
 и `False` у сверки, без исключения: исключение кодека несёт пароль целиком, поэтому в цепочку
 отказа оно не попадает. Хеш чужого вида и битый хеш — `False` и запись ERROR в журнал процесса с
-номером учётки `user_id`, без пароля и хеша. Сервис зовёт асинхронные обёртки: они идут в своём пуле
-из двух потоков `argon2-…`, в Argon2 разом не больше двух вызовов по 64 МиБ, ждущие стоят в очереди
-пула, а общий пул потоков им не занят. Правило нового пароля — Ч1.7б, список частых и утёкших —
-Ч1.7а2.
+номером учётки `user_id`, без пароля и хеша. Битый — и хеш другой формы: строка не разбирается или
+длины соли и хеша не как у хешера; форма сверяется до Argon2. Сервис зовёт асинхронные обёртки:
+они идут в своём пуле из двух потоков `argon2-…`, в Argon2 разом не больше двух вызовов по 64 МиБ,
+ждущие стоят в очереди пула, а общий пул потоков им не занят. Правило нового пароля — Ч1.7б, список
+частых и утёкших — Ч1.7а2.
 """
 
 from __future__ import annotations
@@ -18,11 +19,12 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
+import os
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 
-from argon2 import PasswordHasher, Type
-from argon2.exceptions import VerificationError, VerifyMismatchError
+from argon2 import PasswordHasher, Type, extract_parameters
+from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 
 #: Хешер Argon2id с явными параметрами: `t=3`, `m=65536` КиБ, `p=4`, хеш 32 байта, соль 16 байт.
 #: Умолчания `argon2-cffi` 25.1.0 те же, но новая версия библиотеки вправе их сменить (decisions).
@@ -43,8 +45,20 @@ PHRASES = {
 }
 
 _log = logging.getLogger(__name__)
-#: Свой пул Argon2 (A140): потоки `argon2-_0` и `argon2-_1`, ждущие — в его очереди.
-_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="argon2-")
+#: Свой пул Argon2 (A140) — в списке, а не именем модуля: у ребёнка `fork` его заменяет
+#: `_renew_pool`.
+_POOL: list[ThreadPoolExecutor] = []
+
+
+def _renew_pool() -> None:
+    """Новый пул Argon2 (A140): потоки `argon2-_0` и `argon2-_1`, ждущие — в его очереди. Зовут
+    импорт и ребёнок `fork`: потоки родителя в ребёнка не переходят, а семафор простоя пула их
+    помнит — `submit` нового потока не заводит, и работа стоит вечно (decisions)."""
+    _POOL[:] = [ThreadPoolExecutor(max_workers=2, thread_name_prefix="argon2-")]
+
+
+_renew_pool()
+os.register_at_fork(after_in_child=_renew_pool)
 
 
 class WeakPasswordError(ValueError):
@@ -83,12 +97,27 @@ def _prepared(p: str) -> bytes:
     return data
 
 
+def _well_formed(h: str) -> bool:
+    """Хеш своей формы: строка разбирается, длины соли и хеша — как у хешера (A132).
+
+    libargon2 разбирает и обрезанный хвост base64 — при остатке 2 или 3 по модулю 4, если
+    остаточные биты нулевые: на 200 хешах без пяти знаков — 7 раз, и битый хеш давал несовпадение
+    без записи ERROR; хеш верного пароля с другой длиной соли или хеша библиотека пускает.
+    `extract_parameters` — чистый разбор строки: длины — по числу знаков (decisions).
+    """
+    try:
+        params = extract_parameters(h)
+    except InvalidHashError:
+        return False
+    return params.salt_len == HASHER.salt_len and params.hash_len == HASHER.hash_len
+
+
 def _verdict(h: str, data: bytes) -> bool | None:
     """Ответ Argon2: совпал ли пароль с хешем; хеш не разобран — `None`.
 
-    Битый хеш библиотека отвергает тремя исключениями (проба T1, п. 2): `VerificationError`
-    «Decoding failed», `UnicodeEncodeError` — хеш не в ASCII — и `InvalidHashError`; оба
-    последних — `ValueError`. Несовпадение — `VerifyMismatchError`, подкласс `VerificationError`, —
+    Хеш своей формы, но битый, библиотека отвергает двумя исключениями (проба T1, п. 2):
+    `VerificationError` «Decoding failed» — знак вне base64 — и `UnicodeEncodeError` — хеш не в
+    ASCII, это `ValueError`. Несовпадение — `VerifyMismatchError`, подкласс `VerificationError`, —
     ловится раньше.
     """
     try:
@@ -108,7 +137,8 @@ def verify_password(p: str, h: str | None, *, user_id: int | None = None) -> boo
     """Сверка пароля в NFC с хешем — целиком (A130–A133, A135, A136).
 
     Пустой хеш и пароль, которого хеш бы не взял, — `False` без Argon2. Хеш чужого вида и битый
-    хеш — `False` и запись ERROR с номером учётки `user_id`, без пароля и хеша (A132).
+    хеш — `False` и запись ERROR с номером учётки `user_id`, без пароля и хеша (A132); хеш другой
+    формы — битый, до Argon2.
     """
     if not h:
         return False
@@ -119,7 +149,7 @@ def verify_password(p: str, h: str | None, *, user_id: int | None = None) -> boo
     if not h.startswith(PREFIX):
         _log.error("Хеш пароля чужого вида, а не argon2id", extra={"user_id": user_id})
         return False
-    verdict = _verdict(h, data)
+    verdict = _verdict(h, data) if _well_formed(h) else None
     if verdict is None:
         _log.error("Хеш пароля испорчен", extra={"user_id": user_id})
         return False
@@ -137,10 +167,10 @@ def needs_rehash(h: str) -> bool:
 
 async def hash_password_async(p: str) -> str:
     """`hash_password` в своём пуле `argon2-…`: цикл событий не стоит (A140)."""
-    return await asyncio.get_running_loop().run_in_executor(_POOL, hash_password, p)
+    return await asyncio.get_running_loop().run_in_executor(_POOL[0], hash_password, p)
 
 
 async def verify_password_async(p: str, h: str | None, *, user_id: int | None = None) -> bool:
     """`verify_password` в своём пуле `argon2-…`: цикл событий не стоит (A140)."""
     check = functools.partial(verify_password, p, h, user_id=user_id)
-    return await asyncio.get_running_loop().run_in_executor(_POOL, check)
+    return await asyncio.get_running_loop().run_in_executor(_POOL[0], check)

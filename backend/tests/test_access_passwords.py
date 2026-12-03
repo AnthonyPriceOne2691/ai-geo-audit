@@ -11,10 +11,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import threading
 import time
 import unicodedata
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 
 import pytest
 from argon2 import PasswordHasher, Type
@@ -50,6 +51,9 @@ class CountingHasher:
     """Подменный хешер: вызовы, одновременные вызовы и имена потоков; задержка — внутри вызова."""
 
     result = "$argon2id$v=19$m=65536,t=3,p=4$подмена"
+    #: Длины соли и хеша — как у хешера модуля: сверка формы читает их у хешера.
+    salt_len = 16
+    hash_len = 32
 
     def __init__(self, delay: float = 0.0) -> None:
         self.delay = delay
@@ -101,6 +105,18 @@ def argon2i() -> str:
         type=Type.I,
     )
     return raw.decode()
+
+
+def shaped(*, time_cost: int = 3, hash_len: int = 32, salt_len: int = 16) -> str:
+    """Хеш `P` от хешера с параметрами модуля, кроме названных: `t`, длина хеша, длина соли."""
+    return PasswordHasher(
+        time_cost=time_cost,
+        memory_cost=65536,
+        parallelism=4,
+        hash_len=hash_len,
+        salt_len=salt_len,
+        type=Type.ID,
+    ).hash(P)
 
 
 @pytest.fixture
@@ -173,10 +189,13 @@ def test_hash_salted(hashed: str) -> None:
     assert again.split("$")[4] != hashed.split("$")[4]
 
 
-def test_verify(hashed: str) -> None:
-    """A130: `verify_password(P, H)` — `True`; `P` с другой последней буквой — `False`."""
+def test_verify(hashed: str, caplog: pytest.LogCaptureFixture) -> None:
+    """A130: `verify_password(P, H)` — `True`; `P` с другой последней буквой — `False` без записи
+    ERROR: несовпадение — не битый хеш."""
+    caplog.set_level(logging.ERROR, logger=LOGGER)
     assert passwords.verify_password(P, hashed) is True
     assert passwords.verify_password(P[:-1] + "а", hashed) is False
+    assert errors(caplog) == []
 
 
 def test_hash_empty(fake: CountingHasher) -> None:
@@ -198,12 +217,26 @@ def test_verify_empty(hashed: str, caplog: pytest.LogCaptureFixture) -> None:
     assert errors(caplog) == []
 
 
-@pytest.mark.parametrize("cut", [0, 5], ids=["B", "H-5"])
-def test_verify_broken(hashed: str, cut: int, caplog: pytest.LogCaptureFixture) -> None:
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        pytest.param(lambda _: B, id="B"),
+        pytest.param(lambda h: h[:-5], id="H-5"),
+        pytest.param(lambda _: shaped(hash_len=28), id="H28"),
+        pytest.param(lambda _: shaped(salt_len=8), id="S8"),
+        pytest.param(lambda h: h[:-1] + "!", id="H-not-b64"),
+        pytest.param(lambda h: h[:-1] + "ж", id="H-not-ascii"),
+    ],
+)
+def test_verify_broken(
+    hashed: str, spoil: Callable[[str], str], caplog: pytest.LogCaptureFixture
+) -> None:
     """A132: `verify_password(P, B, user_id=7)` — `False`; одна ERROR с `user_id=7`, без `P` и `B`.
-    Соседний случай — `H` без пяти последних знаков: у `B` библиотека бросает `UnicodeEncodeError`,
-    у обрезанного — `VerificationError` (проба T1, п. 2)."""
-    broken = hashed[:-cut] if cut else B
+    Соседний случай — `H` без пяти последних знаков. Рядом — хеши `P` другой формы, хеш 28 байт и
+    соль 8 байт: Argon2 пустил бы их с верным паролем, держит сверка формы до Argon2; и `H` с «!» и
+    с «ж» последним знаком: форма своя, Argon2 бросает `VerificationError` и `UnicodeEncodeError`
+    (проба T1, п. 2, и проба формы — decisions). Ни один случай не зависит от соли."""
+    broken = spoil(hashed)
     caplog.set_level(logging.ERROR, logger=LOGGER)
     assert passwords.verify_password(P, broken, user_id=7) is False
     [record] = errors(caplog)
@@ -212,6 +245,21 @@ def test_verify_broken(hashed: str, cut: int, caplog: pytest.LogCaptureFixture) 
     assert record.exc_info is None
     assert P not in carried(record)
     assert broken not in carried(record)
+
+
+def test_form_before_argon2(
+    hashed: str, fake: CountingHasher, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A132: хеш другой формы — `B`, `H` без пяти знаков, хеш 28 байт, соль 8 байт — до Argon2 не
+    доходит: подменный хешер не зван, ответ `False` и запись ERROR на каждый. Хеш своей формы
+    доходит: подменный хешер отвечает «совпал», и сверка `H` — `True`."""
+    caplog.set_level(logging.ERROR, logger=LOGGER)
+    for broken in (B, hashed[:-5], shaped(hash_len=28), shaped(salt_len=8)):
+        assert passwords.verify_password(P, broken, user_id=7) is False
+    assert fake.calls == []
+    assert [r.getMessage() for r in errors(caplog)] == [BROKEN] * 4
+    assert passwords.verify_password(P, hashed) is True
+    assert fake.calls == ["verify"]
 
 
 @pytest.mark.parametrize("kind", ["argon2i", "bcrypt"])
@@ -358,14 +406,67 @@ async def test_five_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
     assert all(name.startswith("argon2-") for name in slow.names)
 
 
+async def test_five_verify_at_once(hashed: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A140: пять `verify_password_async` разом — в Argon2 разом не больше двух, ответ `True` у всех
+    пяти; имя потока внутри Argon2 — `argon2-…`: сверка идёт в своём пуле, общий пул не занят."""
+    slow = CountingHasher(delay=0.05)
+    monkeypatch.setattr(passwords, "HASHER", slow)
+    done = await asyncio.gather(*(passwords.verify_password_async(P, hashed) for _ in range(5)))
+    assert done == [True] * 5
+    assert slow.calls == ["verify"] * 5
+    assert slow.peak == 2
+    assert all(name.startswith("argon2-") for name in slow.names)
+
+
+async def test_pool_renewed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A140 у ребёнка `fork`: `_renew_pool` ставит новый пул с прежними свойствами — пять
+    `hash_password_async` разом, в Argon2 разом не больше двух, потоки `argon2-…`. Зовётся здесь
+    прямо, а не только при импорте и у ребёнка: иначе mutmut не связал бы его ни с одним тестом.
+    Прежний пул закрыт — потоков он не оставляет."""
+    slow = CountingHasher(delay=0.05)
+    monkeypatch.setattr(passwords, "HASHER", slow)
+    old = passwords._POOL[0]
+    passwords._renew_pool()
+    old.shutdown(wait=True)
+    assert passwords._POOL[0] is not old
+    done = await asyncio.gather(*(passwords.hash_password_async(P) for _ in range(5)))
+    assert done == [CountingHasher.result] * 5
+    assert slow.peak == 2
+    assert all(name.startswith("argon2-") for name in slow.names)
+
+
+# Python 3.12 предупреждает в родителе: `fork` многопоточного процесса может запереть ребёнка на
+# чужом замке. Ребёнок этого теста только хеширует в пуле подменным хешером и выходит через
+# `os._exit`; фильтр — только на этот тест, а не в pyproject (decisions).
+@pytest.mark.filterwarnings(
+    "ignore:This process .* is multi-threaded, use of fork:DeprecationWarning"
+)
+def test_pool_after_fork(fake: CountingHasher) -> None:
+    """A140 у ребёнка `fork`: родитель хеширует в пуле — поток `argon2-…` остаётся ждать, — затем
+    `fork`; ребёнок хеширует в своём пуле за 5 с, поток `argon2-…`, а пул родителя прежний. Без
+    нового пула у ребёнка работа не начинается: поток родителя в ребёнке мёртв, а семафор простоя
+    пула его помнит (проба `repro_fork_pool.py`, decisions). Исход ребёнка — код выхода."""
+    assert asyncio.run(passwords.hash_password_async(P)) == CountingHasher.result
+    pool = passwords._POOL[0]
+    pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            asyncio.run(asyncio.wait_for(passwords.hash_password_async(P), timeout=5))
+            ok = fake.calls == ["hash", "hash"] and fake.names[-1].startswith("argon2-")
+            code = 0 if ok else 2
+        finally:
+            os._exit(code)
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 0
+    assert passwords._POOL[0] is pool
+
+
 def test_needs_rehash(hashed: str, argon2i: str) -> None:
     """A141: `needs_rehash` у хеша с `t=2` — `True`; `needs_rehash(H)` — `False`; у хеша вида
     `$argon2i$` — `True`. Соседний случай — хеш не Argon2, bcrypt, — `True`: `$argon2i$` библиотека
     узнаёт сама, а на bcrypt бросает `InvalidHashError` (проба T1, п. 3)."""
-    weaker = PasswordHasher(
-        time_cost=2, memory_cost=65536, parallelism=4, hash_len=32, salt_len=16, type=Type.ID
-    ).hash(P)
-    assert passwords.needs_rehash(weaker) is True
+    assert passwords.needs_rehash(shaped(time_cost=2)) is True
     assert passwords.needs_rehash(hashed) is False
     assert passwords.needs_rehash(argon2i) is True
     assert passwords.needs_rehash(BCRYPT) is True
