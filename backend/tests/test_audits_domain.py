@@ -322,6 +322,15 @@ def test_a342_every_invisible_of_the_class_is_refused() -> None:
     assert (len(found), found) == (441, expected)
 
 
+def test_a342_border_of_the_class_at_the_variation_selectors() -> None:
+    """A342, сверх строк примера (живой мутант mutmut у `invisible`): граница класса —
+    селекторы вида U+FE00–U+FE0F. U+FE0F — отказ «без него»; U+FE10 вне класса — домен принят.
+    Тест судит границу селекторов, а не желание принимать знак: приём — предел IDNA 2003
+    (decisions)."""
+    assert refusal("exa\ufe0fmple.example") == WITHOUT
+    assert normalize_domain("exa\ufe10mple.example").canon == "xn--example-e673b.example"
+
+
 # A343: страницы П.
 def params(**fields: object) -> dict[str, object]:
     base: dict[str, object] = {
@@ -476,7 +485,9 @@ def test_a343_page_identity_and_percent_form(pages: list[str], paths: list[str])
 
 
 def test_a343_page_path_directly_returns_members_without_text() -> None:
-    """A343: `page_path` напрямую с каноном П — путь или причина членом перечисления."""
+    """A343: `page_path` напрямую с каноном П — путь или причина членом перечисления. Сверх строк
+    (живой мутант mutmut у `parse`): хост с портом режется по последнему «:» — страница IPv6 с
+    зоной «..» и портом «не разобрана», а не чужая."""
     found = [
         page_path(f"https://www.{P}/c", CANON),
         page_path("https://example.com/d", CANON),
@@ -484,6 +495,7 @@ def test_a343_page_path_directly_returns_members_without_text() -> None:
         page_path(f"https://{P}/a\n", CANON),
         page_path("https://stra\u00dfe.example/a", "xn--strae-oqa.example"),
         page_path(f"https://\u043f\u0440\u0438\u200b{WORD[3:]}.example/a", CANON),
+        page_path("https://[fe80::1%25a..b]:443/x", CANON),
     ]
     assert found == [
         "/c",
@@ -492,4 +504,5 @@ def test_a343_page_path_directly_returns_members_without_text() -> None:
         PageRefusal.CONTROL,
         PageRefusal.DEVIATION,
         PageRefusal.INVISIBLE,
+        PageRefusal.UNPARSED,
     ]
