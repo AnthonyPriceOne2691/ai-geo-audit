@@ -1,0 +1,371 @@
+"""Пароли: хеш Argon2id и сверка (A130–A133, A135, A136, A140, A141).
+
+Argon2 — с настоящими параметрами; хеш `H` считается один раз на модуль. Знаки, которых на глаз не
+различить, — через `chr`: краткая, лигатура, суррогат, U+1F85 (L128); длины в знаках, точках и
+байтах сверяет `test_samples`. Подменный хешер считает вызовы Argon2, одновременные вызовы и имена
+потоков; задержка внутри него — подменой, а не гонкой.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import threading
+import time
+import unicodedata
+from collections.abc import Awaitable
+
+import pytest
+from argon2 import PasswordHasher, Type
+from argon2.low_level import hash_secret
+
+from ai_geo_audit.access import passwords
+
+LOGGER = "ai_geo_audit.access.passwords"
+#: `P` — «сосна-река-гора-ветер», 21 знак.
+P = "сосна-река-гора-ветер"
+#: `B` — битый хеш своего вида.
+B = "$argon2id$v=19$испорчен"
+#: Хеш вида bcrypt (A132, A141).
+BCRYPT = "$2b$12$" + "a" * 53
+BREVE = chr(0x306)
+#: `Й15` с «й» одним знаком (U+0439) и с краткой — на одну кодовую точку больше (A133).
+Y15 = "ж" + chr(0x439) + "влмнопрстуфхц"
+Y15_BREVE = "жи" + BREVE + "влмнопрстуфхц"
+#: «film-сосна-река-1» с лигатурой «fi» (U+FB01) и без неё (A133).
+LIGATURE = chr(0xFB01) + "lm-сосна-река-1"
+PLAIN = "film-сосна-река-1"
+#: `К256` — 256 кириллических букв, 512 байт (A135).
+K256 = ("щзхжлдорпавыфяц" * 18)[:256]
+#: Знак U+1F85 в NFD — четыре точки: 256 знаков — 1024 точки (A135).
+GREEK_NFD = unicodedata.normalize("NFD", chr(0x1F85)) * 256
+#: «Тот же пароль» A136 — 20 знаков с одиноким суррогатом.
+SURROGATE = "сосна-река-" + chr(0xD800) + "-гора-ве"
+FOREIGN = "Хеш пароля чужого вида, а не argon2id"
+BROKEN = "Хеш пароля испорчен"
+
+
+class CountingHasher:
+    """Подменный хешер: вызовы, одновременные вызовы и имена потоков; задержка — внутри вызова."""
+
+    result = "$argon2id$v=19$m=65536,t=3,p=4$подмена"
+
+    def __init__(self, delay: float = 0.0) -> None:
+        self.delay = delay
+        self.calls: list[str] = []
+        self.names: list[str] = []
+        self.active = 0
+        self.peak = 0
+        self._lock = threading.Lock()
+
+    def _call(self, what: str) -> None:
+        with self._lock:
+            self.calls.append(what)
+            self.names.append(threading.current_thread().name)
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+        time.sleep(self.delay)
+        with self._lock:
+            self.active -= 1
+
+    def hash(self, data: bytes) -> str:
+        self._call("hash")
+        return self.result
+
+    def verify(self, h: str, data: bytes) -> bool:
+        self._call("verify")
+        return True
+
+    def check_needs_rehash(self, h: str) -> bool:
+        self._call("check_needs_rehash")
+        return False
+
+
+@pytest.fixture(scope="module")
+def hashed() -> str:
+    """`H` — `hash_password(P)`, один раз на модуль."""
+    return passwords.hash_password(P)
+
+
+@pytest.fixture(scope="module")
+def argon2i() -> str:
+    """Хеш от `P` вида `$argon2i$` с параметрами своего вида."""
+    raw = hash_secret(
+        P.encode(),
+        b"0123456789abcdef",
+        time_cost=3,
+        memory_cost=65536,
+        parallelism=4,
+        hash_len=32,
+        type=Type.I,
+    )
+    return raw.decode()
+
+
+@pytest.fixture
+def fake(monkeypatch: pytest.MonkeyPatch) -> CountingHasher:
+    """Подменный хешер вместо Argon2 модуля."""
+    counting = CountingHasher()
+    monkeypatch.setattr(passwords, "HASHER", counting)
+    return counting
+
+
+def errors(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    """Записи ERROR журнала паролей."""
+    return [r for r in caplog.records if r.name == LOGGER and r.levelno == logging.ERROR]
+
+
+def carried(record: logging.LogRecord) -> str:
+    """Всё, что запись способна вынести наружу: сообщение, аргументы, поля `extra`, исключение."""
+    return repr(vars(record))
+
+
+async def ticks_during[T](work: Awaitable[T]) -> tuple[T, int]:
+    """Тики цикла раз в 1 мс, пока идёт `work`: занятый цикл тиков не даёт."""
+    ticks = 0
+
+    async def ticker() -> None:
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.001)
+            ticks += 1
+
+    task = asyncio.create_task(ticker())
+    await asyncio.sleep(0)
+    start = ticks
+    try:
+        result = await work
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    return result, ticks - start
+
+
+def test_samples() -> None:
+    """A130, A133, A135, A136: обозначения спеки — длины в знаках, точках и байтах."""
+    assert len(P) == 21
+    assert (len(Y15), len(Y15_BREVE)) == (15, 16)
+    assert unicodedata.normalize("NFC", Y15_BREVE) == Y15
+    assert Y15.encode() != Y15_BREVE.encode()
+    assert unicodedata.normalize("NFC", LIGATURE) == LIGATURE
+    assert unicodedata.normalize("NFKC", LIGATURE) == PLAIN
+    assert (len(K256), len(K256.encode())) == (256, 512)
+    assert (len(GREEK_NFD), len(unicodedata.normalize("NFC", GREEK_NFD))) == (1024, 256)
+    assert len(SURROGATE) == 20
+
+
+def test_hash_form(hashed: str) -> None:
+    """A130: `hash_password(P)` — начало `$argon2id$v=19$m=65536,t=3,p=4$`, `P` в строке нет; хвост
+    после параметров — соль 22 знака и хеш 43: 16 и 32 байта в base64."""
+    head = "$argon2id$v=19$m=65536,t=3,p=4$"
+    assert hashed.startswith(head)
+    assert P not in hashed
+    salt, digest = hashed.removeprefix(head).split("$")
+    assert (len(salt), len(digest)) == (22, 43)
+
+
+def test_hash_salted(hashed: str) -> None:
+    """A130: `hash_password(P)` дважды — два разных хеша: соль своя у каждого."""
+    again = passwords.hash_password(P)
+    assert again != hashed
+    assert again.split("$")[4] != hashed.split("$")[4]
+
+
+def test_verify(hashed: str) -> None:
+    """A130: `verify_password(P, H)` — `True`; `P` с другой последней буквой — `False`."""
+    assert passwords.verify_password(P, hashed) is True
+    assert passwords.verify_password(P[:-1] + "а", hashed) is False
+
+
+def test_hash_empty(fake: CountingHasher) -> None:
+    """A131: `hash_password("")` — `WeakPasswordError`, причина `empty`; хеша нет."""
+    with pytest.raises(passwords.WeakPasswordError) as caught:
+        passwords.hash_password("")
+    assert caught.value.reason == "empty"
+    assert str(caught.value) == "Пароль пуст"
+    assert fake.calls == []
+
+
+def test_verify_empty(hashed: str, caplog: pytest.LogCaptureFixture) -> None:
+    """A131: `verify_password("", H)`, `(P, "")`, `(P, None)` — `False` во всех трёх. Нет хеша —
+    «не совпадает», а не битый хеш: записи ERROR нет."""
+    caplog.set_level(logging.ERROR, logger=LOGGER)
+    assert passwords.verify_password("", hashed) is False
+    assert passwords.verify_password(P, "") is False
+    assert passwords.verify_password(P, None) is False
+    assert errors(caplog) == []
+
+
+@pytest.mark.parametrize("cut", [0, 5], ids=["B", "H-5"])
+def test_verify_broken(hashed: str, cut: int, caplog: pytest.LogCaptureFixture) -> None:
+    """A132: `verify_password(P, B, user_id=7)` — `False`; одна ERROR с `user_id=7`, без `P` и `B`.
+    Соседний случай — `H` без пяти последних знаков: у `B` библиотека бросает `UnicodeEncodeError`,
+    у обрезанного — `VerificationError` (проба T1, п. 2)."""
+    broken = hashed[:-cut] if cut else B
+    caplog.set_level(logging.ERROR, logger=LOGGER)
+    assert passwords.verify_password(P, broken, user_id=7) is False
+    [record] = errors(caplog)
+    assert record.getMessage() == BROKEN
+    assert record.__dict__["user_id"] == 7
+    assert record.exc_info is None
+    assert P not in carried(record)
+    assert broken not in carried(record)
+
+
+@pytest.mark.parametrize("kind", ["argon2i", "bcrypt"])
+def test_verify_foreign(argon2i: str, kind: str, caplog: pytest.LogCaptureFixture) -> None:
+    """A132: хеш от `P` вида `$argon2i$` и хеш вида bcrypt `$2b$12$…` — `False`; одна запись ERROR,
+    без `P` и хеша; `user_id` — в записи. `$argon2i$` верного пароля библиотека сама пускает (проба
+    T1, п. 2): держит своя сверка вида."""
+    foreign = argon2i if kind == "argon2i" else BCRYPT
+    caplog.set_level(logging.ERROR, logger=LOGGER)
+    assert passwords.verify_password(P, foreign) is False
+    [record] = errors(caplog)
+    assert record.getMessage() == FOREIGN
+    assert record.__dict__["user_id"] is None
+    assert passwords.verify_password(P, foreign, user_id=7) is False
+    assert [r.__dict__["user_id"] for r in errors(caplog)] == [None, 7]
+    for each in errors(caplog):
+        assert each.exc_info is None
+        assert P not in carried(each)
+        assert foreign not in carried(each)
+
+
+def test_nfc_breve() -> None:
+    """A133: хеш `Й15` с «й» одним знаком, сверка `Й15` с краткой — `True`: тот же пароль; хеш от
+    `Й15` с краткой, сверка `Й15` с «й» одним знаком — `True`."""
+    assert passwords.verify_password(Y15_BREVE, passwords.hash_password(Y15)) is True
+    assert passwords.verify_password(Y15, passwords.hash_password(Y15_BREVE)) is True
+
+
+def test_nfc_ligature() -> None:
+    """A133: хеш «film-сосна-река-1» с лигатурой «fi» (U+FB01), сверка `film-сосна-река-1` —
+    `False`: лигатура цела, NFC, а не NFKC."""
+    assert passwords.verify_password(PLAIN, passwords.hash_password(LIGATURE)) is False
+
+
+def test_k256() -> None:
+    """A135: хеш `К256`, сверка `К256` с этим хешем — `True`: 256 знаков проходят хеш и сверку."""
+    assert passwords.verify_password(K256, passwords.hash_password(K256)) is True
+
+
+def test_whole() -> None:
+    """A135: хеш от 80 знаков, сверка пароля, отличного только 80-м знаком, — `False`: сверка
+    целиком, а не первые 72 байта."""
+    p80 = "сосна-река-гора-" * 5
+    other = p80[:-1] + "ы"
+    assert len(p80) == 80
+    assert len(p80[:-1].encode()) > 72
+    assert passwords.verify_password(other, passwords.hash_password(p80)) is False
+
+
+def test_verify_257(hashed: str, fake: CountingHasher) -> None:
+    """A135: `verify_password` с паролем из 257 знаков и `H` — `False`; Argon2 не вызван."""
+    assert passwords.verify_password(K256 + "щ", hashed) is False
+    assert fake.calls == []
+
+
+def test_hash_257(fake: CountingHasher) -> None:
+    """A135: `hash_password` с паролем из 257 знаков — `WeakPasswordError`, причина `long`; хеша
+    нет."""
+    with pytest.raises(passwords.WeakPasswordError) as caught:
+        passwords.hash_password(K256 + "щ")
+    assert caught.value.reason == "long"
+    assert str(caught.value) == "Пароль длиннее 256 знаков"
+    assert fake.calls == []
+
+
+def test_points_1024(hashed: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A135: хеш и сверка 256 знаков U+1F85 в NFD, 1024 точки, — `True`: граница до NFC — по
+    выходу, 256. Соседний случай — 1025 точек: отказ `long` у хеша и `False` у сверки, NFC не
+    вызван."""
+    assert passwords.verify_password(GREEK_NFD, passwords.hash_password(GREEK_NFD)) is True
+    seen: list[int] = []
+    real = passwords.normalize
+
+    def counted(p: str) -> str:
+        seen.append(len(p))
+        return real(p)
+
+    monkeypatch.setattr(passwords, "normalize", counted)
+    with pytest.raises(passwords.WeakPasswordError) as caught:
+        passwords.hash_password(GREEK_NFD + "щ")
+    assert caught.value.reason == "long"
+    assert passwords.verify_password(GREEK_NFD + "щ", hashed) is False
+    assert seen == []
+    assert passwords.verify_password(GREEK_NFD, hashed) is False
+    assert seen == [1024]
+
+
+def test_hash_surrogate(fake: CountingHasher) -> None:
+    """A136: `hash_password` с паролем из 20 знаков с одиноким суррогатом — `WeakPasswordError`,
+    причина `encoding`; хеша нет. Исключения кодека в цепочке нет — оно несёт пароль целиком."""
+    with pytest.raises(passwords.WeakPasswordError) as caught:
+        passwords.hash_password(SURROGATE)
+    assert caught.value.reason == "encoding"
+    assert str(caught.value) == "В пароле знак, который нельзя сохранить: наберите пароль заново"
+    assert (caught.value.__context__, caught.value.__cause__) == (None, None)
+    assert fake.calls == []
+
+
+def test_verify_surrogate(hashed: str, caplog: pytest.LogCaptureFixture) -> None:
+    """A136: `verify_password` с тем же паролем и `H` — `False` без исключения; записи ERROR нет."""
+    caplog.set_level(logging.ERROR, logger=LOGGER)
+    assert passwords.verify_password(SURROGATE, hashed) is False
+    assert errors(caplog) == []
+
+
+async def test_hash_async_ticks() -> None:
+    """A140: `hash_password_async(P)`, тикер цикла раз в 1 мс, — за хеш тиков больше 10."""
+    result, ticks = await ticks_during(passwords.hash_password_async(P))
+    assert result.startswith("$argon2id$v=19$m=65536,t=3,p=4$")
+    assert ticks > 10
+
+
+async def test_hash_inline_ticks() -> None:
+    """A140: `hash_password(P)` прямо в цикле, тот же тикер, — 0 тиков: счёт тиков сам работает."""
+
+    async def inline() -> str:
+        return passwords.hash_password(P)
+
+    result, ticks = await ticks_during(inline())
+    assert result.startswith("$argon2id$v=19$m=65536,t=3,p=4$")
+    assert ticks == 0
+
+
+async def test_verify_async_ticks(hashed: str, caplog: pytest.LogCaptureFixture) -> None:
+    """A140: `verify_password_async(P, H)` и тот же тикер — `True`; тиков больше 10. A132: с битым
+    хешем `user_id` доходит до записи и через пул."""
+    result, ticks = await ticks_during(passwords.verify_password_async(P, hashed))
+    assert result is True
+    assert ticks > 10
+    caplog.set_level(logging.ERROR, logger=LOGGER)
+    assert await passwords.verify_password_async(P, B, user_id=7) is False
+    assert [r.__dict__["user_id"] for r in errors(caplog)] == [7]
+
+
+async def test_five_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A140: пять `hash_password_async` разом — в Argon2 разом не больше двух, готовы все пять;
+    имя потока внутри Argon2 — `argon2-…` у каждого: общий пул не занят."""
+    slow = CountingHasher(delay=0.05)
+    monkeypatch.setattr(passwords, "HASHER", slow)
+    done = await asyncio.gather(*(passwords.hash_password_async(P) for _ in range(5)))
+    assert done == [CountingHasher.result] * 5
+    assert slow.peak == 2
+    assert len(slow.names) == 5
+    assert all(name.startswith("argon2-") for name in slow.names)
+
+
+def test_needs_rehash(hashed: str, argon2i: str) -> None:
+    """A141: `needs_rehash` у хеша с `t=2` — `True`; `needs_rehash(H)` — `False`; у хеша вида
+    `$argon2i$` — `True`. Соседний случай — хеш не Argon2, bcrypt, — `True`: `$argon2i$` библиотека
+    узнаёт сама, а на bcrypt бросает `InvalidHashError` (проба T1, п. 3)."""
+    weaker = PasswordHasher(
+        time_cost=2, memory_cost=65536, parallelism=4, hash_len=32, salt_len=16, type=Type.ID
+    ).hash(P)
+    assert passwords.needs_rehash(weaker) is True
+    assert passwords.needs_rehash(hashed) is False
+    assert passwords.needs_rehash(argon2i) is True
+    assert passwords.needs_rehash(BCRYPT) is True
