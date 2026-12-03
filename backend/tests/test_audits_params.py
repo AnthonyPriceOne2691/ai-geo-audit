@@ -71,6 +71,14 @@ def test_a344_queries_folded_in_order_and_trimmed() -> None:
     assert check_params(without("queries")).queries == []
 
 
+def test_a344_list_edges_keep_letters_and_spaces_outside_ascii() -> None:
+    """A344, сверх строк примера (живые мутанты mutmut у обрезки списков): режется только
+    пробел — `X` по краю остаётся, U+3000 по краю — тоже: такой запрос с тем же без него не
+    свёрнут (спека, «Чего защита не ловит»)."""
+    queries = ["X-ray", WINDOWS + "\u3000", WINDOWS]
+    assert check_params(params(queries=queries)).queries == queries
+
+
 @pytest.mark.parametrize(
     ("queries", "text"),
     [
@@ -84,6 +92,7 @@ def test_a344_queries_folded_in_order_and_trimmed() -> None:
         (["a\x7fb"], QUERY_CONTROL),
         (["a\ud800b"], QUERY_CONTROL),
         (["a\u2028b"], QUERY_CONTROL),
+        (["a\u2029b"], QUERY_CONTROL),
         (["a\x85b"], QUERY_CONTROL),
         ([5], "запрос 1 — не текст: введите запрос строкой"),
         (WINDOWS, "запросы — списком строк: введите каждый запрос отдельно"),
@@ -92,7 +101,8 @@ def test_a344_queries_folded_in_order_and_trimmed() -> None:
     ids=case_id,
 )
 def test_a344_query_refusals_in_words(queries: object, text: str) -> None:
-    """A344: номер — во вводе, до свёртки; управляющие знаки — C0, C1, DEL, U+2028, суррогат."""
+    """A344: номер — во вводе, до свёртки; управляющие знаки — C0, C1, DEL, U+2028, U+2029
+    (сверх строки), суррогат."""
     assert refusal(params(queries=queries)) == text
 
 
@@ -148,6 +158,16 @@ def test_a346_pair_outside_the_list_is_refused() -> None:
     )
     assert locale_refusal(check_params(params()), []) == (
         "список стран и языков пуст — его задаёт Админ в настройках"
+    )
+
+
+def test_a346_params_carry_the_domain_canon_and_its_notes() -> None:
+    """A346, сверх строк примера (живые мутанты mutmut у `check_params`): в параметрах — канон
+    домена и его пометки, как у `normalize_domain`."""
+    checked = check_params(params(domain="https://www." + P + "/"))
+    assert (checked.domain, checked.notes) == (
+        "xn--80aikifvh.example",
+        ("схема отброшена", "www отброшен"),
     )
 
 

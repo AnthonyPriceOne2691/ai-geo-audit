@@ -111,6 +111,16 @@ def test_a341_ace_whose_unicode_form_maps_to_another_ace_keeps_the_ace() -> None
     assert (normalize_domain(raw), display(raw)) == ((raw, raw, ()), raw)
 
 
+def test_a341_view_of_an_ace_with_a_sign_of_the_class_stays_ace() -> None:
+    """A341, сверх строк примера (живой мутант mutmut у `label_view`): раскрытая метка
+    несёт U+2066 из класса, а `nameprep` с punycode дают тот же ACE — вид ACE держит только
+    класс."""
+    label = "xn--example-vl7c"
+    text = address.unfold(label)
+    assert ("\u2066" in text, address.to_ascii(text)) == (True, label)
+    assert display(label + ".example") == label + ".example"
+
+
 #: Батут порч: mutmut 3.8.1 вписывает эту строку в модуль под раскладкой `mutants/` — она не импорт
 #: поставки (CI 46902411213: «Left contains one more item» — чистый прогон mutmut падал до порч).
 TRAMPOLINE = "mutmut.mutation.trampoline"
@@ -379,7 +389,11 @@ def test_a343_ten_pages_and_a_2048_path_pass() -> None:
         ([f"https://{P}:8443/a"], "страница 1: порт — только 80 или 443 — уберите порт"),
         ([f"ftp://{P}/e"], "страница 1: только http или https — укажите полный адрес страницы"),
         (["/relative"], "страница 1: только http или https — укажите полный адрес страницы"),
-        ([f"https://{P}/" + "a" * 2048], "страница 1 длиннее 2048 знаков — сократите адрес"),
+        # 2049 — путь с запросом, как в строке примера: длина — вместе с запросом.
+        (
+            [f"https://{P}/" + "a" * 2041 + "?b=1234"],
+            "страница 1 длиннее 2048 знаков — сократите адрес",
+        ),
         (
             [f"https://\u043f\u0440\u0438\t{WORD[3:]}.example/a"],
             "страница 1: управляющий знак — введите адрес одной строкой",
@@ -451,11 +465,13 @@ def test_a343_deviation_in_the_page_host_asks_for_the_ace() -> None:
         ),
         ([f"https://{P}/a%2Fb", f"https://{P}/a/b"], ["/a%2Fb", "/a/b"]),
         ([f"https://www.www.{P}/c"], ["/c"]),
+        ([f"https://{P}/aX", f"https://{P}/b\u00a0"], ["/aX", "/b%C2%A0"]),
     ],
 )
 def test_a343_page_identity_and_percent_form(pages: list[str], paths: list[str]) -> None:
     """A343: `/a` и `/a/` — две страницы; пробел в конце срезан; процентная форма сведена без
-    раскрытия `%2F`; оба `www.` сняты."""
+    раскрытия `%2F`; оба `www.` сняты. Сверх строк (живые мутанты mutmut у обрезки
+    `page_path`): режется только пробел — `X` и U+00A0 в конце пути остаются."""
     assert check_params(params(priority_pages=pages)).priority_pages == paths
 
 
