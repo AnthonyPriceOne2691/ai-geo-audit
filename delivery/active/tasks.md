@@ -24,7 +24,12 @@
       равны константам; имя потока пула — `argon2-_0`; сухой счёт порч — 94 внутри функций.
 
 ## Slice 1 — хеш и сверка (A130–A133, A135, A136, A140, A141)
-- [ ] T2: `access/passwords.py` — хешер с явными параметрами, `normalize`, `hash_password`,
+- [x] T2: итог 2026-12-03 — красный `aaba9bb`: на заготовке 18 из 24 красные на ожидании, полный
+      набор 2978 из 2996; зелёный — 24 из 24, полный набор 2996 из 2996; гейт сложности
+      `--report` — нарушений нет; мера по дереву до verify — `net_loc` 538 (код 168, тесты 371).
+      Отказ `WeakPasswordError` — с причиной ключом `reason=`: строка-литерал короче 25 знаков в
+      `raise` — находка `blind-error`. План среза: `access/passwords.py` — хешер с явными
+      параметрами, `normalize`, `hash_password`,
       `verify_password`, `needs_rehash`, `WeakPasswordError` и асинхронные обёртки в своём пуле
       `argon2-`; `test_access_passwords.py` — A130–A133, A135, A136, A140, A141 с соседними
       случаями (обрезанный `H`, bcrypt у `needs_rehash`, 1025 точек); `pyproject.toml` и
