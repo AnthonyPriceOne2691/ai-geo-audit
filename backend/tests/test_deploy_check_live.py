@@ -310,17 +310,17 @@ def test_a183_live_helper_mask_hides_values_in_a_line_to_print(
     assert capsys.readouterr().out == shown
 
 
-def test_a183_a188_live_helper_leaks_after_a_rehearsal_up_skips_the_image_refs(
+def test_a183_a420_live_helper_leaks_after_a_rehearsal_up_skips_the_image_refs(
     helper: ModuleType,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A183, A188 (6в-2б, срез 3; CI 46912749890 — «значения в выводе, истории или журнале хода:
+    """A183, A420 (6в-2б, срез 3; CI 46912749890 — «значения в выводе, истории или журнале хода:
     BACKEND_IMAGE, WEB_IMAGE»; решение ведущей 2026-12-03): первый `up --rehearsal` на чистой
     машине — ядро настоящее, машина подставная, её корни — корни помощника — пишет метки образов
     в файл сервера и в строку истории «выкат»; `leaks` по выводу `up`, истории и журналу хода —
-    «0»: ссылки на образы пишет история (A188), иных значений файла сервера там нет."""
+    «0»: ссылки на образы пишет история (A420), иных значений файла сервера там нет."""
     ctx = stack_ctx(tmp_path, monkeypatch)
     ctx.runner.become(rec.server_machine())
     ctx.runner.volumes = []
@@ -335,23 +335,28 @@ def test_a183_a188_live_helper_leaks_after_a_rehearsal_up_skips_the_image_refs(
     assert capsys.readouterr().out == "0\n"
 
 
-def test_a183_a188_live_helper_mask_leaves_the_image_refs_by_their_names(
+def test_a183_a420_live_helper_mask_and_leaks_skip_only_the_two_image_names(
     helper: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A183, A188 (6в-2б, срез 3; решение ведущей 2026-12-03): ссылки на образы `BACKEND_IMAGE` и
-    `WEB_IMAGE` файла сервера пишет и строка истории «выкат» (A188) — `mask` оставляет их как есть;
-    исключение — ровно по этим именам: ссылка того же вида под иным именем (`BACKEND_IMAGE_OLD`
-    владельца) — под маской, как прочие значения от шести знаков."""
+    """A183, A420 (6в-2б, срез 3; решение ведущей 2026-12-03): ссылки на образы `BACKEND_IMAGE` и
+    `WEB_IMAGE` файла сервера пишет и строка истории «выкат» (A420) — `mask` оставляет их как есть,
+    `leaks` их не ищет; исключение — ровно по этим именам, не по виду и не по суффиксу: ссылка того
+    же вида под иным именем — `BACKEND_IMAGE_OLD` владельца и `WORKER_IMAGE` на `_IMAGE` (приёмка
+    третьей к `bf2de3f`) — под маской и в поиске, как прочие значения от шести знаков."""
     helper.SERVICE.mkdir()
-    old = f"{PATH}-backend:{'0' * 40}"
+    old, worker = f"{PATH}-backend:{'0' * 40}", f"{PATH}-worker:{'1' * 40}"
     rows = [f"BACKEND_IMAGE={TAGGED['backend']}", f"WEB_IMAGE={TAGGED['web']}"]
-    rows += [f"BACKEND_IMAGE_OLD={old}", "ALPHA=value-alpha"]
+    rows += [f"BACKEND_IMAGE_OLD={old}", f"WORKER_IMAGE={worker}", "ALPHA=value-alpha"]
     (helper.SERVICE / ".env").write_text("".join(f"{row}\n" for row in rows), encoding="utf-8")
-    said = f"итог: отказ — {TAGGED['backend']}, {TAGGED['web']}, {old}, value-alpha\n"
+    said = f"итог: отказ — {TAGGED['backend']}, {TAGGED['web']}, {old}, {worker}, value-alpha\n"
     monkeypatch.setattr(sys, "stdin", io.StringIO(said))
     assert helper.main(["mask"]) == 0
-    shown = f"итог: отказ — {TAGGED['backend']}, {TAGGED['web']}, <значение>, <значение>\n"
+    hidden = "<значение>, <значение>, <значение>"
+    shown = f"итог: отказ — {TAGGED['backend']}, {TAGGED['web']}, {hidden}\n"
     assert capsys.readouterr().out == shown
+    monkeypatch.setattr(sys, "stdin", io.StringIO(said))
+    assert helper.main(["leaks"]) == 0
+    assert capsys.readouterr().out == "ALPHA, BACKEND_IMAGE_OLD, WORKER_IMAGE\n"
 
 
 def real_check(tmp_path: Path, port: int, subnet: str, **change: Any) -> tuple[int, str]:
