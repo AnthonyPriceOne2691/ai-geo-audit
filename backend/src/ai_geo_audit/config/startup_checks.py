@@ -90,7 +90,9 @@ def _missing(env_name: str, value: str, purpose: str) -> Problem | None:
     return None
 
 
-def _secret(env_name: str, value: str, purpose: str) -> Problem | None:
+def secret_problem(env_name: str, value: str, purpose: str) -> Problem | None:
+    """Секрет подписи годен: задан, не заглушка и не короче 32 байт; иначе — причина. Правило одно —
+    у проверки старта и у пропуска (Ч1.7б)."""
     if missing := _missing(env_name, value, purpose):
         return missing
     if len(value.encode("utf-8")) < MIN_SECRET_BYTES:
@@ -208,7 +210,9 @@ def problems(
     checks = {
         "DATABASE_URL": _database(storage, process),
         "REDIS_URL": _queue(storage),
-        "JWT_SECRET": _secret("JWT_SECRET", secret, "подпись пропусков: openssl rand -hex 32"),
+        "JWT_SECRET": secret_problem(
+            "JWT_SECRET", secret, "подпись пропусков: openssl rand -hex 32"
+        ),
         "KEYS_MASTER_KEY_FILE": _master_key((keys or config.keys).master_key_file),
         "API_TRUSTED_PROXIES": _explicit(
             "API_TRUSTED_PROXIES", api or config.api, "trusted_proxies_text"
