@@ -3,8 +3,8 @@
 ожидания в тестах — 1 с подменой `LOCK_WAIT_SECONDS`, боевой `10s` — своим случаем. Где замок
 держит соединение теста, оно и есть единственный держатель после вызова."""
 
-# Сверх строк примеров (проба 4e шага 0, decisions): чтение строки версии вторым соединением,
-# пока её держит создание, — последний тест файла, без номера примера.
+# Сверх строк примеров (пробы 4d и 4e шага 0, decisions): строки версии и её набора вторым
+# соединением, пока создание держит версию, — последние два теста файла, без номера примера.
 
 from __future__ import annotations
 
@@ -221,6 +221,32 @@ async def test_a366_creation_reads_the_version_after_an_edit_of_its_row(
     assert (waiting, (said, rows)) == (1, expected[finish])
 
 
+async def while_creating(
+    committed: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    version_id: int,
+    probes: list[tuple[str, int]],
+) -> tuple[list[str], object]:
+    """Пока создание стоит у точки вставки, второе соединение берёт строки запросами `NOWAIT`,
+    каждым в своей транзакции: «прошло» или «55P03»; затем — исход создания (`run`)."""
+    found: list[str] = []
+    async with paused_at_insert(monkeypatch) as reached:
+        creating = asyncio.create_task(run(committed, version_id))
+        await asyncio.wait_for(reached.wait(), 5)
+        other = await connect()
+        try:
+            for query, row_id in probes:
+                try:
+                    async with other.transaction():
+                        await other.fetch(query, row_id)
+                    found.append("прошло")
+                except asyncpg.LockNotAvailableError:
+                    found.append("55P03")
+        finally:
+            await other.close()
+    return found, await creating
+
+
 async def test_readers_of_the_version_row_pass_while_the_creation_holds_it(
     committed: AsyncEngine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -229,19 +255,20 @@ async def test_readers_of_the_version_row_pass_while_the_creation_holds_it(
     55P03: создание держит строку чтением, правку она ждёт. Затем создание — «создан: № 1»."""
     v1 = await arrange(committed)
     query = "SELECT id FROM check_set_versions WHERE id = $1 "
-    found: list[str] = []
-    async with paused_at_insert(monkeypatch) as reached:
-        creating = asyncio.create_task(run(committed, v1))
-        await asyncio.wait_for(reached.wait(), 5)
-        other = await connect()
-        try:
-            for mode in ("FOR SHARE NOWAIT", "FOR NO KEY UPDATE NOWAIT"):
-                try:
-                    async with other.transaction():
-                        await other.fetch(query + mode, v1)
-                    found.append("прошло")
-                except asyncpg.LockNotAvailableError:
-                    found.append("55P03")
-        finally:
-            await other.close()
-    assert (found, await creating) == (["прошло", "55P03"], (created(1), False, 0))
+    probes = [(query + "FOR SHARE NOWAIT", v1), (query + "FOR NO KEY UPDATE NOWAIT", v1)]
+    found = await while_creating(committed, monkeypatch, v1, probes)
+    assert found == (["прошло", "55P03"], (created(1), False, 0))
+
+
+async def test_the_set_row_stays_free_while_the_creation_holds_its_version(
+    committed: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Сверх строк примеров (проба 4d шага 0): пока создание стоит у точки вставки, второе
+    соединение берёт строку набора этой версии `FOR NO KEY UPDATE NOWAIT` — проходит: выборка
+    версии с набором запирает только строку версии (`OF check_set_versions`), правка описания
+    набора создание не ждёт. Затем создание — «создан: № 1»."""
+    v1 = await arrange(committed)
+    [(set_id,)] = await fetch("SELECT set_id FROM check_set_versions WHERE id = $1", v1)
+    probe = ("SELECT id FROM check_sets WHERE id = $1 FOR NO KEY UPDATE NOWAIT", set_id)
+    found = await while_creating(committed, monkeypatch, v1, [probe])
+    assert found == (["прошло"], (created(1), False, 0))
