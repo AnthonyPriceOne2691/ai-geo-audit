@@ -24,6 +24,9 @@ SERVICE, ETC = Path("/srv/ai-geo-audit"), Path("/etc/ai-geo-audit")
 BACKUPS = Path("/srv/ai-geo-audit-backups")
 #: Значение файла сервера короче не ищется: порт и подобное встречаются и без утечки (как A172).
 SHORTEST = 6
+#: Ссылки на образы файла сервера пишет и строка истории «выкат» (A188): в поиске значений и в
+#: маске их нет — по именам (решение ведущей 2026-12-03).
+IMAGES = ("BACKEND_IMAGE", "WEB_IMAGE")
 NEIGHBOR, MARK = Path("/srv/nb-oracle"), ".deploy-check-live"
 #: Имена «задаёт владелец» блока «сервер» образца `.env.example`: значения — из окружения.
 OWNER = (
@@ -93,8 +96,9 @@ def owner() -> int:
 
 
 def read() -> int:
-    """Строки истории — как есть (значений в них нет, A420) — и копии: имя каталога, права файла
-    `db.dump` и начало `PGDMP` (A188); одной строкой JSON, ничего не пишет."""
+    """Строки истории — как есть (значений файла сервера, кроме ссылок на образы, в них нет: A420,
+    A188) — и копии: имя каталога, права файла `db.dump` и начало `PGDMP` (A188); одной строкой
+    JSON, ничего не пишет."""
     history, places = BACKUPS / "history.jsonl", BACKUPS / "predeploy"
     lines = history.read_text(encoding="utf-8").splitlines() if history.is_file() else []
     copies = []
@@ -109,10 +113,15 @@ def read() -> int:
 
 
 def server_values() -> dict[str, str]:
-    """Значения файла сервера от шести знаков, без заметок (A183, как у A172)."""
+    """Значения файла сервера от шести знаков, без заметок (A183, как у A172) и без ссылок на
+    образы `IMAGES` (A188)."""
     rows = (SERVICE / ".env").read_text(encoding="utf-8").splitlines()
     pairs = [row.partition("=") for row in rows if not row.startswith("#")]
-    return {name: value for name, sep, value in pairs if sep and len(value) >= SHORTEST}
+    return {
+        name: value
+        for name, sep, value in pairs
+        if sep and len(value) >= SHORTEST and name not in IMAGES
+    }
 
 
 def leaks() -> int:
