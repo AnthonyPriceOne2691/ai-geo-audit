@@ -29,10 +29,12 @@
 - **human_ok_plan:** yes (by=human:owner at=2026-12-03T09:24Z)
   <!-- Тем же словом: план `11467a74ddad` — с парой до подписи о месте `User` в Ч1.7г (строки
        341–342: `access/models.py` на `storage.models.Base`); шаг 0 — №60, main `ee88fd6`. -->
-- **new_dependency:** argon2-cffi==25.1.0 (+argon2-cffi-bindings 26.1.0; cffi 2.1.1 и pycparser 3.12 — уже в замке) reason=хеш пароля Argon2id (Б3) by=human:owner at=2026-11-19T10:40Z
-  <!-- Строка — побайтно из плана («Stack / boundaries»); с первого коммита документов (L93, L190):
-       без `by=human:` тест A104 красит полный набор. Слово на `argon2-cffi` покрывает его
-       зависимости — слово владельца 2026-11-19T10:40Z. -->
+- **new_dependency:** argon2-cffi reason=хеш пароля Argon2id (Б3); версия 25.1.0 (+argon2-cffi-bindings 26.1.0; cffi 2.1.1 и pycparser 3.12 — уже в замке) by=human:owner at=2026-11-19T10:40Z
+  <!-- Строка — из плана («Stack / boundaries»), имя пакета — первым словом: гейт `new-dependency`
+       берёт объявленное имя по первому слову строки, и `argon2-cffi==25.1.0` плана с находкой
+       `argon2-cffi` не сходился — pre-push красный на `5bab112` (decisions 2026-12-03). С первого
+       коммита документов (L93, L190): без `by=human:` тест A104 красит полный набор. Слово на
+       `argon2-cffi` покрывает его зависимости — слово владельца 2026-11-19T10:40Z. -->
 - **shape-oracles:** cqg-deployed
 - **behavior-oracles:** tests-present — pytest без базы: хеш Argon2id и сверка, NFC перед хешем, отказ `long` выше 256 знаков, асинхронные обёртки на пуле потоков `argon2-` (A130–A133, A135, A136, A140, A141); сканер A23 по файлам
 - **artifact_oracle:** `scripts/stack_oracle.py` — стек поднимается с `argon2-cffi` в образе, api healthy; путей исполнения у поставки нет: функции `access/passwords.py` зовут тесты, потом пропуск Ч1.7б и учётки Ч1.8
