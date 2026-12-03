@@ -132,6 +132,20 @@ async def test_a352_index_condition_is_the_code_constant_and_words_are_the_spec_
     }
 
 
+async def test_the_model_index_condition_is_the_one_in_the_base() -> None:
+    """Сверх строк примеров (находка второй проверяющей 2026-12-03): статусы условия частичного
+    индекса «такого же» у модели — `postgresql_where` индекса `uq_audits_active_target` таблицы
+    `audits` в метаданных — те же и в том же порядке, что в базе после `upgrade head`
+    (`pg_get_indexdef`): `alembic check` условие частичного индекса не сравнивает, а базу строит
+    ревизия."""
+    indexes = Audit.metadata.tables["audits"].indexes
+    [index] = [i for i in indexes if i.name == "uq_audits_active_target"]
+    model = re.findall(r"'([^']*)'", str(index.dialect_options["postgresql"]["where"]))
+    base = re.findall(r"'([^']*)'", (await fetchval(INDEX)).split(" WHERE ", 1)[1])
+    expected = ["queued", "running", "paused"]
+    assert (model, base) == (expected, expected)
+
+
 def pages(count: int) -> list[str]:
     return [f"/{n}" for n in range(count)]
 

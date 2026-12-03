@@ -272,3 +272,28 @@ async def test_the_set_row_stays_free_while_the_creation_holds_its_version(
     probe = ("SELECT id FROM check_sets WHERE id = $1 FOR NO KEY UPDATE NOWAIT", set_id)
     found = await while_creating(committed, monkeypatch, v1, [probe])
     assert found == (["прошло"], (created(1), False, 0))
+
+
+LIMIT = "SELECT pg_backend_pid(), current_setting('lock_timeout')"
+
+
+async def pooled_limit(engine: AsyncEngine) -> tuple[object, ...]:
+    """Процесс базы и предел ожидания замков у соединения пула — своей сессией."""
+    async with AsyncSession(engine) as session:
+        return tuple((await session.execute(text(LIMIT))).one())
+
+
+async def test_the_lock_limit_does_not_stay_on_a_pooled_connection(committed: AsyncEngine) -> None:
+    """Сверх строк примеров (находка второй проверяющей 2026-12-03): движок с пулом в одно
+    соединение — после «создан: № 1» предел ожидания замков у соединения пула тот же, что до
+    создания, и процесс базы тот же: `10s` создание ставит только своей транзакции, соединение
+    уходит в пул с прежним пределом."""
+    v1 = await arrange(committed)
+    pooled = build_engine("test", url=dbtools.own_url(), pool_size=1)
+    try:
+        before = await pooled_limit(pooled)
+        said = await run(pooled, v1)
+        after = await pooled_limit(pooled)
+    finally:
+        await pooled.dispose()
+    assert (said, after) == ((created(1), False, 0), before)
