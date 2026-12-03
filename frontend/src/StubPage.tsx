@@ -1,4 +1,4 @@
-import { Anchor, Card, Container, Group, Paper, Table, Text, Title } from '@mantine/core';
+import { Anchor, Button, Card, Container, Group, Paper, Table, Text, Title } from '@mantine/core';
 
 import { SERVICE_NAME } from './brand';
 import { ConnectionBlock } from './ConnectionBlock';
@@ -46,6 +46,12 @@ function Samples() {
         <Text mt="xs">
           <Anchor href={`#${TABLE_ID}`}>{samples.link}</Anchor>
         </Text>
+        {/* Кнопки трёх видов (F46): вид, отклик и движение — из темы, в месте вызова — только вид. */}
+        <Group mt="md" gap="sm">
+          <Button variant="filled">{samples.buttons.primary}</Button>
+          <Button>{samples.buttons.plain}</Button>
+          <Button variant="link">{samples.buttons.link}</Button>
+        </Group>
       </Card>
       {/* Таблица во всю рабочую область; центровка — из темы (F18). */}
       <Paper mt="md">
