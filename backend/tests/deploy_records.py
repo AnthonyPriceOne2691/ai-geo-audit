@@ -481,6 +481,44 @@ RUN_MIGRATE_FAILED = RUN_NOISE + (
     'authentication failed for user "audit_migrate"\n'
     "(Background on this error at: https://sqlalche.me/e/21/dbapi)\n\n"
 )
+#: Отказ `run` на ревизии, которой нет в образе (живой сбой 6в-2б; решение ведущей 2026-11-30, (а)):
+#: проба Б — временный шаг джобы `stack`, CI 46852584626 на `564fa91`, 2026-12-02T09:36:31Z (docker
+#: 28.0.4, compose v2.38.2), свой проект `c2b-probe` на наложении, ревизия `ffffffffffff`
+#: суперпользователем через сокет db. Код 255 за 1,9 с; stdout — одна строка `FAILED: …`; stderr —
+#: compose, две строки INFO и строка ERROR alembic журналом JSON, пустая строка; имя проекта —
+#: наше. Код 255 — и на машине исполнителя (проба A, 09:21:36Z, compose v5.7.1); контейнера по
+#: имени после выхода нет — снят `--rm`.
+RUN_MIGRATE_UNKNOWN_OUT = "FAILED: Can't locate revision identified by 'ffffffffffff'\n"
+UNKNOWN_ERROR = (
+    json.dumps(
+        {
+            "ts": "2026-12-02T09:36:31.563+0000",
+            "level": "ERROR",
+            "logger": "alembic.util.messaging",
+            "message": "Can't locate revision identified by 'ffffffffffff'",
+            "request_id": "",
+            "audit_id": "",
+        },
+        ensure_ascii=False,
+    )
+    + "\n"
+)
+RUN_MIGRATE_UNKNOWN = (
+    " Container ai-geo-audit-db-1  Running\n" + alembic(*PASS) + UNKNOWN_ERROR + "\n"
+)
+#: `sudo -n journalctl -o cat --no-pager -t ai-geo-audit-migrate --since <правка>` на раннере — та
+#: же проба Б: код 0, 11 строк — журнал JSON удачного и упавшего запуска и последней строкой
+#: «FAILED: …» (подсказка журнала 6в-2а читает вывод упавшего разового migrate). Здесь — строки
+#: упавшего; время строк INFO — общее записей alembic.
+JOURNAL_MIGRATE = alembic(*PASS) + UNKNOWN_ERROR + RUN_MIGRATE_UNKNOWN_OUT
+#: Метка `com.docker.compose.project.config_files` контейнера, поднятого с двумя `-f`, — проба В
+#: (CI 46881974326 на `edda304`, 2026-12-02T12:31:55Z, docker 28.0.4, compose v2.38.2): абсолютные
+#: пути через запятую без пробела, основной файл первым; здесь — корень сервиса машины джобы.
+CONFIG_FILES = "/srv/ai-geo-audit/docker-compose.yml,/srv/ai-geo-audit/docker-compose.prod.yml"
+#: Безымянный том redis после пересоздания контейнера — та же проба: после `down -v` остался,
+#: метки — только `{"com.docker.volume.anonymous":""}`, фильтр по метке проекта его не видит; имя —
+#: 64 знака hex (здесь выдумано).
+ANONYMOUS_VOLUME = "a9b7aa37" * 8
 #: Подъём `up -d --no-build --wait` (срез 3): второй `up` того же — Id прежние, migrate — пустой
 #: проход (П3, 14:35:04Z, compose 5.7.1, 22 строки; так же у раннера, «up 2», прогон 46440029653);
 #: упавший migrate внутри `up` — код 1 (П5-е, 14:35:55Z).

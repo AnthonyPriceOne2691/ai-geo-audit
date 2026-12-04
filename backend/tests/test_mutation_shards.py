@@ -279,6 +279,76 @@ def test_a285_a287_mark_written_during_recheck_stops_the_gate(tmp_path: Path, ma
         )
 
 
+#: Подделка mutmut для итога против населения (урок L284): `export-cicd-stats` кладёт счёт из
+#: `STATS_FILE`, `results` печатает `RESULTS_FILE` — порчи без убитых, как mutmut 3.8.1.
+FAKE_RESULTS = """#!/usr/bin/env bash
+case "$1" in
+  export-cicd-stats) mkdir -p mutants && cp "$STATS_FILE" mutants/mutmut-cicd-stats.json ;;
+  results) cat "$RESULTS_FILE" ;;
+esac
+"""
+#: Исход порчи по коду выхода её ребёнка — `status_by_exit_code` mutmut 3.8.1 (`stats.py`).
+STATUS: dict[int | None, str] = {
+    1: "killed",
+    0: "survived",
+    -24: "timeout",
+    35: "suspicious",
+    -11: "segfault",
+    33: "no tests",
+    None: "not checked",
+}
+#: Поля счёта `mutmut-cicd-stats.json` (`save_cicd_stats` mutmut 3.8.1) кроме `total`.
+FIELDS = ("killed", "survived", "no_tests", "skipped", "suspicious", "timeout", "segfault")
+#: Строка гейта о шести порчах, у двух из которых вердикта нет.
+UNJUDGED = "из 6 порч вердикт у 4, без вердикта 2"
+
+
+@pytest.mark.parametrize(
+    ("codes", "shard", "code", "said", "named"),
+    [
+        ((1, 1, 1, 0, -24, 35), "", 7, UNJUDGED, "_5: timeout"),
+        ((1, 1, 1, 0, -11, None), "1/2", 7, UNJUDGED, "_5: segfault"),
+        ((1, 1, 1, 33, 33, 33), "", 1, "убито 3 из 6 (50%)", "_4: no tests"),
+        ((1, 1, 1, 0), "1/2", 0, "доля 1/2 — убито 3 из 4;", ""),
+        ((1, 1, 1, 0), "", 0, "убито 3 из 4 (75%)", ""),
+    ],
+    ids=["timeout-suspicious", "segfault-unchecked-shard", "no-tests", "clean-shard", "clean"],
+)
+def test_total_is_judged_against_the_population(
+    tmp_path: Path, codes: tuple[int | None, ...], shard: str, code: int, said: str, named: str
+) -> None:
+    """Урок L284, решение ведущей 2026-12-04: итог доли — против населения `.meta`, а не
+    `killed + survived`. Срок, подозрительная, упавшая, не прогнанная — «не просудил» с числом и
+    именем порчи, счёта доли нет; «нет тестов» — выжившая, как NoCoverage у TS-половины; без таких
+    исходов — прежний вердикт и прежний счёт доли."""
+    keys = {f"pkg.calc.x_f__mutmut_{n}": status for n, status in enumerate(codes, 1)}
+    meta = tmp_path / "backend" / "mutants" / "src" / "pkg" / "calc.py.meta"
+    meta.parent.mkdir(parents=True)
+    meta.write_text(json.dumps({"exit_code_by_key": keys}), encoding="utf-8")
+    stats = dict.fromkeys(FIELDS, 0) | {"total": len(codes)}
+    for status in codes:
+        if status is not None:
+            stats[STATUS[status].replace(" ", "_")] += 1
+    (tmp_path / "stats.json").write_text(json.dumps(stats), encoding="utf-8")
+    rows = "".join(f"    {key}: {STATUS[status]}\n" for key, status in keys.items() if status != 1)
+    (tmp_path / "rows").write_text(rows, encoding="utf-8")
+    fake = tmp_path / "mutmut"
+    fake.write_text(FAKE_RESULTS, encoding="utf-8")
+    fake.chmod(0o755)
+    head = f'. "{LINT / "mutation_shard.sh"}"; yellow= red= green= reset=; STRICT=1\n'
+    head += f'export STATS_FILE="{tmp_path / "stats.json"}" RESULTS_FILE="{tmp_path / "rows"}"\n'
+    head += f'MUTMUT="{fake}"; REPO_ROOT="{tmp_path}"; MUT_CWD=backend; out="{tmp_path / "out"}"\n'
+    head += f'MUTATION_COUNTS_DIR="{tmp_path}"; MUTATION_SHARD="{shard}"; MUTATION_WORKERS=1\n'
+    head += f'stats="{tmp_path / "backend" / "mutants" / "mutmut-cicd-stats.json"}"; rc=0\n'
+    head += 'mut_files=(backend/src/pkg/calc.py); mut_globs=("pkg.calc.*"); MIN_KILLED=60\n'
+    head += 'killed=; survived=; not_judged() { echo "не просудил"; exit 7; }; db_marks() { :; }\n'
+    done = bash(head + f'. "{LINT / "mutation_verdict.sh"}"\n')
+    out = done.stdout + done.stderr
+    counts = sorted(path.read_text(encoding="utf-8") for path in tmp_path.glob("*.counts"))
+    assert (done.returncode, said in out, named in out) == (code, True, True), out
+    assert counts == (["3 4\n"] if shard and code == 0 else []), out
+
+
 #: Раскодирование адреса отчёта в самопроверке TS-половины — адаптация, починка дефекта канона.
 DECODE = (
     " | python3 -c 'import sys, urllib.parse;"

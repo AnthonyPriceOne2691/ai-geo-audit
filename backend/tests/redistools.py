@@ -2,7 +2,8 @@
 
 Redis стенда один на машину, как Postgres 5462: его делят рабочие копии и потоки порч. Базу
 занимает метка в базе 0 — `SET NX` со сроком; поток сессии продлевает её чаще срока, конец сессии
-снимает. Сессию, снятую по сроку (порча mutmut, `os._exit`, убийство), отпускает срок метки. Адрес
+снимает. Сессию, снятую по сроку (порча mutmut, `os._exit`, убийство), отпускает срок метки, а
+когда свободной базы нет — заявка: метку этой копии с pid процесса, которого нет, она снимает. Адрес
 сервера — только `TEST_REDIS_URL`, без номера базы; `REDIS_URL` тесты не читают. Пароль —
 публичный пароль стенда, как `audit` у Postgres: в бою адрес Redis задаётся явно.
 """
@@ -92,14 +93,51 @@ def flush(db: int) -> None:
     client(db).flushdb()
 
 
-def claim(who: str | None = None, ttl_ms: int = TTL_MS) -> int:
-    """Занять свободную базу меткой со сроком; свободной нет — `NoFreeDatabaseError`. Базу чистит
-    фикстура `redis_url` до и после теста, поэтому здесь не чистим."""
-    admin, me = client(), who or owner()
+def _take(me: str, ttl_ms: int) -> int | None:
+    """Первая свободная база под меткой `me` со сроком, или None."""
     for db in DATABASES:
-        if admin.set(label(db), me, nx=True, px=ttl_ms):
+        if client().set(label(db), me, nx=True, px=ttl_ms):
             return db
-    holders = [value.decode() for value in admin.mget([label(db) for db in DATABASES]) if value]
+    return None
+
+
+def _dead(holder: str) -> bool:
+    """Метка снятой сессии этой копии: корень — свой, процесса с её pid нет. Чужой корень — не
+    наша метка; живой pid — сессия жива, а занятый заново pid — тоже «живой»: его метку отпустит
+    срок. pid чужого пользователя — `PermissionError`, процесс есть."""
+    root, _, pid = holder.rpartition("|")
+    if root != str(envguard.ROOT) or not pid.isdecimal():
+        return False
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    return False
+
+
+def reclaim() -> int:
+    """Снять метки снятых сессий этой копии (`_dead`) — каждую под `WATCH`, как `release`: метку,
+    которую тем временем заняли заново, не трогаем. Сколько снято. Сессия, снятая стенным сроком
+    mutmut, метку не снимает, а срок метки — 60 с: при четырёх потоках порч базы кончались раньше
+    (decisions)."""
+    values = client().mget([label(db) for db in DATABASES])
+    found = [(db, v.decode()) for db, v in zip(DATABASES, values, strict=True) if v]
+    return sum(release(db, holder) for db, holder in found if _dead(holder))
+
+
+def claim(who: str | None = None, ttl_ms: int = TTL_MS) -> int:
+    """Занять свободную базу меткой со сроком. Свободной нет — снять метки снятых сессий этой копии
+    (`reclaim`) и пройти ещё раз; и тогда нет — `NoFreeDatabaseError`. Базу чистит фикстура
+    `redis_url` до и после теста, поэтому здесь не чистим."""
+    me = who or owner()
+    db = _take(me, ttl_ms)
+    if db is None and reclaim():
+        db = _take(me, ttl_ms)
+    if db is not None:
+        return db
+    holders = [value.decode() for value in client().mget([label(n) for n in DATABASES]) if value]
     raise NoFreeDatabaseError(
         f"свободной базы Redis для тестов нет: заняты базы {DATABASES[0]}–{DATABASES[-1]} "
         f"(метки {LABEL}N в базе 0); снятые сессии отпустит срок метки — "
