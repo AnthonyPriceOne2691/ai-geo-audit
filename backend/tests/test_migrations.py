@@ -329,8 +329,8 @@ async def test_a18_revision_failing_midway_leaves_the_previous_revision(tmp_path
     finally:
         await back_to_start(ini)
     assert run.returncode != 0
-    # A320, A402: ревизия 0005 — переходы Ч2.2б, поэтому пробная ревизия со сбоем — 0006.
-    assert "0005 -> 0006" in run.stderr and "сбой посередине ревизии" in run.stderr
+    # A320, A402, A340: ревизия 0006 — аудиты Ч3.1, поэтому пробная ревизия со сбоем — 0007.
+    assert "0006 -> 0007" in run.stderr and "сбой посередине ревизии" in run.stderr
     assert ("probe_half" in tables, current) == (False, dbtools.HEAD)
 
 
