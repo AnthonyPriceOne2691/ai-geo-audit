@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-04
 **Verifier:** agent:reviewer3-session
-**asserts_reviewed_by:** deferred (reason=дайджест — у владельца через ведущую, до сдачи)
+**asserts_reviewed_by:** human:owner at=2026-12-04T14:21:29Z
 <!-- Дайджест против merge-base `26ecf28` на `88aa1ef`: 132 новых и изменённых утверждения, без
      примера спеки — 18 (раздел «Дайджест утверждений»). -->
 **CI run:** ветка `ch1-06c3-verify` — 4 прогона до коммита сверки, по вершинам — раздел «CI по
