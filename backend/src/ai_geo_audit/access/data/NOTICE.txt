@@ -1,0 +1,66 @@
+Список частых и утёкших паролей — common-passwords.txt.gz
+
+Файл — строки UTF-8 через перевод строки, в gzip; шапка — строки с #, остальные — строки данных.
+Собран без сети командой python -m ai_geo_audit.access.password_list_build из двух файлов
+сборника SecLists на коммите 081acf4308a0822a92d90fbb044f8393985f00ee, по очереди:
+- Passwords/Common-Credentials/100k-most-used-passwords-NCSC.txt — 835538 байт, 99840 строк,
+  sha256 c2e5696882c603b76bb67a47ee970897e5a76fc4c3f5547abe3d0ca340c576e0;
+  прочитан целиком, годных строк 327;
+- Passwords/Common-Credentials/xato-net-10-million-passwords.txt — 48312893 байта, 5189454
+  строки, sha256 c95989fecfae9c91aa9f5c730344d5cabd6335bb094c9c60aba16bf1742a72fe;
+  прочитано 971959: пачка в 10 000 годных строк кончилась на этой строке; 3000-я строка данных
+  списка — с его строки 781947.
+Данные первого файла — из Pwned Passwords службы Have I Been Pwned; второй файл — открытый набор
+паролей 2015 года, от частых к редким.
+
+Правила отбора строки: NFC, нижний регистр, без пробелов по краям; годна строка от 15 до 256
+знаков — длина по строке данных, после нижнего регистра; не адрес (://, начало www. или кусок
+имя@домен.зона); без # в начале — так начинается шапка; из повторов — первая встреча. Годные
+строки шли к двум сканерам пачками по 10 000; строки, которые назвал хоть один сканер, убраны.
+
+Сканеры сборки:
+- сканер секретов — detect-secrets 1.5.0 в режиме хука:
+  detect-secrets-hook --baseline <копия .secrets.baseline> <пачка>;
+  колесо detect_secrets-1.5.0-py3-none-any.whl — sha256
+  e24e7b9b5a35048c313e983f76c4bd09dad89f045ff059e354f9943bf45aa060;
+  снимок .secrets.baseline на сборке — sha256
+  bd623b8b0f63aeb44615427ed4c7bee1cb4bd1606ff343443ddebf02713954a2;
+  назвал строк: 0;
+- сканер слов и поясов правила LOGIC-10 — scan_a23_lines.py, инструмент сессии вне репозитория:
+  python -I -B scan_a23_lines.py <пачка>;
+  файл scan_a23_lines.py — sha256
+  fa16b3ed9223d734fd4712a7c8169861c50bfcb4f6ff20df76b3b0ec49506007;
+  назвал строк: 3.
+
+Сборка 2026-12-04 (аргумент --date), Python 3.12.13, zlib 1.2.12: gzip уровня 9 без имени файла
+и с нулевым временем. Другая версия zlib может дать другие байты при тех же строках — сверять тогда
+распакованные строки. Пересборка — README, раздел «Список частых и утёкших паролей».
+
+Итог: 3000 строк данных; сканеры убрали 3.
+SHA-256 файла common-passwords.txt.gz:
+42a9129c9bc386a8984041fdbffaa54513a7a380227cfb460560bc0b1fd96b22  pragma: allowlist secret
+
+Лицензия сборника SecLists — MIT. Ниже — дословно его файл LICENSE того же коммита
+(sha256 3dbdc93d5f8829de0941744841730a09c106d0732e5ae0e98ca1d77be7ded66c):
+
+MIT License
+
+Copyright (c) 2018 Daniel Miessler
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
