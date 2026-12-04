@@ -47,7 +47,9 @@ def test_a185_memo_owner_names_roots_and_floors_are_the_script_ones() -> None:
 
 
 def test_memo_names_what_up_does_and_its_end_line() -> None:
-    """6в-2а, срез 3: памятка говорит, что делает `up` этой версии, и строку его конца дословно."""
+    """6в-2а, срез 3; 6в-3: памятка говорит, что делает `up` этой версии, и строки его конца
+    дословно — зелёную и красную сверку."""
     text = " ".join(MEMO.read_text(encoding="utf-8").split())
-    assert "стек поднят; сверки в этой версии нет — 6в-3" in text
+    assert "стек поднят, сверка — ок" in text and "стек поднят, сверка красная: " in text
+    assert "сверки в этой версии нет" not in text
     assert "стек не поднимает" not in text

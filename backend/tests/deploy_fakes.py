@@ -296,7 +296,8 @@ class FakeRunner:
         #: Сети, к которым подключено чужое: `docker network rm` их не снимает.
         self.attached: set[str] = set()
         self.stdins: list[bytes | int | None] = []
-        #: Что меняется на машине при `up -d --wait` всего стека (срез 3) — снимок api после отказа.
+        #: Что меняется на машине при `up -d --wait` всего стека: у `make_ctx` — `stack_up` (6в-3),
+        #: тест ставит своё — снимок api после отказа (6в-2б, срез 3).
         self.on_up: Any = None
         self.timeouts: list[float] = []
         #: `docker pull` по ссылке — (код, stderr) или отказ исполнителя; ссылки нет — удачен.
@@ -572,6 +573,8 @@ def make_ctx(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     runner = FakeRunner(rec.server_machine() + rec.ours())
     ctx = tool.Context(paths, runner, FakeProbe(), io.StringIO(), os.getuid())
     ctx.space = FakeSpace()
+    ctx.journal = lambda: True  # сокет journald есть (проба Д 6в-3)
+    runner.on_up = lambda: stack_up(ctx)
     return ctx
 
 
@@ -668,12 +671,32 @@ def ours_line(name: str, values: dict[str, str], *, exit_code: int = 0, **env: s
 
 def verify_machine(ctx: Any, read: dict[str, str] | None = None, **over: str) -> dict[str, str]:
     """Машина сразу после удачного `up`: файл сервера с образами прогона и образец клона, сосед
-    разведки, наш стек здоров, migrate вышел с кодом 0, web — на петле и `WEB_PORT`, голова
-    ревизий одна. `read` — значения, что compose прочёл из файла иначе, чем они записаны (проба Г
-    2026-12-04T08:40Z: `$`, кавычки, края, ` #`); их получают конфиг и контейнеры."""
+    разведки, наш стек поднят (`raised`)."""
     values = server_values(**(VERIFY_IMAGES | {"DB_PASSWORD": SUPERUSER} | over))
     write_env(ctx, values)
     shutil.copy(ROOT / ".env.example", ctx.paths.sample)
+    ctx.runner.become(rec.server_machine())
+    raised(ctx, values, read)
+    return values
+
+
+def stack_up(ctx: Any) -> None:
+    """`up -d --wait` всего стека удался (крючок `make_ctx`, 6в-3): стек поднят по файлу сервера,
+    что записал `up`, образец клона — в дереве, и сверка в конце `up` зелёная; отказ подъёма в
+    ответе — машина прежняя."""
+    answer = ctx.runner.answers.get("compose up")
+    if not isinstance(answer, tuple) or answer[0] != 0:
+        return
+    if not ctx.paths.sample.exists():
+        shutil.copy(ROOT / ".env.example", ctx.paths.sample)
+    raised(ctx, tool.read_env(ctx.files, ctx.paths.env_file).values)
+
+
+def raised(ctx: Any, values: dict[str, str], read: dict[str, str] | None = None) -> None:
+    """Наш стек поднят по значениям файла сервера: соседи — как были, наши здоровы, migrate вышел
+    с кодом 0, web — на петле и `WEB_PORT`, голова ревизий одна. `read` — значения, что compose
+    прочёл из файла иначе, чем они записаны (проба Г 2026-12-04T08:40Z: `$`, кавычки, края, ` #`);
+    их получают конфиг и контейнеры."""
     seen = values | (read or {})
     port, ours = values["WEB_PORT"], []
     loop = {WEB_TARGET: [{"HostIp": "127.0.0.1", "HostPort": port}]}
@@ -688,11 +711,12 @@ def verify_machine(ctx: Any, read: dict[str, str] | None = None, **over: str) ->
         ours.append(line)
         ctx.runner.images[ref] = (0, "sha256:" + rec.cid(ref) + "\n")
         ctx.runner.envs[rec.cid(name)] = ours_line(name, seen)
-    ctx.runner.become(rec.server_machine() + ours)
+    others = [line for key, line in ctx.runner.lines.items() if key not in ctx.runner.ours]
+    ctx.runner.become(others + ours)
     ctx.runner.answers |= {
         "compose values": (0, values_config(seen)),
         "compose prod": (0, raw_config()),
         "heads": (0, rec.HEADS),
+        "revision": (0, rec.REVISION),  # после разового migrate база — на голове образа
         "ss": (0, rec.listening() + rec.web_listening(port)),
     }
-    return values

@@ -18,7 +18,18 @@ import pytest
 from deploy_fakes import server_values, tool
 from test_deploy_raise import FIRST, copies, listed, stack_ctx
 from test_deploy_stack import LIST_ROLES, LOOK
-from test_deploy_up import BACKEND, GOOD, NO_PREVIOUS, PINNED, TAGGED, UNTOUCHED, WEB, rows, up
+from test_deploy_up import (
+    BACKEND,
+    END,
+    GOOD,
+    NO_PREVIOUS,
+    PINNED,
+    TAGGED,
+    UNTOUCHED,
+    WEB,
+    rows,
+    up,
+)
 
 #: Прежний выкат в истории — SHA и образы по дайджесту, вида строк «пишет выкат».
 OLD = "e5f6" * 10
@@ -56,6 +67,7 @@ def deployed(sha: str = OLD, copy: str | None = None) -> dict[str, Any]:
         "backend": OLD_IMAGES["backend"],
         "web": OLD_IMAGES["web"],
         "copy": copy,
+        "revision": "0003",
     }
 
 
@@ -126,9 +138,10 @@ def test_a420_deploy_line_written_last_in_the_canonical_form(ctx: Any) -> None:
         "backend": PINNED["backend"],
         "web": PINNED["web"],
         "copy": names[0],
+        "revision": "0003",
     }
     assert stat.S_IMODE(history(ctx).stat().st_mode) == 0o600
-    assert rows(log)[-2:] == ["стек поднят; сверки в этой версии нет — 6в-3", "итог: ок"]
+    assert rows(log)[-2:] == [END, "итог: ок"]
 
 
 def test_a420_first_deploy_makes_the_backups_root_700_and_copy_null(ctx: Any) -> None:
@@ -170,7 +183,7 @@ def test_a420_deploy_line_not_written_is_code_1_with_the_line_to_add(
     code, log = up(ctx, *GOOD)
     assert code == 1
     found = rows(log)
-    end = found.index("стек поднят; сверки в этой версии нет — 6в-3")
+    end = found.index(END)
     last = found[-1]
     prefix = (
         f"итог: отказ — история не записана — {kind}; дописать руками в конец "
@@ -379,6 +392,12 @@ BROKEN = [
     unfit({**deployed(), "sha": OLD + "0"}, "sha-tail"),
     unfit({**deployed(), "time": "2026-12-01T10:00:00Zx"}, "time-tail"),
     unfit({**deployed(), "copy": COPY + "x"}, "copy-tail"),
+    # A541: ревизия — у строки «выкат» и только вида `NNNN`; у «отказ» её нет.
+    unfit({k: v for k, v in deployed().items() if k != "revision"}, "no-revision"),
+    unfit({**deployed(), "revision": "3"}, "revision-short"),
+    unfit({**deployed(), "revision": "00030"}, "revision-tail"),
+    unfit({**deployed(), "revision": 3}, "revision-type"),
+    unfit({**refused(), "revision": "0003"}, "refusal-revision"),
     pytest.param(
         canon(deployed()).encode() + json.dumps(deployed()).encode() + b"\n",
         "не каноническая запись, строка 2",

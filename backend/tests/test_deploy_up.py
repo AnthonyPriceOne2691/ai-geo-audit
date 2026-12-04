@@ -45,7 +45,7 @@ TAGGED = {role: f"{PATH}-{role}:{rec.SHA}" for role in ("backend", "web")}
 PINNED = {"backend": f"{PATH}-backend@{BACKEND}", "web": f"{PATH}-web@{WEB}"}
 #: Скачивание — изменение машины, что отказ `up` допускает: образы остаются, в стек не идут.
 PULLS = (("docker", "pull"),)
-END = "стек поднят; сверки в этой версии нет — 6в-3"
+END = "стек поднят, сверка — ок"
 #: Снятие разового контейнера по имени не прошло (решение ведущей 2026-12-01): само отказало или
 #: вернуло не 0; у `-f` имени, которого нет, — код 0 без вывода (проба 2026-12-01T11:08:47Z).
 RM_FAILED = [
@@ -275,8 +275,8 @@ def test_origin_not_github_https_refused(ctx: Any, url: str, reason: str) -> Non
 def test_up_checks_entry_and_touches_nothing(ctx: Any) -> None:
     """Вход годен: первыми — три читающие команды `git` в каталоге копии, дальше машину только
     читает, кроме скачивания образов, разовых контейнеров (`--rm`) и снятия сетей, что завёл
-    разовый старт; конец — «стек поднят; сверки в этой версии нет — 6в-3», код 0; в файле
-    сервера — только строки образов по дайджесту (6в-2а, срез 2), прочие строки как до."""
+    разовый старт; конец — «стек поднят, сверка — ок», код 0 (6в-3); в файле сервера — только
+    строки образов по дайджесту (6в-2а, срез 2), прочие строки как до."""
     before = ctx.paths.env_file.read_bytes()
     code, log = up(ctx, *GOOD)
     assert code == 0
@@ -503,6 +503,7 @@ def test_prod_rules_run_in_the_pulled_image_without_network(ctx: Any) -> None:
     """A187, строка 5: правила `--prod` — внутри скачанного образа backend по дайджесту флага,
     только с машины, без сети, из чужого каталога (модуль — из установленного пакета), со своим
     пределом; на stdin — конфиг своих файлов без файла сервера (как шаг A89 оракула)."""
+    config = ctx.runner.answers["compose prod"][1].encode()  # до подъёма: машина после — своя
     code, log = up(ctx, *GOOD)
     assert code == 0
     found = [
@@ -510,7 +511,7 @@ def test_prod_rules_run_in_the_pulled_image_without_network(ctx: Any) -> None:
         for (argv, _env), data, limit in zip(
             ctx.runner.calls, ctx.runner.stdins, ctx.runner.timeouts, strict=True
         )
-        if argv[:2] == ("docker", "run")
+        if argv[:2] == ("docker", "run") and RULES_NAME in argv  # `alembic heads` сверки — свой
     ]
     flags = (
         "--rm",
@@ -526,7 +527,6 @@ def test_prod_rules_run_in_the_pulled_image_without_network(ctx: Any) -> None:
     )
     module = ("-m", "ai_geo_audit.ops.stack_rules", "--prod")
     argv = ("docker", "run", *flags, "--entrypoint", "python", PINNED["backend"], *module)
-    config = ctx.runner.answers["compose prod"][1].encode()
     assert found == [(argv, config, tool.START_TIMEOUT)]
     assert "правила --prod в образе: сервисов 5, правил 31, нарушений 0" in rows(log)
 
@@ -829,9 +829,10 @@ def test_neighbor_snapshot_around_the_whole_up(ctx: Any) -> None:
     assert code == 0
     found = rows(log)
     first = next(i for i, row in enumerate(found) if row.startswith("образы backend и web"))
-    assert ctx.probe.urls.count(URLS.split(",")[0]) == 4  # два снимка `check` и два — `up`
+    assert ctx.probe.urls.count(URLS.split(",")[0]) == 6  # по два — `check`, `up` и сверка
     line = "общих 35, перезапусков 0, коды прежние; пропало 0, новых 0"
-    assert found[-3:-1] == [f"снимок соседа за up: {line}", END]
+    assert found.index(f"снимок соседа за up: {line}") < found.index(END)
+    assert found[-2:] == [END, "итог: ок"]
     assert first > 0
     calls = [argv for argv, _env in ctx.runner.calls]
     shots = [i for i, argv in enumerate(calls) if argv[:2] == ("docker", "ps")]
@@ -839,9 +840,8 @@ def test_neighbor_snapshot_around_the_whole_up(ctx: Any) -> None:
     tidy = [i for i, argv in enumerate(calls) if argv[:3] == ("docker", "network", "rm")]
     stack = ("up", "-d", "--no-build", "--wait", "--wait-timeout", "300")
     raised = max((i for i, argv in enumerate(calls) if argv[-6:] == stack), default=len(calls))
-    assert shots[-2] < pulls[0] and shots[-1] > max(
-        tidy[-1], raised
-    )  # до изменений и после подъёма
+    after = min(i for i in shots if i > max(tidy[-1], raised))  # снимок `up`, дальше — сверка
+    assert [i for i in shots if i < after][-1] < pulls[0]  # прежний снимок — до изменений
 
 
 def test_neighbor_changed_during_up_is_a_refusal(ctx: Any, monkeypatch: pytest.MonkeyPatch) -> None:

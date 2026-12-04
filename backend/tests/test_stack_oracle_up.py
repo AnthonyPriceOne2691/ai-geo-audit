@@ -102,7 +102,8 @@ def real_ups(tmp_path: Path) -> tuple[list[tuple[int, str]], list[str]]:
         patch.setattr(helper, "BACKUPS", ctx.paths.backups, raising=False)
         read = getattr(helper, "read", None)  # до кода помощника — пусто: красное — в `live`
         for at in range(3):
-            ctx.runner.become(rec.server_machine() + (rec.ours() if at else []))
+            if not at:  # второй и третий — на стеке первого, что поднял крючок `stack_up`
+                ctx.runner.become(rec.server_machine())
             volume = rec.volume_line("ai-geo-audit_db-data", "ai-geo-audit")
             ctx.runner.volumes = [volume] if at else []
             if at == 2:

@@ -215,9 +215,9 @@ def test_a422_rehearsal_line_outside_rehearsal_is_a_refusal_first(ctx: Any) -> N
 def test_a420_label_outside_rehearsal_is_not_written(
     ctx: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A420, пятое место расхождения 10: строку, что сам не прочтёт, `up` не пишет — метка вне
-    репетиции мимо сверки реестра: «история не записана — поля не того вида», без строки для
-    ручной дописи (она бы не прочлась), код 1."""
+    """A420, пятое место расхождения 10: строку «выкат», что сам не прочтёт, `up` не пишет — метку
+    вне репетиции мимо сверки реестра ловит сверка образов в конце `up` (6в-3, A544): «стек
+    поднят, сверка красная: образы», код 1, в истории — только «отказ», без строк образов."""
 
     def by_label(_ctx: Any, _role: str, path: str, sha: str, _digest: str) -> str:
         return f"{path}:{sha}"
@@ -226,7 +226,7 @@ def test_a420_label_outside_rehearsal_is_not_written(
     code, log = up(ctx, *GOOD)
     assert code == 1
     found = rows(log)
-    assert END in found
-    assert found[-1] == "итог: отказ — история не записана — поля не того вида"
+    assert END not in found
+    assert found[-1] == "итог: отказ — стек поднят, сверка красная: образы"
     assert "дописать руками" not in log
-    assert not history(ctx).exists()
+    assert [row["outcome"] for row in lines(ctx)] == ["отказ"]
