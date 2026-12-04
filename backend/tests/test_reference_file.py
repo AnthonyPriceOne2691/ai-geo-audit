@@ -43,7 +43,7 @@ IMPORTANCE = "важность — critical, important или low"
 COVERAGE = "охват — full, partial или no_data"
 INFINITE = "в файле NaN или Infinity — числа только конечные"
 DATE = "дата снимка — вида 2026-11-18"
-FORMAT = "формат не поддерживается — нужен 1"
+FORMAT = "формат не поддерживается — нужен 2"
 UNREADABLE = "манифест не читается или не того вида: format, rows, sha256, source_date"
 REPEATED = "повторяется поле: format"
 SCOPES = "site, pages или sample"
@@ -118,7 +118,7 @@ FILE_CASES: list[tuple[str, bytes, str]] = [
     ("extra-not-latin", dump(document() | {"поле": 1}), NOT_LATIN_KEY),
     ("no-rows", dump({"format": 1, "source_date": "2026-11-18"}), "нет поля rows"),
     ("no-format-no-date", dump({"rows": SAMPLE}), "нет поля format" + NL + "нет поля source_date"),
-    ("format-2", dump(document(format=2)), "формат 2 не поддерживается — нужен 1"),
+    ("format-1", dump(document(format=1)), "формат 1 не поддерживается — нужен 2"),
     ("format-true", dump(document(format=True)), FORMAT),
     ("format-text", dump(document(format=MARK)), FORMAT),
     ("rows-empty", dump(document([])), "в файле нет строк"),
@@ -138,14 +138,14 @@ def test_a305_a_spoilt_file_is_refused_with_its_reasons(
     check: Run, data: bytes, reasons: str
 ) -> None:
     """A305: порча файла, каждая отдельно — не UTF-8, BOM, не JSON с местом, `NaN`, лишнее поле, нет
-    `rows`, формат 2, пустые `rows` — и соседи (L53): код 1, причины целиком, вывод пуст."""
+    `rows`, формат 1, пустые `rows` — и соседи (L53): код 1, причины целиком, вывод пуст."""
     assert check(data) == (1, "", reasons + NL)
 
 
 NOT_LATIN_ROW = dump(document([*SAMPLE[:1], SAMPLE[1] | {"поле": 1}, *SAMPLE[2:]]))
 NUL = R2 + "норма — в тексте нулевой знак: база такой текст не примет"
 METHODS = R2 + "способ — rules, rules_model, model, platforms или external"
-AT_SITE = R1 + "доля — только у проверок по страницам и выборке"
+AT_SITE = R1 + "у проверки по сайту доли нет"
 NO_UNIT = {"name": "max_seconds", "value": Decimal("3.25")}
 ALMOST_LATIN = dump(document([*SAMPLE[:1], SAMPLE[1] | {"aполе": 1}, *SAMPLE[2:]]))
 BLOCK_92 = '"block": "блок 92"'
@@ -514,10 +514,10 @@ def test_a308_a_manifest_that_is_not_json_or_is_missing_is_refused(
 
 
 def test_a303_the_manifest_of_the_package_has_its_form_and_is_not_the_fixture() -> None:
-    """A303: манифест пакета — формат 1, строк 58, хеш и дата — по форме или пустые вместе (ветвь
+    """A303: манифест пакета — формат 2, строк 58, хеш и дата — по форме или пустые вместе (ветвь
     печатается, как A15); sha256 Ф — не хеш манифеста, коды Ф и Ф2 — 90–99: фикстура не та."""
     found = manifest.MANIFEST
-    assert (found.format, found.rows) == (1, 58)
+    assert (found.format, found.rows) == (2, 58)
     if found.sha256:
         print("ветвь: манифест файла ведущей")
         assert re.fullmatch("[0-9a-f]{64}", found.sha256)
