@@ -1,5 +1,6 @@
-"""`check` против базы (A304, A310, A312): «было — станет» против активной редакции, правки, которые
-запись отменит, пропавшие строки, знак записи; вход в бою — проверка старта, подпроцессом (L123).
+"""`check` против базы (A304, A310, A312, A404, A405): «было — станет» против активной редакции,
+правки, которые запись отменит, пропавшие строки, знак записи; вход в бою — проверка старта,
+подпроцессом (L123).
 Редакции ставит помощник сырых вставок; после теста таблицы справочника пусты."""
 
 from __future__ import annotations
@@ -14,7 +15,17 @@ from typing import Any
 import dbtools
 import pytest
 from pydantic import ValidationError
-from reference_sample import SAMPLE, SAMPLE2, document, dump, empty, files, manifest_of, revisions
+from reference_sample import (
+    SAMPLE,
+    SAMPLE2,
+    SAMPLE_V2,
+    document,
+    dump,
+    empty,
+    files,
+    manifest_of,
+    revisions,
+)
 from test_alerts_commands import process_env, run
 from test_reference_file import MP, Cap, quiet
 
@@ -25,6 +36,8 @@ from ai_geo_audit.refusal import invalid_settings
 
 NL = chr(10)
 F, F2 = dump(document()), dump(document(SAMPLE2))
+#: Ф2 Ч2.1в — образец формата 2 с приоритетными страницами (A404–A413).
+FV2 = dump(document(SAMPLE_V2))
 GOOD = "файл годен: строк {}, снимок 2026-11-18; с манифестом совпадает"
 GONE = (
     "строки 95 нет в файле: строки справочника не удаляются — верните её в файл; снять проверку с"
@@ -198,6 +211,28 @@ def test_a312_a_row_missing_from_the_file_is_refused_without_a_sign(seed: Seed, 
     before = seed({"rows": SAMPLE2, "number": 1})
     assert check(F) == (1, "", f"{GONE} аудитов — убрать её из наборов" + NL)
     assert seed() == before
+
+
+def test_a404_a_file_with_priority_pages_is_good(seed: Seed, check: Run) -> None:
+    """A404: редакций нет, `check` Ф2 Ч2.1в (формат 2, у `93` и `94` приоритетные страницы с
+    долей 30) с его манифестом — код 0, «файл годен …; с манифестом совпадает», все строки новые,
+    знак Т(0); база не тронута."""
+    assert seed() == []
+    assert check(FV2) == (0, NL.join([GOOD.format(6), "новых строк 6", *tail(FV2, 0)]), "")
+    assert seed() == []
+
+
+def test_a405_a_move_to_priority_pages_is_named_in_words(seed: Seed, check: Run) -> None:
+    """A405: активна редакция из Ф2 Ч2.1в, где у `93` и `94` область — выборка (доля та же, 30);
+    `check` Ф2 — у каждой из двух смена области словами «выборка → приоритетные страницы», других
+    перемен нет, знак Т(1); база не тронута."""
+    as_sample = [
+        item | {"scope": "sample"} if item["scope"] == "priority" else item for item in SAMPLE_V2
+    ]
+    before = seed({"rows": as_sample, "number": 1})
+    moved = [f"{code} · область: выборка → приоритетные страницы" for code in ("93", "94")]
+    assert check(FV2) == (0, NL.join([GOOD.format(6), *moved, *tail(FV2, 1)]), "")
+    assert seed() == before == [(1, "active")]
 
 
 async def test_a310_an_empty_reference_is_refused_not_guessed(session: Any) -> None:

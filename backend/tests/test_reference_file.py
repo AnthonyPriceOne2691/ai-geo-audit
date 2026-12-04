@@ -1,7 +1,7 @@
-"""Файл справочника, манифест и `check` до базы (A303, A305–A308): все причины за прогон своими
-словами, без значений и текстов файла (A307). Журналы и крючки — заглушкой, их держит подпроцесс
-A310; порядок шагов входа — тест ниже (L55). Знаки вне ASCII — через `chr` и `bytes` (L128);
-ожидание — целая строка «строка, код: причина» (L124)."""
+"""Файл справочника, манифест и `check` до базы (A303, A305–A308, A406): все причины за прогон
+своими словами, без значений и текстов файла (A307). Журналы и крючки — заглушкой, их держит
+подпроцесс A310; порядок шагов входа — тест ниже (L55). Знаки вне ASCII — через `chr` и `bytes`
+(L128); ожидание — целая строка «строка, код: причина» (L124)."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from typing import Any
 import dbtools
 import pytest
 from pydantic import ValidationError
-from reference_sample import SAMPLE, SAMPLE2, document, dump, files, manifest_of, row
+from reference_sample import SAMPLE, SAMPLE2, SAMPLE_V2, document, dump, files, manifest_of, row
 
 from ai_geo_audit import config
 from ai_geo_audit.reference import __main__ as command
@@ -46,7 +46,7 @@ DATE = "дата снимка — вида 2026-11-18"
 FORMAT = "формат не поддерживается — нужен 2"
 UNREADABLE = "манифест не читается или не того вида: format, rows, sha256, source_date"
 REPEATED = "повторяется поле: format"
-SCOPES = "site, pages или sample"
+SCOPES = "site, pages, sample или priority"
 P95 = R2 + "p95_ms вне пределов единицы s: 0.1–60"
 
 
@@ -178,7 +178,7 @@ ROW_CASES: list[tuple[str, bytes, str]] = [
     ("importance-urgent", r2(importance="urgent"), R2 + IMPORTANCE),
     ("method-magic", r2(method="magic"), METHODS),
     ("coverage-maybe", r2(coverage="maybe"), R2 + COVERAGE),
-    ("scope-everywhere", r2(scope="everywhere"), R2 + "область — site, pages или sample"),
+    ("scope-everywhere", r2(scope="everywhere"), R2 + "область — " + SCOPES),
     ("share-at-site", with_row(1, share_percent=Decimal(10)), AT_SITE),
     ("sample-without-share", with_row(3, share_percent=None), R3 + "у выборки нужна доля"),
     ("pages-without-share", r2(share_percent=None), R2 + "у проверки по всем страницам нужна доля"),
@@ -250,6 +250,42 @@ def test_a305_three_spoilt_rows_give_three_reasons_in_order(check: Run) -> None:
     rows[2] |= {"coverage": "maybe"}
     reasons = [R1 + IMPORTANCE, R2 + "норма пустая", R3 + COVERAGE, ""]
     assert check(dump(document(rows))) == (1, "", NL.join(reasons))
+
+
+def v2_row(n: int, **fields: Any) -> bytes:
+    """Ф2 Ч2.1в, где у строки `n` (с 1) поля `fields`; строки 4 и 5 — приоритетные страницы."""
+    rows = [dict(item) for item in SAMPLE_V2]
+    rows[n - 1] |= fields
+    return dump(document(rows))
+
+
+R4 = "строка 4, код 93: "
+LIMIT = "доля — больше 0 и не больше 100"
+#: Порча Ф2 Ч2.1в: имя, байты, поток ошибок без последнего перевода строки.
+V2_CASES: list[tuple[str, bytes, str]] = [
+    ("format-1", dump(document(SAMPLE_V2, format=1)), "формат 1 не поддерживается — нужен 2"),
+    ("format-3", dump(document(SAMPLE_V2, format=3)), "формат 3 не поддерживается — нужен 2"),
+    ("scope-everywhere", v2_row(4, scope="everywhere"), R4 + "область — " + SCOPES),
+    (
+        "priority-without-share",
+        v2_row(4, share_percent=None),
+        R4 + "у проверки по приоритетным страницам нужна доля",
+    ),
+    ("priority-share-0", v2_row(4, share_percent=Decimal(0)), R4 + LIMIT),
+    ("priority-share-100.5", v2_row(4, share_percent=Decimal("100.5")), R4 + LIMIT),
+    ("sample-share-0", v2_row(3, share_percent=Decimal(0)), R3 + LIMIT),
+]
+
+
+@pytest.mark.parametrize(("data", "reasons"), [pytest.param(d, r, id=i) for i, d, r in V2_CASES])
+def test_a406_a_spoilt_file_with_priority_pages_is_refused_with_its_reasons(
+    check: Run, data: bytes, reasons: str
+) -> None:
+    """A406: порча Ф2 Ч2.1в, каждая отдельно — формат 1 и 3, область `everywhere`, приоритетные
+    страницы без доли, с долей 0 и 100.5; сосед — выборка с долей 0: предел доли у приоритетных
+    страниц — той же причиной, что у выборки. Код 1, причины целиком, вывод пуст; значений и
+    текстов файла нет."""
+    assert check(data) == (1, "", reasons + NL)
 
 
 GOOD_CASES = {
