@@ -297,6 +297,14 @@ def repo_digests(*refs: str) -> str:
 #: Образа на машине нет — `docker image inspect`: код 1 (проба 2026-11-30, docker 29.9.3).
 NO_IMAGE = "Error response from daemon: No such image: {}\n"
 
+#: `docker container inspect --format …` без Id — код 1, вывод пуст (местная проба
+#: 2026-12-04T11:31:11Z, docker 29.9.3).
+INSPECT_NO_ID = (
+    "docker: 'docker container inspect' requires at least 1 argument\n\n"
+    "Usage:  docker container inspect [OPTIONS] CONTAINER [CONTAINER...]\n\n"
+    "See 'docker container inspect --help' for more information\n"
+)
+
 
 #: Разовый старт (6в-1, срез 2): `compose run --rm -T --no-deps … python -m
 #: ai_geo_audit.ops.config_check <процесс>`. Годный — одна строка stdout (форма `ops.config_check`;

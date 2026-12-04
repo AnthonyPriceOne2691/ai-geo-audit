@@ -138,6 +138,14 @@ def test_a186_container_gone_between_listing_and_inspect_is_gone_not_failure(ctx
     assert "mkq22" not in str(refused.value) and "mkq23" not in str(refused.value)
 
 
+def test_a186_machine_without_containers_is_an_empty_snapshot(ctx) -> None:
+    """A186: на машине ни одного контейнера — снимок пуст; `docker container inspect` без Id не
+    зовётся: docker отказал бы кодом 1 (`rec.INSPECT_NO_ID`)."""
+    ctx.runner.become([])
+    assert tool.neighbor_snapshot(ctx, "") == tool.Snapshot({}, ())
+    assert [argv for argv, _env in ctx.runner.calls if argv[:3] == INSPECT_CMD] == []
+
+
 @pytest.fixture
 def local_server() -> Iterator[str]:
     """HTTP на петле: `/moved` — 302, остальное — 503."""

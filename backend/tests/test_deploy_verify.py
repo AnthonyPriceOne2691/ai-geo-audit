@@ -316,6 +316,24 @@ def test_a190_missing_api_named_in_health_and_mode(ctx: Any) -> None:
     assert found[-2:] == red_end("здоровье", "режим")
 
 
+def test_a190_none_of_ours_is_red_by_name_without_an_empty_inspect(ctx: Any) -> None:
+    """A190, сверки 1, 2 и 5: нашего стека нет — ни одного нашего контейнера: красные строки
+    здоровья, migrate и режима с именами, а не отказ разбора; окружение наших не спрашивается —
+    `docker container inspect` без Id docker отказал бы кодом 1 (`rec.INSPECT_NO_ID`)."""
+    for service in SERVICES:
+        without(ctx, f"ai-geo-audit-{service}-1")
+    code, log = verify(ctx)
+    found = rows(log)
+    assert code == 1
+    missing = "; ".join(f"{service} — нет контейнера" for service in ("api", "db", "redis", "web"))
+    assert f"здоровье: отказ — {missing}" in found
+    assert "migrate: отказ — контейнера migrate нет" in found
+    assert found[-2:] == red_end("здоровье", "migrate", "режим")
+    inspect = ("docker", "container", "inspect", "--format")
+    asked = [argv for argv, _env in ctx.runner.calls if argv[:4] == inspect and ".Env" in argv[4]]
+    assert asked == []
+
+
 def test_a190_health_set_from_the_config_not_a_list_in_code(ctx: Any) -> None:
     """A190, сверка 1: сервисы с проверкой здоровья — из итогового конфига; `disable` — не в
     счёте."""
@@ -535,8 +553,13 @@ def test_a183_values_not_in_output_journal_or_snapshot(
             "web — не на WEB_PORT; WEB_PORT никто не слушает",
         ),
         ({}, "", "у web порт не опубликован; WEB_PORT никто не слушает"),
+        (
+            {"8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": "18100"}]},
+            rec.web_listening("18100") + rec.web_listening("18100", "[::]"),
+            "WEB_PORT слушает [::]",
+        ),
     ],
-    ids=["all-hosts", "other-port", "not-published"],
+    ids=["all-hosts", "other-port", "not-published", "ipv6-all-hosts"],
 )
 def test_a193_web_only_on_the_loop_and_web_port(
     ctx: Any, ports: dict[str, Any], listening: str, reasons: str
@@ -735,6 +758,18 @@ def as_dir(ctx: Any) -> None:
     neighbor(ctx).mkdir()
 
 
+def unreadable(ctx: Any) -> None:
+    """Чтение файла снимка падает иной ошибкой ОС, чем «нет файла» и «не обычный файл»."""
+    read = ctx.files.read
+
+    def failing(path: Path) -> Any:
+        if path == neighbor(ctx):
+            raise PermissionError(13, "Permission denied")
+        return read(path)
+
+    ctx.files.read = failing
+
+
 GOOD_SNAPSHOT = neighbor_text(rec.server_machine())
 
 
@@ -760,8 +795,10 @@ GOOD_SNAPSHOT = neighbor_text(rec.server_machine())
             "поля не того вида",
         ),
         (as_dir, "neighbor.json — не обычный файл"),
+        (lambda c: seed(c, canon({"codes": ["401"], "seen": {}}).encode()), "поля не того вида"),
+        (unreadable, "PermissionError"),
     ],
-    ids=["mode", "owner", "utf8", "json", "indent", "fields", "key", "dir"],
+    ids=["mode", "owner", "utf8", "json", "indent", "fields", "key", "dir", "codes", "oserror"],
 )
 def test_a545_snapshot_not_read_strictly_is_red(
     ctx: Any, spoil: Callable[[Any], None], why: str

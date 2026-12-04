@@ -347,6 +347,8 @@ class FakeRunner:
             listed = [key for key in self.lines if "--all" in flags or key in running]
             out = "".join(f"{key}\n" for key in listed) if self.ps_out is None else self.ps_out
             return tool.Result(self.ps_code, out, self.ps_err)
+        if argv[:4] == ("docker", "container", "inspect", "--format") and len(argv) == 5:
+            return tool.Result(1, "", rec.INSPECT_NO_ID)  # без Id — отказ, как у docker
         if argv[:4] == ("docker", "container", "inspect", "--format") and (
             ".Config.Env" in argv[4]
         ):

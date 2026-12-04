@@ -1,12 +1,15 @@
 """Выкат `deploy.py up` со сверкой в конце (Ч1.6в-3, срез 2): A540 — красная сверка — отказ после
 изменений, стек не снимается, снимок выката новый; A541 — в строке «выкат» ревизия, что прочла
-сверка; A543 (а) — строка `check` «журнал» и отказ `up` тем же до изменений; замок `up` со сверкой
-берётся один раз; `up --rehearsal` передаёт флаг своей сверке; A194, вторая строка — порядок смены
-пароля роли сервиса. Машина — подставной исполнитель (`deploy_fakes`); без Docker и без сети."""
+сверка; A543 (а) — строка `check` «журнал», её чтец сокета и отказ `up` тем же до изменений; замок
+`up` со сверкой берётся один раз; `up --rehearsal` передаёт флаг своей сверке; A194, вторая строка
+— порядок смены пароля роли сервиса. Машина — подставной исполнитель (`deploy_fakes`); без Docker
+и без сети, сокет чтеца — свой, `AF_UNIX`."""
 
 from __future__ import annotations
 
+import dataclasses
 import io
+import socket
 from pathlib import Path
 from typing import Any
 
@@ -121,6 +124,25 @@ def test_a543_up_without_the_journald_socket_refuses_before_changes(ctx: Any) ->
     машину только читал, файл сервера как до."""
     ctx.journal = lambda: False
     assert refusal(ctx, *GOOD, machine=True) == JOURNAL_REFUSED
+
+
+def test_a543_journal_socket_sees_only_a_socket(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A543 (а): чтец по умолчанию — только вид пути: сокет — есть; обычный файл, каталог и нет
+    пути — нет; путь — `/run/systemd/journal/socket`, умолчание поля `Context` — он. Подставная
+    машина его подменяет (`make_ctx`), здесь — он сам (L278). Путь сокета — относительный и
+    короткий: строка пути `AF_UNIX` у macOS — до 104 байт."""
+    monkeypatch.chdir(tmp_path)
+    Path("file").write_bytes(b"")
+    Path("dir").mkdir()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as journal:
+        journal.bind("journal")
+        seen = [tool.journal_socket(Path(name)) for name in ("journal", "file", "dir", "none")]
+    assert seen == [True, False, False, False]
+    assert tool.journal_socket.__defaults__ == (Path("/run/systemd/journal/socket"),)
+    fields = {field.name: field.default for field in dataclasses.fields(tool.Context)}
+    assert fields["journal"] is tool.journal_socket
 
 
 def test_up_with_its_verify_takes_the_lock_once(ctx: Any) -> None:

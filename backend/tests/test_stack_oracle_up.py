@@ -36,6 +36,8 @@ LABEL = "com.docker.compose.project.config_files"
 FAKE = "ffffffffffff"
 PLANT = "UPDATE alembic_version SET version_num = 'ffffffffffff'"
 FIRST = "копия базы: базы нет — копии нет: первый выкат"
+#: Итог сверки в конце `up` (6в-3) — судят первый и второй, он же — в строке шага.
+VERIFIED = "сверено строк: 9, красных: 0"
 
 NAME = "ai-geo-audit-oracle-0123456789"
 #: Порт и подсеть стека прогона — сосед шага; чистые — свои у шага (ряд A82 от его имени).
@@ -66,10 +68,10 @@ DOWN = (
     "--remove-orphans",
 )
 LINE = (
-    "три up репетиции: первый — копии нет, стек на наложении, api здоров; второй — Id 4 прежние, "
-    "ревизия прежняя, копия 600 и PGDMP; третий — разовый migrate: код 255, Id api прежний, "
-    "ревизия ffffffffffff, копий 2, строка «отказ», журнал migrate — строка ошибки; значений в "
-    "выводе и истории 0"
+    f"три up репетиции: первый — копии нет, стек на наложении, api здоров, {VERIFIED}; второй — Id "
+    f"4 прежние, ревизия прежняя, копия 600 и PGDMP, {VERIFIED}; третий — разовый migrate: код "
+    "255, Id api прежний, ревизия ffffffffffff, копий 2, строка «отказ», журнал migrate — строка "
+    "ошибки; значений в выводе и истории 0"
 )
 
 
@@ -299,6 +301,8 @@ def put(field: str, at: int, value: Any) -> Callable[[Machine], None]:
 REDS = [
     (spoil_text(0, "итог: ок", "итог: x"), "первый up: нет «итог: ок»"),
     (spoil_text(0, FIRST, "копия базы: x"), f"первый up: нет «{FIRST}»"),
+    (spoil_text(0, VERIFIED, "сверено строк: 8, красных: 0"), f"первый up: нет «{VERIFIED}»"),
+    (spoil_text(1, VERIFIED, "сверено строк: 9, красных: 1"), f"второй up: нет «{VERIFIED}»"),
     (
         put("states", 0, state(files=FILES.split(",", maxsplit=1)[0])),
         "первый up: " + "; ".join(f"{name}: не на наложении" for name in NAMES),
