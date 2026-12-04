@@ -145,14 +145,14 @@ def test_a500_worker_numbers_come_from_the_service_at_build(
 
 def test_a508_job_through_the_contract_carries_the_contract_term() -> None:
     """A508 (2): задача, поставленная через договор без `job_timeout`, несёт в Redis срок
-    договора, а не умолчание rq `Queue.DEFAULT_TIMEOUT` (180 с): срок ставит объект очереди при
-    постановке."""
+    договора — 8 ч числом (спека, «Non-functional»; ТЗ:80), а не умолчание rq
+    `Queue.DEFAULT_TIMEOUT` (180 с): срок ставит объект очереди при постановке."""
     db = redistools.session_db()
     client = redistools.client(db)
     try:
         job = audit_queue(client).enqueue("ai_geo_audit.worker.no_such_job")
         stored = Job.fetch(job.id, connection=client, serializer=JSONSerializer)
-        assert stored.timeout == JOB_TIMEOUT_SECONDS != Queue.DEFAULT_TIMEOUT
+        assert stored.timeout == JOB_TIMEOUT_SECONDS == 8 * 3600 != Queue.DEFAULT_TIMEOUT
     finally:
         redistools.flush(db)
 
@@ -205,6 +205,7 @@ def test_a501_queue_check_cuts_a_silent_queue_by_its_limit() -> None:
     with redis_fakes.running(silent=True) as fake:
         found, took = in_thread(lambda: service.check_queue(fake.url), 10)
     assert found == "TimeoutError"
+    assert service.QUEUE_CHECK_SECONDS == 5
     assert service.QUEUE_CHECK_SECONDS - 0.5 <= took <= 7
 
 
@@ -268,6 +269,21 @@ def test_a500_entry_runs_the_worker_on_the_config_queue(
     monkeypatch.setattr(service, "run", ran.append)
     entry.main()
     assert ran == [config.storage.redis_url.get_secret_value()]
+
+
+def test_a500_entry_sets_logs_and_hooks_before_the_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A500 в процессе: журналы и крючки процесса (`guard_process`, L55) — первыми, до проверки
+    старта; проверка очереди — после неё, воркер — последним. Без крючков необработанное
+    исключение процесса ушло бы в вывод мимо нашего формата."""
+    module = importlib.import_module("ai_geo_audit.worker.__main__")
+    seen: list[str] = []
+    monkeypatch.setattr(module, "setup_logging", lambda: seen.append("журналы"))
+    monkeypatch.setattr(module, "guard_process", lambda: seen.append("крючки"))
+    monkeypatch.setattr(module, "check_startup", lambda process: seen.append(f"старт {process}"))
+    monkeypatch.setattr(service, "check_queue", lambda url: seen.append("очередь"))
+    monkeypatch.setattr(service, "run", lambda url: seen.append("воркер"))
+    module.main()
+    assert seen == ["журналы", "крючки", "старт worker", "очередь", "воркер"]
 
 
 def test_a501_bad_setting_refuses_in_words(

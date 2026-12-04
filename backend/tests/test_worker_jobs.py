@@ -87,6 +87,19 @@ def test_a507_callbacks_outside_the_list_are_none_and_a_log_line(
     assert "worker_marker" not in sys.modules
 
 
+@pytest.mark.parametrize("kind", ["success", "failure", "stopped"])
+def test_a507_any_one_callback_outside_the_list_refuses_before_the_function(
+    kind: str, unimported: None, client: Redis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A507 (4) в процессе: у задачи из списка вне списка один колбэк — любой из трёх — отказ по
+    нему раньше функции, без импорта: сверка в `perform` — у каждого колбэка, а не у первого."""
+    monkeypatch.setattr(AuditJob, "allowed", frozenset({"worker_jobs.ok"}))
+    job = make(client, "worker_jobs.ok", **{f"on_{kind}": Callback(MARKER)})
+    with pytest.raises(JobRefusedError, match=f"^{REFUSED_CALLBACK}$"):
+        job.perform()
+    assert "worker_marker" not in sys.modules
+
+
 def test_a507_listed_task_and_callback_run_as_in_rq(
     client: Redis, monkeypatch: pytest.MonkeyPatch
 ) -> None:
