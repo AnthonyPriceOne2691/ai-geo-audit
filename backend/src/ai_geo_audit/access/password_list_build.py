@@ -2,14 +2,15 @@
 
 Без сети, из локальных файлов. Источники читаются по очереди, строка за строкой, в UTF-8; строка
 идёт в правила отбора (`password_list_rules`). Кандидаты идут к сканерам пачками по 10 000 строк
-— файлом, путь которого дописывается к команде `--scanner`. Сканер отвечает, как
-`detect-secrets-hook`: строка `Location:    <файл>:<номер>` на каждую названную строку пачки, код 0
-без названных или 1 с ними; иной ответ — отказ. Названные строки выбрасываются, их число — в
-выводе и в шапке. Чтение кончается, когда после пачки годных набралось `--target`; предела чтения
-нет. Файл пишется только при успехе: gzip без имени файла и с нулевым временем, дата сборки —
-аргументом, шапка — строки с `#`. Отказ — фраза в stderr и код 1, без Traceback; файла нет.
-Модуль исполняется как `__main__`, поэтому своих классов исключений не держит; `config` не
-импортирует. Примеры спеки — A142.
+— файлом, путь которого дописывается к команде `--scanner`. Кандидат с CR внутри — отказ: сканеры
+читают пачку с универсальным переводом строки, и номера строк у них и у сборки разошлись бы.
+Сканер отвечает, как `detect-secrets-hook`: строка `Location:    <файл>:<номер>` на каждую
+названную строку пачки, код 0 без названных или 1 с ними; не запустился или ответил иначе —
+отказ. Названные строки выбрасываются, их число — в выводе и в шапке. Чтение кончается, когда
+после пачки годных набралось `--target`; предела чтения нет. Файл пишется только при успехе: gzip
+без имени файла и с нулевым временем, дата сборки — аргументом, шапка — строки с `#`. Отказ —
+фраза в stderr и код 1, без Traceback; файла нет. Модуль исполняется как `__main__`, поэтому своих
+классов исключений не держит; `config` не импортирует. Примеры спеки — A142.
 """
 
 from __future__ import annotations
@@ -47,7 +48,9 @@ PHRASES = {
     "no_scanner": "нужен путь к сканеру",
     "no_source": "нет файла источника: {path}",
     "encoding": "источник {name}: строка {line} не в UTF-8",
+    "carriage": "источник {name}: строка {line} — перевод каретки (CR) внутри строки",
     "short": "источник кончился: {have} строк из {target}",
+    "start": "сканер «{command}» не запускается",
     "scanner": "сканер «{command}» ответил не по форме: код {code}, названо строк {named}",
 }
 
@@ -70,11 +73,25 @@ def _lines(sources: list[Path], counts: list[int]) -> Iterator[str]:
                 yield text
 
 
+def _candidates(sources: list[Path], counts: list[int]) -> Iterator[str]:
+    """Годные строки по очереди; CR внутри — отказ с источником и номером строки в нём: текущий
+    источник — последний, из которого что-то прочитано."""
+    for line in rules.pick(_lines(sources, counts)):
+        if "\r" in line:
+            at = max(i for i, count in enumerate(counts) if count)
+            fail("carriage", name=sources[at].name, line=counts[at])
+        yield line
+
+
 def _scan(command: str, batch: str) -> set[int]:
-    """Номера строк пачки, которые назвал сканер; ответ не по форме — отказ."""
-    argv = [*shlex.split(command), batch]
-    # Команда сканера — аргумент сборки от исполнителя, а не вход сервиса.
-    with subprocess.Popen(argv, stdout=subprocess.PIPE) as proc:  # noqa: S603 -- выше
+    """Номера строк пачки, которые назвал сканер; не запустился или ответил не по форме — отказ."""
+    try:
+        argv = [*shlex.split(command), batch]
+        # Команда сканера — аргумент сборки от исполнителя, а не вход сервиса.
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE)  # noqa: S603 -- выше
+    except (ValueError, OSError):
+        fail("start", command=command)
+    with proc:
         out, _ = proc.communicate()
     named = {int(number) for number in LOCATION.findall(out)}
     if (proc.returncode, bool(named)) not in {(0, False), (1, True)}:
@@ -97,7 +114,7 @@ def collect(
     counts = [0] * len(sources)
     kept: list[str] = []
     removed = 0
-    for chunk in itertools.batched(rules.pick(_lines(sources, counts)), batch):
+    for chunk in itertools.batched(_candidates(sources, counts), batch):
         named = _named(scanners, chunk)
         survivors = [line for number, line in enumerate(chunk, 1) if number not in named]
         removed += len(chunk) - len(survivors)
