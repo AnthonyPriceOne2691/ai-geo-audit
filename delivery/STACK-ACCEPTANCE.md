@@ -890,3 +890,22 @@ A114); замок payload `scripts/lint/payload.lock.json` — доктор: «�
   `scripts/lint/mutation_verdict.sh:133–144`: итог доли — против числа порч из `py_population`, а
   не против `killed + survived`; разница — сроки и подозрительные — «не просудил» с числом, как
   отказ, а не тихий вычет.
+
+### 2026-12-02 — mutmut молча не портит функции с декоратором
+
+- **Находка:** «Защита исходящих запросов» (Ч4.1а), 2026-12-02, срез 3. mutmut 3.8.1 не даёт ни
+  одной порчи функции с любым декоратором, кроме одиночного `@staticmethod` или `@classmethod`
+  (`mutmut/mutation/file_mutation.py:342–347`, `MutationVisitor._skip_node_and_children`);
+  выключателя в настройках нет (`mutmut/configuration.py:229–254`). Гейт порч при этом зелёный:
+  доля судит то, что порчи получило. В Ч4.1а вне суда были ядро защиты —
+  `GuardedTransport.handle_async_request` (29 строк), `_PublicPeerOnly.connect_tcp` (11),
+  `CappedStream.__aiter__` (9) — и валидаторы полей настроек; на main `cfe0b69` таких функций 15,
+  тела — 85 строк: `@override`, валидаторы pydantic, `contextmanager`, `property`, маршрут
+  FastAPI, `functools.cache`. Найдено счётом `create_mutations` по модулю (проба 14 Ч4.1а), а не
+  прогоном CI.
+- **Сделано:** тела декорированных функций `net/` и `config/domains.py` — в помощниках без
+  декоратора, обёртка зовёт помощника одной строкой (решение ведущей 2026-12-02, `c0d3efc`);
+  обёртки — ручными порчами T4 (16, красных 15, выжившая `GuardedTransport.aclose` → тест
+  закрытия пула `60901b0`); уроки L291 и L293.
+- **Для канона:** CQG `cqg@3.30` (`scripts/lint/payload.lock.json`: `cqg`), гейт порч Python:
+  печатать функции, которые mutmut не портит, и держать их число ратчетом вниз.

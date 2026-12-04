@@ -5,9 +5,10 @@
 from __future__ import annotations
 
 import ipaddress
+from collections.abc import Mapping
 from typing import Literal
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, ValidationInfo, field_validator
 
 from ai_geo_audit.config._base import Settings
 
@@ -45,9 +46,15 @@ class StorageSettings(Settings):
     @field_validator("migration_lock_wait_seconds")
     @classmethod
     def _lock_wait_in_bounds(cls, value: int) -> int:
-        if not 1 <= value <= 3600:
-            raise ValueError(f"предел ожидания замка миграций — от 1 до 3600 с (час), а не {value}")
-        return value
+        return _lock_wait_checked(value)
+
+
+def _lock_wait_checked(value: int) -> int:
+    """Предел ожидания замка миграций. Тела проверок полей — вне декораторов: функцию с декоратором
+    mutmut 3.8.1 не портит (проба 14 Ч4.1а)."""
+    if not 1 <= value <= 3600:
+        raise ValueError(f"предел ожидания замка миграций — от 1 до 3600 с (час), а не {value}")
+    return value
 
 
 class AccessSettings(Settings):
@@ -109,18 +116,95 @@ class ApiSettings(Settings):
     @field_validator("trusted_proxies_text")
     @classmethod
     def _trusted_proxies_are_narrow(cls, value: str) -> str:
-        for element in (part.strip() for part in value.split(",")):
-            if why := _proxy_problem(element):
-                raise ValueError(why)
-        return value
+        return _narrow_proxies(value)
 
     @property
     def trusted_proxies(self) -> list[str]:
         """Адреса и сети прокси списком — так их ждёт uvicorn."""
-        return [part.strip() for part in self.trusted_proxies_text.split(",")]
+        return _proxy_list(self.trusted_proxies_text)
+
+
+def _narrow_proxies(value: str) -> str:
+    """Каждый элемент `API_TRUSTED_PROXIES` годен, иначе отказ его причиной."""
+    for element in _proxy_list(value):
+        if why := _proxy_problem(element):
+            raise ValueError(why)
+    return value
+
+
+def _proxy_list(text: str) -> list[str]:
+    """Элементы списка прокси через запятую, без пробелов по краям."""
+    return [part.strip() for part in text.split(",")]
 
 
 class CrawlSettings(Settings):
     """Обход: пределы исходящего запроса. Поля приходят со своим потребителем — первые с Ч4.1а
     (`net`); домен заведён заранее, чтобы регистрация в пакете `config` не входила в дифф поставок
-    Части 4."""
+    Части 4. Дробь в отказе — с запятой, как в текстах спеки."""
+
+    #: Потолок ответа по распакованным байтам: больше — обрезка с отметкой `guard_truncated`.
+    max_response_bytes: int = Field(10_485_760, validation_alias="CRAWL_MAX_RESPONSE_BYTES")
+    #: Предел одной операции httpx: соединение, чтение, запись, пул.
+    timeout_seconds: float = Field(15, validation_alias="CRAWL_TIMEOUT_SECONDS")
+    #: Предел ответа целиком: проверка, соединение, заголовки и тело одного шага.
+    deadline_seconds: float = Field(30, validation_alias="CRAWL_DEADLINE_SECONDS")
+    #: Перенаправлений в цепочке одного адреса.
+    max_redirects: int = Field(10, validation_alias="CRAWL_MAX_REDIRECTS")
+
+    @field_validator("max_response_bytes")
+    @classmethod
+    def _cap_in_bounds(cls, value: int) -> int:
+        return _cap_checked(value)
+
+    @field_validator("timeout_seconds")
+    @classmethod
+    def _timeout_in_bounds(cls, value: float) -> float:
+        return _timeout_checked(value)
+
+    @field_validator("deadline_seconds")
+    @classmethod
+    def _deadline_in_bounds(cls, value: float, info: ValidationInfo) -> float:
+        return _deadline_checked(value, info.data)
+
+    @field_validator("max_redirects")
+    @classmethod
+    def _redirects_in_bounds(cls, value: int) -> int:
+        return _redirects_checked(value)
+
+
+def _cap_checked(value: int) -> int:
+    """Потолок ответа — от 64 КБ до 100 МБ."""
+    if not 65_536 <= value <= 104_857_600:
+        raise ValueError(f"от 65536 до 104857600 байт, а не {value}")
+    return value
+
+
+def _timeout_checked(value: float) -> float:
+    """Предел одной операции — от 1 до 120 с."""
+    if not 1 <= value <= 120:
+        raise ValueError(f"от 1 до 120 с, а не {_decimal(value)}")
+    return value
+
+
+def _deadline_checked(value: float, fields: Mapping[str, object]) -> float:
+    """Предел ответа целиком — от 1 до 600 с и не меньше предела операции, если тот годен."""
+    if not 1 <= value <= 600:
+        raise ValueError(f"от 1 до 600 с, а не {_decimal(value)}")
+    timeout = fields.get("timeout_seconds")
+    if isinstance(timeout, float | int) and value < timeout:
+        raise ValueError(
+            f"не меньше CRAWL_TIMEOUT_SECONDS ({_decimal(timeout)}), а не {_decimal(value)}"
+        )
+    return value
+
+
+def _redirects_checked(value: int) -> int:
+    """Перенаправлений в цепочке — от 1 до 20."""
+    if not 1 <= value <= 20:
+        raise ValueError(f"от 1 до 20, а не {value}")
+    return value
+
+
+def _decimal(value: float) -> str:
+    """Число в отказе: без лишних нулей, дробь — с запятой (`0,5`, `30`)."""
+    return f"{value:g}".replace(".", ",")
