@@ -14,25 +14,148 @@
 
 from __future__ import annotations
 
-import os  # noqa: F401 -- тесты подменяют `os.replace` модуля; запись файла — в зелёном коммите
+import argparse
+import gzip
+import io
+import itertools
+import os
+import re
+import shlex
+import subprocess
 import sys
+import tempfile
+from collections.abc import Iterator
 from pathlib import Path
+from typing import NoReturn
+
+from ai_geo_audit.access import password_list_rules as rules
 
 #: Пачка кандидатов сканерам, строк.
 BATCH = 10_000
 #: Сколько строк данных нужно, если `--target` не дан.
 TARGET = 3000
+#: Строка сканера о названной строке пачки — как у `detect-secrets-hook`; вывод — байтами.
+LOCATION = re.compile(rb"^Location:\s+.+:(\d+)$", re.MULTILINE)
+TITLE = "# Список частых и утёкших паролей: строка данных — пароль после правил; шапка — строки с #"
+LICENSE = "# лицензия: MIT, сборник SecLists; текст лицензии и правообладатель — NOTICE.txt"
+RULES = (
+    "# правила: NFC, нижний регистр, без пробелов по краям; 15–256 знаков; не адрес; "
+    "без # в начале; из повторов — первая встреча"
+)
+#: Фразы отказа по причинам.
+PHRASES = {
+    "no_scanner": "нужен путь к сканеру",
+    "no_source": "нет файла источника: {path}",
+    "encoding": "источник {name}: строка {line} не в UTF-8",
+    "short": "источник кончился: {have} строк из {target}",
+    "scanner": "сканер «{command}» ответил не по форме: код {code}, названо строк {named}",
+}
+
+
+def fail(reason: str, **values: object) -> NoReturn:
+    """Отказ сборки: фраза причины в stderr и код 1, без Traceback."""
+    raise SystemExit(PHRASES[reason].format(**values))
+
+
+def _lines(sources: list[Path], counts: list[int]) -> Iterator[str]:
+    """Строки источников по очереди; `counts` — сколько прочитано из каждого."""
+    for i, source in enumerate(sources):
+        with source.open("rb") as fh:
+            for raw in fh:
+                counts[i] += 1
+                try:
+                    text = raw.decode()
+                except UnicodeDecodeError:
+                    fail("encoding", name=source.name, line=counts[i])
+                yield text
+
+
+def _scan(command: str, batch: str) -> set[int]:
+    """Номера строк пачки, которые назвал сканер; ответ не по форме — отказ."""
+    argv = [*shlex.split(command), batch]
+    # Команда сканера — аргумент сборки от исполнителя, а не вход сервиса.
+    with subprocess.Popen(argv, stdout=subprocess.PIPE) as proc:  # noqa: S603 -- выше
+        out, _ = proc.communicate()
+    named = {int(number) for number in LOCATION.findall(out)}
+    if (proc.returncode, bool(named)) not in {(0, False), (1, True)}:
+        fail("scanner", command=command, code=proc.returncode, named=len(named))
+    return named
+
+
+def _named(scanners: list[str], chunk: tuple[str, ...]) -> set[int]:
+    """Номера строк пачки, которые назвал хоть один сканер."""
+    with tempfile.NamedTemporaryFile() as batch:
+        batch.write("".join(f"{line}\n" for line in chunk).encode())
+        batch.flush()
+        return set().union(*(_scan(command, batch.name) for command in scanners))
 
 
 def collect(
     sources: list[Path], scanners: list[str], target: int, batch: int
 ) -> tuple[list[str], int, list[int]]:
-    """Заготовка красного коммита: тело — в зелёном."""
-    return [], 0, [0] * len(sources)
+    """Строки данных, сколько убрали сканеры и сколько прочитано из каждого источника."""
+    counts = [0] * len(sources)
+    kept: list[str] = []
+    removed = 0
+    for chunk in itertools.batched(rules.pick(_lines(sources, counts)), batch):
+        named = _named(scanners, chunk)
+        survivors = [line for number, line in enumerate(chunk, 1) if number not in named]
+        removed += len(chunk) - len(survivors)
+        kept += survivors
+        if len(kept) >= target:
+            return kept[:target], removed, counts
+    fail("short", have=len(kept), target=target)
+
+
+def _write(out: Path, text: str) -> None:
+    """Файл списка: gzip с нулевым временем и без имени файла — у `BytesIO` имени нет; запись —
+    временным файлом и `os.replace`, при сбое временный файл убирается."""
+    packed = io.BytesIO()
+    with gzip.GzipFile(mode="wb", fileobj=packed, mtime=0) as gz:
+        gz.write(text.encode())
+    tmp = out.with_name(f".{out.name}.tmp")
+    try:
+        tmp.write_bytes(packed.getvalue())
+        os.replace(tmp, out)
+    except BaseException:
+        tmp.unlink()
+        raise
+
+
+def _parser() -> argparse.ArgumentParser:
+    """Источники по очереди, `--out`, `--date`, `--target`; `--scanner` — сколько угодно раз."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("sources", nargs="+", type=Path)
+    parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--date", required=True)
+    parser.add_argument("--target", type=int, default=TARGET)
+    parser.add_argument("--scanner", action="append")
+    return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Заготовка красного коммита: тело — в зелёном."""
+    """Сборка: код 0 и файл списка; отказ — `SystemExit` с фразой, файла нет."""
+    args = _parser().parse_args(argv)
+    if not args.scanner:
+        fail("no_scanner")
+    for source in args.sources:
+        if not source.is_file():
+            fail("no_source", path=source)
+    data, removed, counts = collect(args.sources, args.scanner, args.target, BATCH)
+    header = [
+        TITLE,
+        *(
+            f"# источник: {source.name} — прочитано строк: {counts[i]}"
+            for i, source in enumerate(args.sources)
+        ),
+        LICENSE,
+        RULES,
+        f"# собрано: {args.date}",
+        f"# строк: {len(data)}",
+        f"# сканер убрал: {removed}",
+    ]
+    _write(args.out, "".join(f"{line}\n" for line in header + data))
+    print(f"строк: {len(data)}; сканер убрал: {removed}; файл: {args.out}")
     return 0
 
 

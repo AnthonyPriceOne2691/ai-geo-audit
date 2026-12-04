@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Iterable, Iterator
 
 #: Длина строки данных в знаках — от и до (A142, A143).
@@ -22,15 +23,24 @@ HEADER = "#"
 
 
 def clean(raw: str) -> str:
-    """Заготовка красного коммита: тело — в зелёном."""
-    return raw
+    """Строка данных из строки источника: NFC, нижний регистр, без пробелов по краям."""
+    return unicodedata.normalize("NFC", raw).lower().strip()
 
 
 def fits(line: str) -> bool:
-    """Заготовка красного коммита: тело — в зелёном."""
-    return bool(line)
+    """Годна ли строка данных: 15–256 знаков, без `#` в начале, не адрес."""
+    return (
+        MIN_CHARS <= len(line) <= MAX_CHARS
+        and not line.startswith(HEADER)
+        and ADDRESS.search(line) is None
+    )
 
 
 def pick(lines: Iterable[str]) -> Iterator[str]:
-    """Заготовка красного коммита: тело — в зелёном."""
-    return iter(lines)
+    """Годные строки данных в порядке источника; из повторов — первая встреча."""
+    seen: set[str] = set()
+    for raw in lines:
+        line = clean(raw)
+        if fits(line) and line not in seen:
+            seen.add(line)
+            yield line

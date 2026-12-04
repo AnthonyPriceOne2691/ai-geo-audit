@@ -10,22 +10,60 @@
 
 from __future__ import annotations
 
+import gzip
+import zlib
+from importlib import resources
+from importlib.resources.abc import Traversable
 from pathlib import Path
+
+from ai_geo_audit.access.password_list_rules import HEADER
 
 #: Файл списка — от каталога этого модуля.
 FILE = "data/common-passwords.txt.gz"
+#: Меньше строк данных — отказ (A144).
+MIN_LINES = 3000
+#: Фразы отказа по причинам, целиком (спека, «Обозначения»).
+PHRASES = {
+    "missing": "Файла списка паролей нет: {path}",
+    "unpack": "Файл списка паролей не распаковывается: {path}",
+    "short": "В списке паролей {count} строк, нужно не меньше 3000: {path}",
+}
+
 #: Загруженные списки по пути файла — на процесс; тесты сбрасывают его фикстурой.
 _CACHE: dict[str, frozenset[str]] = {}
 
 
 class PasswordListError(RuntimeError):
-    """Заготовка красного коммита: фразы причин — в зелёном."""
+    """Список паролей не загрузился: причина `reason`, фраза с путём; строк списка в тексте нет."""
 
     def __init__(self, reason: str, **values: object) -> None:
-        super().__init__(reason, values)
+        super().__init__(PHRASES[reason].format(**values))
         self.reason = reason
 
 
 def load(path: Path | None = None) -> frozenset[str]:
-    """Заготовка красного коммита: тело — в зелёном."""
-    return _CACHE.get(str(path or FILE), frozenset())
+    """Строки данных списка: файл пакета или `path`; второй вызов с тем же путём файл не читает.
+
+    Нет файла, не распаковывается, меньше 3000 строк данных — `PasswordListError` (A144).
+    """
+    source: Path | Traversable = path if path is not None else resources.files() / FILE
+    key = str(source)
+    if key not in _CACHE:
+        _CACHE[key] = _read(source)
+    return _CACHE[key]
+
+
+def _read(source: Path | Traversable) -> frozenset[str]:
+    """Строки данных файла списка — без строк шапки; отказ — с путём и причиной."""
+    try:
+        packed = source.read_bytes()
+    except FileNotFoundError:
+        raise PasswordListError("missing", path=source) from None
+    try:
+        text = gzip.decompress(packed).decode()
+    except (OSError, EOFError, zlib.error, UnicodeDecodeError):
+        raise PasswordListError("unpack", path=source) from None
+    lines = frozenset(line for line in text.split("\n") if line and not line.startswith(HEADER))
+    if len(lines) < MIN_LINES:
+        raise PasswordListError("short", path=source, count=len(lines))
+    return lines
