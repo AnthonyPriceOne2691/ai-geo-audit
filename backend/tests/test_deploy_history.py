@@ -397,6 +397,8 @@ BROKEN = [
     unfit({**deployed(), "revision": "3"}, "revision-short"),
     unfit({**deployed(), "revision": "00030"}, "revision-tail"),
     unfit({**deployed(), "revision": 3}, "revision-type"),
+    # Только цифры: «00a3» — четыре знака, но не `NNNN` (находка третьей 2026-12-04).
+    unfit({**deployed(), "revision": "00a3"}, "revision-hex"),
     unfit({**refused(), "revision": "0003"}, "refusal-revision"),
     pytest.param(
         canon(deployed()).encode() + json.dumps(deployed()).encode() + b"\n",

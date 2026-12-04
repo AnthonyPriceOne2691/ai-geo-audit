@@ -18,7 +18,15 @@ from typing import Any
 
 import deploy_records as rec
 import pytest
-from deploy_fakes import REVISION_SH, VERIFY_IMAGES, changed, make_ctx, tool, verify_machine
+from deploy_fakes import (
+    REVISION_SH,
+    VERIFY_IMAGES,
+    changed,
+    make_ctx,
+    stack_up,
+    tool,
+    verify_machine,
+)
 from test_deploy_history import canon
 from test_deploy_raise import head, stack_ctx
 from test_deploy_up import GOOD, changes, rows, up
@@ -692,6 +700,22 @@ def test_a545_up_puts_the_snapshot_right_after_its_neighbor_line(deployed: Any) 
     assert len(writes) == 1 and appends[at] < writes[0] < appends[at + 1]
 
 
+def test_a545_up_puts_the_snapshot_after_its_raise_not_before(deployed: Any) -> None:
+    """A545: в файл `up` кладёт снимок соседа «после» подъёма, а не «до»: за время `up` у соседа
+    появился контейнер — он в файле; новый контейнер — не красное (находка третьей 2026-12-04: во
+    всех тестах `up` сосед не менялся, снимки «до» и «после» были равны)."""
+    new = rec.inspect_line("nb-gamma-api-1", "nb-gamma")
+
+    def stack_and_new() -> None:
+        stack_up(deployed)
+        deployed.runner.become([*deployed.runner.lines.values(), new])
+
+    deployed.runner.on_up = stack_and_new
+    assert up(deployed, *GOOD)[0] == 0
+    text = neighbor(deployed).read_text(encoding="utf-8")
+    assert text == neighbor_text([*rec.server_machine(), new])
+
+
 def test_a545_red_before_after_leaves_the_previous_snapshot(
     deployed: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -753,6 +777,71 @@ def test_a545_other_count_or_no_snapshot_compared_within_verify(
     assert (code, line in rows(log)) == (0, True)
 
 
+def one_address(ctx: Any) -> None:
+    """Снимок выката с одним кодом — адресов соседа другое число, чем в файле сервера."""
+    seed(ctx, neighbor_text(rec.server_machine(), (401,)).encode())
+
+
+def one_address_restarted(ctx: Any) -> None:
+    """Снимок выката с одним кодом, у соседа перезапуск до `verify`."""
+    one_address(ctx)
+    neighbor_restarted(ctx)
+
+
+def first_code_changed(ctx: Any) -> None:
+    ctx.probe.codes[next(iter(ctx.probe.codes))] = 500
+
+
+@pytest.mark.parametrize(
+    ("spoil", "during", "line"),
+    [
+        (
+            lambda c: neighbor(c).unlink(),
+            neighbor_restarted,
+            "снимка выката нет — сосед сверен за время verify; снимок соседа: общих 35,"
+            " перезапусков 1, коды прежние; пропало 0, новых 0 — красное: StartedAt 1",
+        ),
+        (
+            one_address,
+            first_code_changed,
+            "адресов соседа другое число — коды сверены за время verify; снимок соседа: общих 35,"
+            " перезапусков 0, кодов изменилось 1; пропало 0, новых 0 — красное: коды адресов 1",
+        ),
+        (
+            one_address_restarted,
+            None,
+            "адресов соседа другое число — коды сверены за время verify; снимок соседа: общих 35,"
+            " перезапусков 1, коды прежние; пропало 0, новых 0 — красное: StartedAt 1",
+        ),
+    ],
+    ids=["no-snapshot", "other-count-codes", "other-count-containers"],
+)
+def test_a545_change_within_verify_without_the_snapshot_or_at_another_count_is_red(
+    ctx: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    spoil: Callable[[Any], None],
+    during: Callable[[Any], None] | None,
+    line: str,
+) -> None:
+    """A545: файла снимка нет — сосед сверен снимками начала и конца `verify`; адресов другое
+    число — контейнеры против файла, коды — начала и конца сверки: смена за время `verify` —
+    красная. `during` меняет машину на втором снимке — в конце сверки, до настоящего снимка
+    (находка третьей 2026-12-04: зелёный путь не отличал, что с чем сверено)."""
+    spoil(ctx)
+    real, calls = tool.neighbor_snapshot, []
+
+    def shot(made: Any, urls: str) -> Any:
+        calls.append(urls)
+        if len(calls) == 2 and during is not None:
+            during(made)
+        return real(made, urls)
+
+    monkeypatch.setattr(tool, "neighbor_snapshot", shot)
+    code, log = verify(ctx)
+    assert (code, line in rows(log), len(calls)) == (1, True, 2)
+    assert rows(log)[-2:] == red_end("сосед")
+
+
 def as_dir(ctx: Any) -> None:
     neighbor(ctx).unlink()
     neighbor(ctx).mkdir()
@@ -771,6 +860,13 @@ def unreadable(ctx: Any) -> None:
 
 
 GOOD_SNAPSHOT = neighbor_text(rec.server_machine())
+#: Ключ снимка — 16 знаков hex, строка — четыре поля своего вида (находка третьей 2026-12-04).
+K, ROW = "0123456789abcdef", ["i", "s", 0, "h"]
+
+
+def snapshot_of(seen: dict[str, Any], codes: tuple[Any, ...] = (401, 200)) -> Callable[[Any], Any]:
+    """Снимок выката — каноническая запись с полями `seen` и `codes`."""
+    return lambda c: seed(c, canon({"codes": list(codes), "seen": seen}).encode())
 
 
 @pytest.mark.parametrize(
@@ -797,8 +893,33 @@ GOOD_SNAPSHOT = neighbor_text(rec.server_machine())
         (as_dir, "neighbor.json — не обычный файл"),
         (lambda c: seed(c, canon({"codes": ["401"], "seen": {}}).encode()), "поля не того вида"),
         (unreadable, "PermissionError"),
+        # Вид записи — каждым условием (находка третьей 2026-12-04): ключ в 15 и 17 знаков hex,
+        # строка из трёх и пяти полей, `True` вместо числа у кода и у `RestartCount`.
+        (snapshot_of({K[:-1]: ROW}), "поля не того вида"),
+        (snapshot_of({K + "0": ROW}), "поля не того вида"),
+        (snapshot_of({K: ROW[:3]}), "поля не того вида"),
+        (snapshot_of({K: [*ROW, "x"]}), "поля не того вида"),
+        (snapshot_of({}, (True, 200)), "поля не того вида"),
+        (snapshot_of({K: ["i", "s", True, "h"]}), "поля не того вида"),
     ],
-    ids=["mode", "owner", "utf8", "json", "indent", "fields", "key", "dir", "codes", "oserror"],
+    ids=[
+        "mode",
+        "owner",
+        "utf8",
+        "json",
+        "indent",
+        "fields",
+        "key",
+        "dir",
+        "codes",
+        "oserror",
+        "key-15",
+        "key-17",
+        "row-3",
+        "row-5",
+        "code-bool",
+        "restarts-bool",
+    ],
 )
 def test_a545_snapshot_not_read_strictly_is_red(
     ctx: Any, spoil: Callable[[Any], None], why: str
@@ -810,4 +931,18 @@ def test_a545_snapshot_not_read_strictly_is_red(
     code, log = verify(ctx)
     assert code == 1
     assert f"снимок выката не прочитан — {why}" in rows(log)
+    assert rows(log)[-2:] == red_end("сосед")
+
+
+@pytest.mark.parametrize(
+    "mode", [0o640, 0o620, 0o610, 0o604, 0o602, 0o601], ids=lambda mode: f"{mode:o}"
+)
+def test_a545_snapshot_wider_than_600_by_any_one_bit_is_red(ctx: Any, mode: int) -> None:
+    """A545: права снимка шире 600 любым одним битом группы или прочих — красная «снимок выката не
+    прочитан — права шире 600 — chmod 600»; по биту на случай, как у истории (A422): каждый ломает
+    одно условие сверки (находка третьей 2026-12-04)."""
+    seed(ctx, GOOD_SNAPSHOT.encode(), mode)
+    code, log = verify(ctx)
+    assert code == 1
+    assert "снимок выката не прочитан — права шире 600 — chmod 600" in rows(log)
     assert rows(log)[-2:] == red_end("сосед")

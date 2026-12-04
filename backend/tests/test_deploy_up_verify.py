@@ -97,10 +97,12 @@ def test_a541_deploy_line_carries_the_revision_verify_read(ctx: Any) -> None:
     assert lines(ctx)[-1]["revision"] == "0005"
 
 
-def test_a541_revision_not_of_the_form_is_not_written(ctx: Any) -> None:
+@pytest.mark.parametrize("revision", ["ffffffffffff", "00a3"], ids=["length", "hex"])
+def test_a541_revision_not_of_the_form_is_not_written(ctx: Any, revision: str) -> None:
     """A541, A420: ревизия базы не вида `NNNN` — строку «выкат», что сам не прочтёт, `up` не пишет:
-    «история не записана — поля не того вида», без строки для ручной дописи, код 1."""
-    ctx.runner.on_up = lambda: at_revision(ctx, "ffffffffffff")
+    «история не записана — поля не того вида», без строки для ручной дописи, код 1. Случаи — длина
+    и знаки: «00a3» — четыре знака, но не цифры (находка третьей 2026-12-04)."""
+    ctx.runner.on_up = lambda: at_revision(ctx, revision)
     code, log = up(ctx, *GOOD)
     found = rows(log)
     assert (code, found[-1]) == (1, "итог: отказ — история не записана — поля не того вида")
