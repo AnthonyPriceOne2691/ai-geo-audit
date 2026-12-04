@@ -9,10 +9,12 @@
 if ( cd "$REPO_ROOT/$MUT_CWD" && "$MUTMUT" export-cicd-stats >/dev/null 2>&1 ) && [[ -f "$stats" ]]; then
   killed=$(grep -oE '"killed"[[:space:]]*:[[:space:]]*[0-9]+' "$stats" | grep -oE '[0-9]+$' | sed -n 1p)
   survived=$(grep -oE '"survived"[[:space:]]*:[[:space:]]*[0-9]+' "$stats" | grep -oE '[0-9]+$' | sed -n 1p)
+  no_tests=$(grep -oE '"no_tests"[[:space:]]*:[[:space:]]*[0-9]+' "$stats" | grep -oE '[0-9]+$' | sed -n 1p)
 fi
 if [[ -z "$killed" && -z "$survived" ]]; then
   killed=$(grep -oE '🎉 *[0-9]+' "$out" | grep -oE '[0-9]+' | tail -1)
   survived=$(grep -oE '🙁 *[0-9]+' "$out" | grep -oE '[0-9]+' | tail -1)
+  no_tests=$(grep -oE '🫥 *[0-9]+' "$out" | grep -oE '[0-9]+' | tail -1)
 fi
 if [[ -z "$killed" && -z "$survived" ]]; then
   res=$( cd "$REPO_ROOT/$MUT_CWD" && "$MUTMUT" results 2>/dev/null )
@@ -54,6 +56,7 @@ py_population() {
     else files=$((files + 1)); mutants=$((mutants + hit)); fi
   done
   printf 'mutation: судил файлов %s из %s, мутантов %s; без мутантов %s\n' "$files" "${#mut_files[@]}" "$mutants" "$empty"
+  py_mutants=$mutants   # адаптация (L284): население — для сверки с итогом
   (( ${#lost[@]} == 0 )) && return 0
   printf '%s⚠ mutation: изменённые файлы не просужены — мутантов, выбранных гейтом, у них нет:\n' "$yellow"
   printf '  %s\n' "${lost[@]}"
@@ -131,6 +134,10 @@ if [[ -z "$killed" && -z "$survived" ]]; then
 fi
 
 killed=${killed:-0}; survived=${survived:-0}
+# Адаптация (scripts/lint/adapted.json, L284): порча без тестов (mutmut «no tests», код 33) —
+# выжившая, как NoCoverage у TS-половины (`mutation_ts.sh`): её поведение не проверяет ничто.
+# Без единого вердикта — прежняя ветка `undecided empty` с диагнозом канона.
+if (( killed + survived > 0 )); then survived=$((survived + ${no_tests:-0})); fi
 total=$((killed + survived))
 
 if (( total == 0 )); then
@@ -139,6 +146,17 @@ if (( total == 0 )); then
   undecided empty
 fi
 py_population || not_judged
+# Адаптация (scripts/lint/adapted.json, L284): итог — против населения, а не `killed + survived`.
+# Срок, подозрительная, упавшая, прерванная, не прогнанная — ни убита, ни выжила; вычтенные молча,
+# 19 сроков из 94 дали «убито 74 из 75 (98%)» и зелёное. Разница — «не просудил» с числом и именами.
+if (( total < py_mutants )); then
+  printf '%s⚠ mutation: из %s порч вердикт у %s, без вердикта %s — их гейт не судил:\n' \
+    "$yellow" "$py_mutants" "$total" "$((py_mutants - total))"
+  ( cd "$REPO_ROOT/$MUT_CWD" && "$MUTMUT" results 2>/dev/null ) \
+    | grep -vE ': (survived|no tests|not checked)$' | sed -n 1,30p
+  printf 'Срок — сначала окружение: ребёнок fork висит на пуле, замке или базе (L284).%s\n' "$reset"
+  not_judged
+fi
 
 pct=$(( killed * 100 / total ))
 printf 'mutation: убито %d из %d (%d%%), выжило %d\n' "$killed" "$total" "$pct" "$survived"
@@ -197,7 +215,8 @@ printf '\n%sERROR%s: убито %d%% мутантов, цель ≥%d%%.\n' "$re
 # ошибку — под `2>/dev/null` не печатал вообще ничего. То есть обвинение
 # предъявлялось без улик всё время существования ветки.
 printf 'Выжившие мутанты = поведение, которое тесты НЕ проверяют:\n' >&2
-( cd "$REPO_ROOT/$MUT_CWD" && "$MUTMUT" results 2>/dev/null ) | grep -F survived | sed -n 1,30p >&2
+# адаптация (L284): в улике и порчи без тестов — они в итоге выжившие
+( cd "$REPO_ROOT/$MUT_CWD" && "$MUTMUT" results 2>/dev/null ) | grep -E ': (survived|no tests)$' | sed -n 1,30p >&2
 printf 'Разобрать конкретный: cd %s && mutmut show <имя-из-списка>\n' "$MUT_CWD" >&2
 printf 'Починка: добавить утверждения на выжившие случаи, а не поднимать порог.\n' >&2
 [[ "$STRICT" == "0" ]] && { printf '%sWARNING (STRICT=0)%s\n' "$yellow" "$reset" >&2; exit 0; }
