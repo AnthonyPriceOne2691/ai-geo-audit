@@ -12,6 +12,7 @@ import os
 import stat
 import tempfile
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -109,26 +110,114 @@ def values_probe(run: Run, dotenv: bool) -> list[str]:
     return rows
 
 
+#: Сбой одной записи части «конфиг без подстановок» — строкой, часть идёт дальше (решение ведущей
+#: 2026-12-04 после `TypeError` всей части на прогоне 47308015415).
+FAILS = (KeyError, ValueError, TypeError, IndexError, AttributeError)
+#: Переменные api и имена файла сервера, чью форму `${…}` судит карта имён `verify` (A191).
+REFS = (("DATABASE_URL", "API_DATABASE_URL"), ("API_TRUSTED_PROXIES", "WEB_ADDRESS"))
+
+
+def guarded(label: str, item: object, key: str, read: Callable[[object], str]) -> str:
+    """Запись части Г по полю `key` сервиса; сбой — «сбой: <класс>, тип узла <тип>»."""
+    node: object = item
+    try:
+        if not isinstance(item, dict):
+            raise TypeError(type(item).__name__)
+        node = item.get(key)
+        return f"{label}: {read(node)}"
+    except FAILS as failure:
+        return f"{label}: сбой: {type(failure).__name__}, тип узла {type(node).__name__}"
+
+
+def env_map(node: object) -> dict[str, str | None]:
+    """`environment` — карта или список «ИМЯ=…» и голых «ИМЯ» (L52); иной узел — `TypeError`."""
+    if node is None:
+        return {}
+    if isinstance(node, dict):
+        return {str(k): None if v is None else str(v) for k, v in node.items()}
+    if isinstance(node, list):
+        pairs = (str(row).partition("=") for row in node)
+        return {name: value if sep else None for name, sep, value in pairs}
+    raise TypeError(type(node).__name__)
+
+
+def env_record(node: object) -> str:
+    """Вид `environment` сервиса — карта или список, — число имён и голых, имена без значений."""
+    seen = env_map(node)
+    form = "нет" if node is None else "карта" if isinstance(node, dict) else "список"
+    bare = sum(value is None for value in seen.values())
+    return f"{form}, имён {len(seen)}, без значения {bare} — {' '.join(sorted(seen))}"
+
+
+def health_class(node: object) -> str:
+    """Класс `healthcheck`: нет, `disable` (судится раньше `test`, L161), `test` списком или
+    строкой."""
+    if node is None:
+        return "нет"
+    if not isinstance(node, dict):
+        raise TypeError(type(node).__name__)
+    if node.get("disable"):
+        return "disable"
+    test = node.get("test")
+    if isinstance(test, list):
+        return "test списком"
+    return "test строкой" if isinstance(test, str) else f"иное — test {type(test).__name__}"
+
+
+def ref_form(value: str | None, name: str) -> str:
+    """Класс формы ссылки на имя файла сервера: «сырое `${ИМЯ:?`» — `${` без `$` перед ним,
+    «удвоенное `$${ИМЯ`», иначе «иное»; самой строки в выводе нет (A183)."""
+    if value is None:
+        return "нет значения"
+    head = "${" + name
+    at = value.find(head)
+    if at < 0:
+        return "иное"
+    if at and value[at - 1] == "$":
+        return f"удвоенное $${{{name}"
+    if not value.startswith(head + ":?", at):
+        return f"иное — ${{{name} без :?"
+    return f"сырое ${{{name}:?"
+
+
+def ref_read(var: str, ref: str, node: object) -> str:
+    """Класс формы `${ref…}` в значении переменной `var` у api."""
+    return ref_form(env_map(node).get(var), ref)
+
+
+def ports_record(node: object) -> str:
+    """Порты web без подстановок (L52: строками целиком или объектами): вид, класс `${WEB_PORT`."""
+    if node is None:
+        return "нет"
+    if not isinstance(node, list):
+        raise TypeError(type(node).__name__)
+    kinds = "/".join(sorted({type(item).__name__ for item in node}))
+    texts = [item if isinstance(item, str) else json.dumps(item) for item in node]
+    forms = ", ".join(sorted({ref_form(text, "WEB_PORT") for text in texts}))
+    return f"список {len(node)}, элементы {kinds}; WEB_PORT — {forms}"
+
+
 def config_probe() -> list[str]:
-    """Г, вид: конфиг наших файлов без файла сервера и подстановок (`stack_config`) — вид
-    `environment` и имена, `healthcheck` и `disable`, формы `${…}` двух имён api, порты web."""
+    """Г, вид: конфиг наших файлов без файла сервера и подстановок (`stack_config`): у каждого
+    сервиса вид `environment` и класс `healthcheck`, у api — класс формы `${…}` двух имён файла
+    сервера, у web — вид портов. Каждая запись — в своём `try` (решение ведущей 2026-12-04)."""
     named = [a for k in ("", ".prod") for a in ("--file", f"{SERVICE}/docker-compose{k}.yml")]
     flags = ("--env-file", os.devnull, "--profile", "*", "config", "--no-interpolate")
     done = root("docker", "compose", "--project-name", PROJECT, *named, *flags, "--format", "json")
     if done.returncode:
         raise StepError(f"config без подстановок: код {done.returncode}")
-    services: dict[str, Any] = json.loads(done.stdout)["services"]
+    whole = json.loads(done.stdout)
+    services = whole.get("services") if isinstance(whole, dict) else None
+    if not isinstance(services, dict):
+        raise StepError(f"config без подстановок: services — {type(services).__name__}")
     rows = []
     for name, item in sorted(services.items()):
-        env = item.get("environment") or {}
-        names = sorted(env) if isinstance(env, dict) else sorted(e.split("=", 1)[0] for e in env)
-        health = item.get("healthcheck")
-        check = "нет" if health is None else ",".join(sorted(health))
-        rows.append(f"{name}: environment {type(env).__name__} {len(names)} — {' '.join(names)}")
-        rows.append(f"{name}: healthcheck — {check}; disable — {(health or {}).get('disable')}")
-    api = services["api"]["environment"]
-    rows += [f"api {key}: {api[key]}" for key in ("DATABASE_URL", "API_TRUSTED_PROXIES")]
-    rows.append(f"web ports: {json.dumps(services['web'].get('ports'), ensure_ascii=False)}")
+        rows.append(guarded(f"{name}: environment", item, "environment", env_record))
+        rows.append(guarded(f"{name}: healthcheck", item, "healthcheck", health_class))
+    api = services.get("api")
+    for var, ref in REFS:
+        rows.append(guarded(f"api {var} → {ref}", api, "environment", partial(ref_read, var, ref)))
+    rows.append(guarded("web ports", services.get("web"), "ports", ports_record))
     return rows
 
 
@@ -185,7 +274,7 @@ def probe_gd(run: Run, port: int) -> None:
     for label, part in parts:
         try:
             rows = part()
-        except (StepError, KeyError, ValueError, TypeError, IndexError, OSError) as failure:
+        except (StepError, OSError, *FAILS) as failure:
             rows = [f"сбой — {type(failure).__name__}: {str(failure)[:120]}"]
         for row in rows:
             say(f"проба {label}: {row}")
