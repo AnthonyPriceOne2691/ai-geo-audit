@@ -162,8 +162,8 @@ def empty() -> None:
 
 
 def document(rows: Sequence[Mapping[str, Any]] = SAMPLE, **top: Any) -> dict[str, Any]:
-    """Документ формата 1: строки (по умолчанию Ф), снимок Ф; правки верхнего уровня — `top`."""
-    return {"format": 1, "source_date": SNAPSHOT.isoformat(), "rows": list(rows)} | top
+    """Документ формата 2: строки (по умолчанию Ф), снимок Ф; правки верхнего уровня — `top`."""
+    return {"format": 2, "source_date": SNAPSHOT.isoformat(), "rows": list(rows)} | top
 
 
 def _number(value: object) -> int | float:
@@ -179,9 +179,9 @@ def dump(doc: object) -> bytes:
 
 
 def manifest_of(data: bytes, rows: int, **changes: Any) -> dict[str, Any]:
-    """Манифест байтов файла: формат 1, число строк, sha256, дата снимка; правки — `changes`."""
+    """Манифест байтов файла: формат 2, число строк, sha256, дата снимка; правки — `changes`."""
     sha = hashlib.sha256(data).hexdigest()
-    return {"format": 1, "rows": rows, "sha256": sha, "source_date": SNAPSHOT.isoformat()} | changes
+    return {"format": 2, "rows": rows, "sha256": sha, "source_date": SNAPSHOT.isoformat()} | changes
 
 
 def files(tmp_path: Path, data: bytes, manifest: Mapping[str, Any]) -> tuple[str, str]:

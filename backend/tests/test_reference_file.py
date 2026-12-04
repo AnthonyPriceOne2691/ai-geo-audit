@@ -116,7 +116,7 @@ FILE_CASES: list[tuple[str, bytes, str]] = [
     ("minus-infinity", SAMPLE_BYTES.replace(b"3.25", b"-Infinity"), INFINITE),
     ("extra-field", dump(document(extra=1)), "лишнее поле верхнего уровня: extra"),
     ("extra-not-latin", dump(document() | {"поле": 1}), NOT_LATIN_KEY),
-    ("no-rows", dump({"format": 1, "source_date": "2026-11-18"}), "нет поля rows"),
+    ("no-rows", dump({"format": 2, "source_date": "2026-11-18"}), "нет поля rows"),
     ("no-format-no-date", dump({"rows": SAMPLE}), "нет поля format" + NL + "нет поля source_date"),
     ("format-1", dump(document(format=1)), "формат 1 не поддерживается — нужен 2"),
     ("format-true", dump(document(format=True)), FORMAT),
@@ -129,7 +129,7 @@ FILE_CASES: list[tuple[str, bytes, str]] = [
     ("date-number", dump(document(source_date=20261118)), DATE),
     ("date-digits-only", dump(document(source_date="20261118")), DATE),
     ("format-1000", dump(document(format=1000)), FORMAT),
-    ("repeated-top", SAMPLE_BYTES.replace(b'"format": 1,', b'"format": 1, "format": 1,'), REPEATED),
+    ("repeated-top", SAMPLE_BYTES.replace(b'"format": 2,', b'"format": 2, "format": 2,'), REPEATED),
 ]
 
 
@@ -455,7 +455,7 @@ def test_a308_an_empty_manifest_of_the_image_is_refused_in_prod(
     tmp_path: Path, monkeypatch: MP, capsys: Cap
 ) -> None:
     """A308: в бою манифест из образа с пустым хешем (подмена) — «манифест не заполнен…»."""
-    empty = {"format": 1, "rows": 58, "sha256": "", "source_date": ""}
+    empty = {"format": 2, "rows": 58, "sha256": "", "source_date": ""}
     assert image_check(tmp_path, monkeypatch, empty) == 1
     assert capsys.readouterr() == ("", "манифест не заполнен — файла ведущей в нём ещё нет" + NL)
 
@@ -481,7 +481,7 @@ MANIFEST_CASES: dict[str, dict[str, Any]] = {
     "rows-text": {"rows": "58"},
     "extra": {"extra": 1},
 }
-GOOD_MANIFEST = {"format": 1, "rows": 58, "sha256": "a" * 64, "source_date": "2026-11-18"}
+GOOD_MANIFEST = {"format": 2, "rows": 58, "sha256": "a" * 64, "source_date": "2026-11-18"}
 
 
 @pytest.mark.parametrize("changes", list(MANIFEST_CASES.values()), ids=list(MANIFEST_CASES))
