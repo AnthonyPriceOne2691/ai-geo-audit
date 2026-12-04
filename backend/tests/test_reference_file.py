@@ -252,6 +252,45 @@ def test_a305_three_spoilt_rows_give_three_reasons_in_order(check: Run) -> None:
     assert check(dump(document(rows))) == (1, "", NL.join(reasons))
 
 
+#: Сверх строк — входы, на которых жили порчи доли 1/4 на `aedf3fd` (verify Ч2.1в, decisions):
+#: имя, байты, поток ошибок без последнего перевода строки.
+FAR = param(value=Decimal(61))
+GAP_CASES: list[tuple[str, bytes, str]] = [
+    ("far-then-good", r2(params=[FAR, param(name="p95_ms", value=500, unit="ms")]), BOUNDS),
+    ("not-object-then-far", r2(params=[5, FAR]), R2 + "порог 1 — нужен объект" + NL + BOUNDS),
+    (
+        "name-number-then-far",
+        r2(params=[param(name=Decimal(5)), FAR]),
+        R2 + "порог 1: имя — нужен текст" + NL + BOUNDS,
+    ),
+    ("bad-name-then-far", r2(params=[param(name="Max"), FAR]), PARAM_NAME + NL + BOUNDS),
+    ("params-null", r2(params=None), R2 + "пороги — нужен список"),
+    ("no-params", without(2, "params"), R2 + "пороги — нужен список"),
+    (
+        "true-at-bad-name",
+        r2(params=[param(name="Max", value=True)]),
+        R2 + "порог 1 " + NOT_NUMBER + NL + PARAM_NAME,
+    ),
+    (
+        "repeated-at-bad-name",
+        r2(params=[param(name="Max")]).replace(b'"unit": "s"', b'"unit": "s", "unit": "s"'),
+        R2 + "порог 1: повторяется поле: unit" + NL + PARAM_NAME,
+    ),
+    ("format-0", dump(document(format=0)), "формат 0 не поддерживается — нужен 2"),
+]
+
+
+@pytest.mark.parametrize(("data", "reasons"), [pytest.param(d, r, id=i) for i, d, r in GAP_CASES])
+def test_threshold_and_format_reasons_are_complete_and_placed(
+    check: Run, data: bytes, reasons: str
+) -> None:
+    """Сверх строк, источник — A305 Ч2.1 (`spec.md:253–255` архива
+    `2026-11-26-ch2-01-thresholds`): все причины за прогон своими словами. Два порога, где у
+    первого беда, — причины обоих; `params` null и строка без `params` — отказ словами, а не
+    падение; порог с негодным именем назван по месту; `format` 0 — с номером (`file._number`)."""
+    assert check(data) == (1, "", reasons + NL)
+
+
 def v2_row(n: int, **fields: Any) -> bytes:
     """Ф2 Ч2.1в, где у строки `n` (с 1) поля `fields`; строки 4 и 5 — приоритетные страницы."""
     rows = [dict(item) for item in SAMPLE_V2]

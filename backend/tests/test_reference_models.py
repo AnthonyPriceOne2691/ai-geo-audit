@@ -338,13 +338,13 @@ async def scope_values() -> list[str]:
         await conn.close()
 
 
-async def test_a407_priority_pages_come_with_0007_and_go_with_its_downgrade(
+async def test_a407_priority_pages_come_with_0007_and_again_after_a_downgrade(
     engine: AsyncEngine,
 ) -> None:
     """A407: `alembic upgrade head` с пустой схемы — голова цепочки (`dbtools.HEAD`, с Ч2.1в —
     `0007`); сверка моделей с базой — `alembic check` и перечисления (A16) — расхождений нет;
-    проверка области — четыре значения в порядке перечня модели; откат на `0006` — три прежних,
-    снова `upgrade head` — четыре."""
+    проверка области — четыре значения в порядке перечня модели; после отката на `0006` и снова
+    `upgrade head` — снова четыре."""
     await dbtools.empty_schema(dbtools.own_url())
     try:
         up = dbtools.alembic("upgrade", "head")
@@ -353,7 +353,6 @@ async def test_a407_priority_pages_come_with_0007_and_go_with_its_downgrade(
         async with engine.connect() as conn:
             drift = await enum_drift(conn, schema.metadata)
         down = dbtools.alembic("downgrade", "0006")
-        below = (await version(), await scope_values())
         again = dbtools.alembic("upgrade", "head")
         scopes_again = await scope_values()
     finally:
@@ -361,7 +360,20 @@ async def test_a407_priority_pages_come_with_0007_and_go_with_its_downgrade(
     runs = {"вверх": up, "check": check, "вниз": down, "снова вверх": again}
     assert {what: run.returncode for what, run in runs.items() if run.returncode} == {}
     assert ([scope.value for scope in Scope], head, scopes, drift) == (FOUR, dbtools.HEAD, FOUR, [])
-    assert (below, scopes_again) == (("0006", FOUR[:3]), FOUR)
+    assert scopes_again == FOUR
+
+
+async def test_the_downgrade_of_0007_brings_back_three_scopes() -> None:
+    """Сверх строки A407, источник — In scope п. 3 спеки Ч2.1в: откат ревизии `0007` — снова три
+    значения. С пустой схемы `upgrade head`, затем откат на `0006` — голова `0006`, проверка
+    области — три прежних значения в прежнем порядке."""
+    await dbtools.empty_schema(dbtools.own_url())
+    try:
+        runs = [dbtools.alembic("upgrade", "head"), dbtools.alembic("downgrade", "0006")]
+        below = (await version(), await scope_values())
+    finally:
+        await dbtools.prepare()
+    assert ([run.returncode for run in runs], below) == ([0, 0], ("0006", FOUR[:3]))
 
 
 #: Строка справочника Ф2 Ч2.1в сырой вставкой: область и доля — каждая проба своё (A408).

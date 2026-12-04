@@ -215,24 +215,47 @@ def test_a312_a_row_missing_from_the_file_is_refused_without_a_sign(seed: Seed, 
 
 def test_a404_a_file_with_priority_pages_is_good(seed: Seed, check: Run) -> None:
     """A404: редакций нет, `check` Ф2 Ч2.1в (формат 2, у `93` и `94` приоритетные страницы с
-    долей 30) с его манифестом — код 0, «файл годен …; с манифестом совпадает», все строки новые,
-    знак Т(0); база не тронута."""
+    долей 30) с его манифестом — код 0, «файл годен: строк 6, снимок 2026-11-18; с манифестом
+    совпадает»; база не тронута."""
+    assert seed() == []
+    code, out, _ = check(FV2)
+    assert (code, out.splitlines()[:1]) == (0, [GOOD.format(6)])
+    assert seed() == []
+
+
+def test_check_of_priority_pages_without_revisions_answers_whole(seed: Seed, check: Run) -> None:
+    """Сверх строки A404, источник — ответ `check` по A304 Ч2.1 (`spec.md:249` архива
+    `2026-11-26-ch2-01-thresholds`) и готовая команда `load` по A311 Ч2.1б (`spec.md:180` архива
+    `2026-11-27-ch2-01b-reference-write`): редакций нет, `check` Ф2 Ч2.1в — весь вывод: «файл годен
+    …», «новых строк 6», готовая команда и знак Т(0); поток ошибок пуст."""
     assert seed() == []
     assert check(FV2) == (0, NL.join([GOOD.format(6), "новых строк 6", *tail(FV2, 0)]), "")
-    assert seed() == []
+
+
+#: Ф2 Ч2.1в, где у `93` и `94` область — выборка (доля та же, 30), и смены области словами (A405).
+AS_SAMPLE = [
+    item | {"scope": "sample"} if item["scope"] == "priority" else item for item in SAMPLE_V2
+]
+MOVED = [f"{code} · область: выборка → приоритетные страницы" for code in ("93", "94")]
 
 
 def test_a405_a_move_to_priority_pages_is_named_in_words(seed: Seed, check: Run) -> None:
-    """A405: активна редакция из Ф2 Ч2.1в, где у `93` и `94` область — выборка (доля та же, 30);
-    `check` Ф2 — у каждой из двух смена области словами «выборка → приоритетные страницы», других
-    перемен нет, знак Т(1); база не тронута."""
-    as_sample = [
-        item | {"scope": "sample"} if item["scope"] == "priority" else item for item in SAMPLE_V2
-    ]
-    before = seed({"rows": as_sample, "number": 1})
-    moved = [f"{code} · область: выборка → приоритетные страницы" for code in ("93", "94")]
-    assert check(FV2) == (0, NL.join([GOOD.format(6), *moved, *tail(FV2, 1)]), "")
+    """A405: активна редакция из Ф2 Ч2.1в, где у `93` и `94` область — выборка; `check` Ф2 — код
+    0, в «было — станет» у каждой из двух смена области словами «выборка → приоритетные
+    страницы»; база не тронута."""
+    before = seed({"rows": AS_SAMPLE, "number": 1})
+    code, out, _ = check(FV2)
+    assert (code, [line for line in MOVED if line not in out.splitlines()]) == (0, [])
     assert seed() == before == [(1, "active")]
+
+
+def test_check_names_only_the_move_and_signs_revision_1(seed: Seed, check: Run) -> None:
+    """Сверх строки A405, источник — ответ `check` по A304 Ч2.1 (`spec.md:250` архива
+    `2026-11-26-ch2-01-thresholds`) и готовая команда `load` по A311 Ч2.1б (`spec.md:180` архива
+    `2026-11-27-ch2-01b-reference-write`): при той же редакции `check` Ф2 — весь вывод: «файл годен
+    …», две смены области, других перемен нет, готовая команда и знак Т(1); поток ошибок пуст."""
+    seed({"rows": AS_SAMPLE, "number": 1})
+    assert check(FV2) == (0, NL.join([GOOD.format(6), *MOVED, *tail(FV2, 1)]), "")
 
 
 async def test_a310_an_empty_reference_is_refused_not_guessed(session: Any) -> None:
