@@ -6,7 +6,8 @@ ASCII, правила `Allow` и `Disallow`, `*` и `$`, концы строк, 
 `Disallow: /`, U+2028 и U+0085 строку не рвут, `Crawl-delay` с запятой и двумя точками, предел — по
 байтам до раскодирования; и границы и ветки разбора: файл ровно в предел, `Crawl-delay` ровно в
 потолок, sitemap всего файла, текст до предела, адрес, который не разбирает httpx; «-» и «_» в имени
-группы (приёмка третьей 2026-12-04)."""
+группы (приёмка третьей 2026-12-04); правило до первой `User-agent` не действует и у чужого имени,
+`Sitemap` между строками `User-agent` группу не рвёт (порчи T3 2026-12-04)."""
 
 from __future__ import annotations
 
@@ -341,3 +342,19 @@ def test_sitemaps_of_the_whole_file_and_text_up_to_the_limit() -> None:
 def test_address_httpx_cannot_parse_is_not_allowed() -> None:
     """Без номера: адрес, который httpx не разбирает, — нельзя: его и не запросить."""
     assert own("User-agent: *", "Allow: /").allows("http://[::1") is False
+
+
+def test_rule_before_the_first_group_applies_to_no_name() -> None:
+    """Без номера: правило до первой строки `User-agent` не действует и у чужого имени — в группе
+    `*` только её правила (RFC 9309, §2.2.2)."""
+    star = robots("Disallow: /early", "User-agent: *", "Disallow: /x").for_agent("Other")
+    assert (star.group, star.allows("/early"), star.allows("/x")) == ("группа *", True, False)
+
+
+def test_sitemap_between_user_agent_lines_keeps_one_group() -> None:
+    """Без номера: `Sitemap` между строками `User-agent` группу не рвёт (RFC 9309, §2.2.4): у `A`
+    и у своего имени — одни правила."""
+    parsed = robots(
+        "User-agent: A", "Sitemap: https://site.example/s.xml", f"User-agent: {OWN}", "Disallow: /x"
+    )
+    assert (parsed.for_agent("A").allows("/x"), parsed.for_crawler().allows("/x")) == (False, False)

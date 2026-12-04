@@ -2,7 +2,8 @@
 режима и с `Crawl-delay`, и при замедлении. Режимы — значения аудита Ч3.1 (`AuditMode`).
 
 Сверх примеров — без номера: три ступени замедления — 8 с: ступень удваивает паузу, а не умножает
-её на номер ступени."""
+её на номер ступени; в экономном режиме ступень удваивает действующую паузу — и `Crawl-delay`
+(порча T3 2026-12-04)."""
 
 from __future__ import annotations
 
@@ -62,3 +63,9 @@ async def test_a450_without_robots_delay_stays_and_urgent_keeps_its_pause(
 def test_three_slowdown_steps_double_three_times() -> None:
     """Без номера: `economy`, три ступени замедления — 8 с, а не 6."""
     assert pause_for(ECONOMY, slowdown=3) == 8
+
+
+def test_slowdown_doubles_the_crawl_delay_in_economy() -> None:
+    """Без номера: в экономном режиме ступень замедления удваивает действующую паузу — max(режим,
+    `Crawl-delay`) ([М]9): `Crawl-delay: 2`, одна ступень — 4 с, а не 2."""
+    assert pause_for(ECONOMY, 2, slowdown=1) == 4
