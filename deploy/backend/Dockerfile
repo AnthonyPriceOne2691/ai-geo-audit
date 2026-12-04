@@ -25,8 +25,11 @@ FROM python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb
 # zlib1g и libzstd1 — исправления CVE-2026-85091 и CVE-2026-124851 из Debian (deb13u1). База
 # пересобрана 2026-11-24 (191083cd…), но ей меньше 14 суток, и libzstd1 в ней прежний (decisions
 # «Оракула» 2026-11-23 и Ч1.12а 2026-11-25). Строка уходит со сменой дайджеста базы.
+# libssl3t64, openssl и openssl-provider-legacy — исправления CVE-2026-107494 и CVE-2026-124709
+# из Debian (3.5.10-1~deb13u1, скан CI 2026-12-04): в базе 3.5.7-1~deb13u3.
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends zlib1g=1:1.3.dfsg+really1.3.1-1+deb13u1 libzstd1=1.5.7+dfsg-1+deb13u1 \
+        libssl3t64=3.5.10-1~deb13u1 openssl=3.5.10-1~deb13u1 openssl-provider-legacy=3.5.10-1~deb13u1 \
     && rm -rf /var/lib/apt/lists/*
 RUN groupadd --gid 10001 app \
     && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /nonexistent \
