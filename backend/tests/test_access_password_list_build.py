@@ -53,6 +53,19 @@ DATA5 = ["long-enough-15c", "padded-line-15c", "a" * 256, YOLKA, "alpha-beta-gam
 DOTTED = chr(0x130) * 256
 HASHED = "#line-with-hash-15c"
 DATE = "2026-11-19"
+#: Перевод каретки (CR, U+000D): сканеры читают пачку с универсальным переводом строки.
+CR = chr(0x0D)
+#: Строки на краях правил: адрес — «Обозначения» спеки, NFC и нижний регистр — In scope. Годны 1, 2,
+#: 4, 5, 6: `www.` не в начале; зона из одной буквы; имя и домен через пробел; лигатура fi
+#: (U+FB01) — NFC, а не NFKC; `ß` (U+00DF) — нижний регистр, а не casefold. Строка 3 — адрес.
+EDGES = (
+    "my-www.example-pass",
+    "pass-name@host.x-yz",
+    "pass-name@host.co",
+    "my pass@word with.dots",
+    f"con{chr(0xFB01)}dential-pass-15",
+    f"stra{chr(0xDF)}e-passwort-15c",
+)
 #: Подделка `detect-secrets-hook`: `--baseline <файл слов>` и ровно один путь пачки.
 SECRETS = """
 import sys
@@ -100,6 +113,15 @@ import sys
 print(@OUT@.replace("{path}", sys.argv[-1]), end="")
 sys.exit(@CODE@)
 """
+#: Сканер-счётчик: дописывает в файл `@LOG@` число строк каждой пачки, строк не называет.
+SIZES = """
+import sys
+from pathlib import Path
+
+lines = Path(sys.argv[-1]).read_bytes().count(b"\\n")
+with open(@LOG@, "a", encoding="utf-8") as log:
+    print(lines, file=log)
+"""
 
 
 def command(script: Path, *flags: str) -> str:
@@ -135,6 +157,10 @@ class Fakes:
     def odd(self, code: int, out: str) -> str:
         """Ответ не по форме: вывод `out` и код `code`."""
         return command(self._script(ODD.replace("@OUT@", repr(out)).replace("@CODE@", str(code))))
+
+    def sizes(self, log: Path) -> str:
+        """Счётчик: число строк каждой пачки — строкой в `log`; код 0, строк не называет."""
+        return command(self._script(SIZES.replace("@LOG@", repr(str(log)))))
 
 
 @dataclass
@@ -288,12 +314,21 @@ def test_a142_strip_and_nfc(from_r: Built) -> None:
 def test_a142_scanner_removed(from_r: Built) -> None:
     """A142: тот же итог: строки 14 нет; «сканер убрал: 1» — в выводе и в шапке."""
     assert R[13] not in from_r.lines
-    assert from_r.out == f"строк: 5; сканер убрал: 1; файл: {from_r.path}\n"
+    assert "сканер убрал: 1" in from_r.out
     assert "# сканер убрал: 1" in from_r.header
 
 
 def test_a142_header(from_r: Built) -> None:
     """A142: шапка итога — `# строк: 5`; `# собрано: 2026-11-19` — ровно аргумент; источники."""
+    assert "# строк: 5" in from_r.header
+    assert "# собрано: 2026-11-19" in from_r.header
+    assert any("r.txt" in line for line in from_r.header)
+
+
+def test_header_whole(from_r: Built) -> None:
+    """Шапка — строки с `#` по порядку: заголовок, источник и сколько его строк прочитано, лицензия,
+    правила, дата, число строк, сколько убрал сканер (план, «Approach»: состав шапки; строка на
+    источник — decisions); шапка сверху, за ней — только строки данных."""
     assert from_r.header == [
         "# Список частых и утёкших паролей: строка данных — пароль после правил; "
         "шапка — строки с #",
@@ -411,6 +446,16 @@ def test_reading_stops_after_batch(
     assert done.data == DATA5[:3]
 
 
+def test_batch_of_10000(tmp_path: Path, fakes: Fakes, capsys: pytest.CaptureFixture[str]) -> None:
+    """Кандидаты идут к сканерам пачками по 10 000 (спека, In scope): 10 001 годная строка,
+    `--target 10001` — две пачки, 10 000 строк и 1."""
+    source = write_source(tmp_path / "many.txt", [f"pass phrase {n:05d}" for n in range(10_001)])
+    log = tmp_path / "sizes.log"
+    done = built(capsys, [source], tmp_path / "list.txt.gz", [fakes.sizes(log)], target=10_001)
+    assert log.read_text(encoding="utf-8").split() == ["10000", "1"]
+    assert len(done.data) == 10_001
+
+
 def test_a142_dotted_i(tmp_path: Path, fakes: Fakes, capsys: pytest.CaptureFixture[str]) -> None:
     """A142: `R` и строка из 256 знаков `İ` (U+0130) — её нет: после нижнего регистра 512 знаков."""
     source = write_source(tmp_path / "r.txt", [DOTTED, *R])
@@ -425,6 +470,15 @@ def test_a142_hash_line(tmp_path: Path, fakes: Fakes, capsys: pytest.CaptureFixt
     done = built(capsys, [source], tmp_path / "list.txt.gz", [fakes.words(R[13])])
     assert HASHED not in done.lines
     assert done.data == DATA5
+
+
+def test_rules_edges(tmp_path: Path, fakes: Fakes, capsys: pytest.CaptureFixture[str]) -> None:
+    """Края правил отбора (адрес — «Обозначения» спеки, NFC и нижний регистр — In scope): `www.` —
+    только в начале; зона адреса — от двух букв; имя и домен адреса — без пробелов; NFC оставляет
+    лигатуру fi (U+FB01), нижний регистр — `ß`. Данные — строки 1, 2, 4, 5, 6; строка 3 — адрес."""
+    source = write_source(tmp_path / "edges.txt", EDGES)
+    done = built(capsys, [source], tmp_path / "list.txt.gz", [fakes.words()])
+    assert done.data == [*EDGES[:2], *EDGES[3:]]
 
 
 def test_default_target(r_source: Path, fakes: Fakes, tmp_path: Path) -> None:
@@ -468,6 +522,27 @@ def test_source_not_utf8(tmp_path: Path, fakes: Fakes) -> None:
     assert left(tmp_path) == ["fakes", "first.txt", "second.txt"]
 
 
+def test_carriage_return_inside(r_source: Path, fakes: Fakes, tmp_path: Path) -> None:
+    """CR внутри годной строки — отказ: источник и номер строки в нём, код 1; файла нет. Сканеры
+    читают пачку с универсальным переводом строки, CR для них — конец строки: после такой строки
+    номера у сканера и у сборки разошлись бы, и выброшена была бы не та строка."""
+    second = write_source(tmp_path / "cr.txt", ["short", f"carriage{CR}return-15c"])
+    args = argv([r_source, second], tmp_path / "list.txt.gz", [fakes.words(R[13])])
+    assert refused(args) == "источник cr.txt: строка 2 — перевод каретки (CR) внутри строки"
+    assert left(tmp_path) == ["cr.txt", "fakes", "r.txt"]
+
+
+def test_carriage_return_at_edge(
+    tmp_path: Path, fakes: Fakes, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """CR по краю снимает обрезка пробелов, а строка, которую правила не берут, к сканерам не идёт:
+    `R` с концами строк CR LF и короткой строкой с CR внутри первой — итог как из `R`."""
+    source = tmp_path / "r-crlf.txt"
+    source.write_bytes("".join(f"{line}{CR}\n" for line in (f"ab{CR}cd", *R)).encode())
+    done = built(capsys, [source], tmp_path / "list.txt.gz", [fakes.words(R[13])])
+    assert done.data == DATA5
+
+
 @pytest.mark.parametrize(
     ("code", "said", "named"),
     [(2, "", 0), (1, "ERROR: снимок не читается\n", 0), (0, "Location:    {path}:1\n", 1)],
@@ -484,6 +559,44 @@ def test_scanner_answer_out_of_form(
         f"сканер «{scanner}» ответил не по форме: код {code}, названо строк {named}"
     )
     assert left(tmp_path) == ["fakes", "r.txt"]
+
+
+@pytest.mark.parametrize("case", ["missing", "not-executable", "unclosed-quote"])
+def test_scanner_does_not_start(r_source: Path, fakes: Fakes, tmp_path: Path, case: str) -> None:
+    """Сканер не запускается — файла команды нет, файл не исполняемый, кавычка не закрыта — отказ
+    фразой с командой сканера, код 1, а не исключение `OSError` или `ValueError`; файла нет."""
+    plain = fakes.root / "plain.py"
+    plain.write_text("print()\n", encoding="utf-8")
+    scanner = {
+        "missing": shlex.join([str(tmp_path / "no-such-scanner"), "--baseline", "b.txt"]),
+        "not-executable": shlex.join([str(plain)]),
+        "unclosed-quote": f'"{sys.executable}" -I "{plain}',
+    }[case]
+    assert refused(argv([r_source], tmp_path / "list.txt.gz", [scanner])) == (
+        f"сканер «{scanner}» не запускается"
+    )
+    assert left(tmp_path) == ["fakes", "r.txt"]
+
+
+def test_scanner_location_whole_line(
+    r_source: Path, fakes: Fakes, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Названная строка — только строка вывода `Location:    <файл>:<номер>` целиком: «Location» не
+    с начала строки или с хвостом после номера — не название; код 0 с такими строками — чисто."""
+    scanner = fakes.odd(0, "note: Location:    {path}:2\nLocation:    {path}:3 (tail)\n")
+    done = built(capsys, [r_source], tmp_path / "list.txt.gz", [scanner])
+    assert "сканер убрал: 0" in done.out
+    assert done.data == [*DATA5[:4], R[13]]
+
+
+def test_scanner_path_with_space(
+    r_source: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Команда сканера делится как в оболочке (`shlex`, decisions): путь подделки с пробелом — в
+    кавычках, итог как из `R`."""
+    spaced = Fakes(tmp_path / "fakes with space")
+    done = built(capsys, [r_source], tmp_path / "list.txt.gz", [spaced.words(R[13])])
+    assert done.data == DATA5
 
 
 def test_sources_in_order(

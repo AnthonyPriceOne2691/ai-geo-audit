@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import itertools
 import re
 import shutil
 import subprocess
@@ -53,6 +54,10 @@ RULES = (
 )
 #: Шапка файла в `tmp_path` — пять строк (A144).
 HEADER5 = ["# a", "# b", "# c", "# d", "# e"]
+#: Файлы-источники списка пакета и лицензия — их называет шапка (A143).
+NAMED = ("100k-most-used-passwords-NCSC.txt", "xato-net-10-million-passwords.txt", "лицензия: MIT")
+#: Знаки, на которых `str.splitlines()` режет строку, кроме LF: CR, VT, FF, FS, GS, RS, NEL, LS, PS.
+SEPARATORS = (0x0D, 0x0B, 0x0C, 0x1C, 0x1D, 0x1E, 0x85, 0x2028, 0x2029)
 
 
 @pytest.fixture(autouse=True)
@@ -65,10 +70,12 @@ def package_lines() -> list[str]:
     return gzip.decompress(LIST.read_bytes()).decode().removesuffix("\n").split("\n")
 
 
-def packed(tmp_path: Path, count: int, header: list[str] = HEADER5) -> Path:
-    """Файл списка в `tmp_path`: шапка и `count` строк данных с пробелом внутри."""
+def packed(
+    tmp_path: Path, count: int, header: list[str] = HEADER5, first: tuple[str, ...] = ()
+) -> Path:
+    """Файл списка в `tmp_path`: шапка, строки `first` и `count` строк данных с пробелом внутри."""
     path = tmp_path / f"list-{count}.txt.gz"
-    lines = [*header, *(f"pass phrase {n:05d}" for n in range(count))]
+    lines = [*header, *first, *(f"pass phrase {n:05d}" for n in range(count))]
     path.write_bytes(gzip.compress("".join(f"{line}\n" for line in lines).encode(), mtime=0))
     return path
 
@@ -77,9 +84,10 @@ def test_a143_package_list() -> None:
     """A143: файл списка пакета — не меньше 3000 строк данных; строки шапки начинаются с `#`:
     шапка — сверху, строки данных — без `#`."""
     lines = package_lines()
+    header = list(itertools.takewhile(lambda line: line.startswith("#"), lines))
     assert len(password_list.load()) >= 3000
-    assert lines[: len(HEADER)] == HEADER
-    assert not [line for line in lines[len(HEADER) :] if line.startswith("#")]
+    assert header != []
+    assert not [line for line in lines[len(header) :] if line.startswith("#")]
 
 
 def test_a143_package_rows() -> None:
@@ -93,8 +101,14 @@ def test_a143_package_rows() -> None:
         or line != line.lower()
         or not 15 <= len(line) <= 256
         or ADDRESS.search(line)
-        or line != line.strip()
     ] == []
+
+
+def test_package_rows_stripped() -> None:
+    """Строки данных пакета — без пробелов по краям (план, правила отбора: обрезка пробелов по
+    краям)."""
+    data = [line for line in package_lines() if not line.startswith("#")]
+    assert [line for line in data if line != line.strip()] == []
 
 
 def test_a143_header() -> None:
@@ -102,7 +116,15 @@ def test_a143_header() -> None:
     lines = package_lines()
     header = [line for line in lines if line.startswith("#")]
     assert f"# строк: {len(lines) - len(header)}" in header
-    assert header == HEADER
+    assert [name for name in NAMED if not any(name in line for line in header)] == []
+
+
+def test_package_header_whole() -> None:
+    """Шапка файла пакета целиком и сверху — сборка 2026-12-04 (README, пересборка; decisions):
+    прочитано 99 840 строк NCSC и 971 959 строк xato, 3000 строк, сканер убрал 3."""
+    lines = package_lines()
+    assert lines[: len(HEADER)] == HEADER
+    assert [line for line in lines if line.startswith("#")] == HEADER
 
 
 def test_a143_notice() -> None:
@@ -152,10 +174,7 @@ def test_a144_missing(tmp_path: Path) -> None:
     path = tmp_path / "absent.txt.gz"
     with pytest.raises(PasswordListError) as caught:
         password_list.load(path)
-    assert (caught.value.reason, str(caught.value)) == (
-        "missing",
-        f"Файла списка паролей нет: {path}",
-    )
+    assert str(caught.value) == f"Файла списка паролей нет: {path}"
 
 
 def test_a144_2999(tmp_path: Path) -> None:
@@ -164,10 +183,7 @@ def test_a144_2999(tmp_path: Path) -> None:
     path = packed(tmp_path, 2999)
     with pytest.raises(PasswordListError) as caught:
         password_list.load(path)
-    assert (caught.value.reason, str(caught.value)) == (
-        "short",
-        f"В списке паролей 2999 строк, нужно не меньше 3000: {path}",
-    )
+    assert str(caught.value) == f"В списке паролей 2999 строк, нужно не меньше 3000: {path}"
 
 
 def test_a144_3000(tmp_path: Path) -> None:
@@ -195,10 +211,29 @@ def test_a144_not_unpacking(tmp_path: Path, damage: str) -> None:
     path.write_bytes(damaged)
     with pytest.raises(PasswordListError) as caught:
         password_list.load(path)
-    assert (caught.value.reason, str(caught.value)) == (
-        "unpack",
-        f"Файл списка паролей не распаковывается: {path}",
-    )
+    assert str(caught.value) == f"Файл списка паролей не распаковывается: {path}"
+
+
+def test_error_reasons(tmp_path: Path) -> None:
+    """Причина отказа — ещё и кодом `reason`: файла нет — `missing`, 2999 строк — `short`, не gzip —
+    `unpack` (README: «с путём и причиной»; decisions: `PasswordListError(reason, **values)`)."""
+    damaged = tmp_path / "damaged.txt.gz"
+    damaged.write_bytes(b"pass phrase 00001\n")
+    reasons = []
+    for path in (tmp_path / "absent.txt.gz", packed(tmp_path, 2999), damaged):
+        with pytest.raises(PasswordListError) as caught:
+            password_list.load(path)
+        reasons.append(caught.value.reason)
+    assert reasons == ["missing", "short", "unpack"]
+
+
+def test_load_splits_on_lf_only(tmp_path: Path) -> None:
+    """Файл делится на строки только по LF (докстринг модуля: строки UTF-8 через LF): CR, VT, FF,
+    FS, GS, RS, NEL, LS и PS внутри строки данных — та же строка, а не несколько «паролей»."""
+    inner = f"pass{''.join(map(chr, SEPARATORS))}-inner-separators"
+    loaded = password_list.load(packed(tmp_path, 3000, first=(inner,)))
+    assert inner in loaded
+    assert len(loaded) == 3001
 
 
 def test_package_resource_missing(monkeypatch: pytest.MonkeyPatch) -> None:
