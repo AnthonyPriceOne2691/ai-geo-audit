@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from stack_oracle_check import DEPLOY, HELPER, INCOMING, OWNER, free_slot, must, root, sudo
 from stack_oracle_compose import StepError, slot, tag, web_address
+from stack_oracle_probe_gd import probe_gd  # временно: пробы Г и Д 6в-3, снимает срез 1
 
 if TYPE_CHECKING:
     from stack_oracle import Run
@@ -244,6 +245,8 @@ def step_live_up(run: Run, core: ModuleType) -> str:
         must(sudo(HELPER, "owner", env=values), "файл владельца")
         must(sudo(DEPLOY, "put-secret", INCOMING), "put-secret")
         before = first_up(run, sha, images, said)
+        if os.environ.get("PROBE_6C3_GD") == "1":  # временно: пробы Г и Д 6в-3 — срез 1
+            probe_gd(run, port)
         second_up(run, sha, before, said)
         refusal = third_up(run, sha, before, said)
         leaks = sudo(HELPER, "leaks", data="\n".join(said))

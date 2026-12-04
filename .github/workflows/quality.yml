@@ -489,6 +489,10 @@ jobs:
         with:
           persist-credentials: false  # токен не остаётся в .git/config (A100)
       - name: Оракул стека (A60–A67, A69, A73, A77–A84, A86–A89)
+        # Временно: пробы Г и Д 6в-3 внутри живого подъёма (только на запросе); снимает
+        # срез 1. В джобе тестов флага нет: тесты шага зовут подъём с подставным docker.
+        env:
+          PROBE_6C3_GD: "1"
         run: python3 scripts/stack_oracle.py
       # Живые env-init, put-secret и last (A182, A183) и отказы up (A187, только на запросе —
       # вид события): настоящий `python3 -I deploy.py` от root на корнях сервера одноразовой
