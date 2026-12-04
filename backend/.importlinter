@@ -31,6 +31,8 @@ root_packages =
 # Ядро доступа `access` (Ч1.7а1) — третий независимый сосед в том же слое: `storage` и слои ниже
 # от него не зависят, а `User` Ч1.7г ляжет в `access/models.py` на `storage.models.Base` — слой
 # ниже `storage` это запретил бы.
+# Исходящие `net` (Ч4.1а) — сосед `alerts` в одном слое: оба стоят на `logs`, `config` и ниже,
+# друг друга не импортируют; обход (Ч4.2–Ч4.5) — над ними.
 # --------------------------------------------------------------------
 [importlinter:contract:ai-geo-audit-layered]
 name = ai_geo_audit: api -> settings -> storage -> alerts -> logs -> config -> refusal
@@ -40,7 +42,7 @@ layers =
     sets
     settings | reference | access
     storage
-    alerts
+    alerts | net
     logs
     config
     refusal
