@@ -149,7 +149,9 @@ def revisions(*items: Mapping[str, Any]) -> list[tuple[int, str]]:
 async def _empty() -> None:
     conn = await asyncpg.connect(dbtools._raw(dbtools.own_url()))
     try:
-        await conn.execute("TRUNCATE reference_params, reference_checks, reference_revisions")
+        # С Ч3.1 — и `audits`: на редакцию ссылается её ключ, без неё `TRUNCATE` — отказ (A340).
+        truncate = "TRUNCATE audits, reference_params, reference_checks, reference_revisions"
+        await conn.execute(truncate)
     finally:
         await conn.close()
 

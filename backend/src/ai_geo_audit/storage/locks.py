@@ -14,9 +14,13 @@ REFERENCE: Final = 1002
 #: Замок наборов: запись наборов — встроенный набор (Ч2.2), затем жизнь набора (Ч2.2б) — держит
 #: его до конца своей транзакции (A334).
 CHECK_SETS: Final = 1003
+#: Замок старта аудита: создание аудита (Ч3.1) держит его до конца своей транзакции — поиск
+#: «такого же» и вставка идут под ним (A351).
+AUDIT_START: Final = 1004
 
 REGISTRY: Final[dict[str, int]] = {
     "migrations": MIGRATIONS,
     "reference": REFERENCE,
     "check_sets": CHECK_SETS,
+    "audit_start": AUDIT_START,
 }

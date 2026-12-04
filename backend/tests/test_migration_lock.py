@@ -63,8 +63,8 @@ async def test_a19_upgrade_waits_for_the_lock_holder(tmp_path: Path) -> None:
         await conn.close()
         await back_to_start(ini)
     assert code == 0, err[-1500:]
-    # A320, A402: ревизия 0005 — переходы Ч2.2б, поэтому пробная ревизия над головой — 0006.
-    assert rows == ["0006"]
+    # A320, A402, A340: ревизия 0006 — аудиты Ч3.1, поэтому пробная ревизия над головой — 0007.
+    assert rows == ["0007"]
 
 
 async def test_a19_waiter_takes_over_when_the_holder_dies(tmp_path: Path) -> None:
@@ -87,8 +87,8 @@ async def test_a19_waiter_takes_over_when_the_holder_dies(tmp_path: Path) -> Non
         conn.terminate()
         await back_to_start(ini)
     assert code == 0, err[-1500:]
-    # A320, A402: ревизия 0005 — переходы Ч2.2б, поэтому пробная ревизия над головой — 0006.
-    assert rows == ["0006"]
+    # A320, A402, A340: ревизия 0006 — аудиты Ч3.1, поэтому пробная ревизия над головой — 0007.
+    assert rows == ["0007"]
 
 
 async def test_a19_four_upgrades_at_once_all_succeed() -> None:
