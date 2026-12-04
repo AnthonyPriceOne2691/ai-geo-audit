@@ -39,6 +39,8 @@ root_packages =
 # настройку стран и языков; аудитов не знает никто из нижних слоёв. С `queue` — независимые
 # соседи в одном слое (вливание main 2026-12-04, решение ведущей): порядок между ними решит
 # поставка, которой он понадобится.
+# Обход `crawl` (Ч4.2) — независимый сосед `sets` в одном слое: стоит на `net`, `config` и ниже,
+# наборов не знает, и наборы — его; запись страниц Ч4.4 ляжет в него же, над `storage`.
 # --------------------------------------------------------------------
 [importlinter:contract:ai-geo-audit-layered]
 name = ai_geo_audit: api -> settings -> storage -> alerts -> logs -> config -> refusal
@@ -46,7 +48,7 @@ type = layers
 layers =
     api | worker
     queue | audits
-    sets
+    sets | crawl
     settings | reference | access
     storage
     alerts | net

@@ -64,6 +64,14 @@ CASES = [
     ("CRAWL_TIMEOUT_SECONDS", "2", config.CrawlSettings, "timeout_seconds", 2),
     ("CRAWL_DEADLINE_SECONDS", "45", config.CrawlSettings, "deadline_seconds", 45),
     ("CRAWL_MAX_REDIRECTS", "5", config.CrawlSettings, "max_redirects", 5),
+    ("CRAWL_BOT_NAME", "Audit_Bot-x", config.CrawlSettings, "bot_name", "Audit_Bot-x"),
+    ("CRAWL_BOT_INFO_URL", "https://bot.example/", config.CrawlSettings, "bot_info_url", None),
+    ("CRAWL_ROBOTS_ATTEMPTS", "4", config.CrawlSettings, "robots_attempts", 4),
+    ("CRAWL_ROBOTS_RETRY_SECONDS", "0.5", config.CrawlSettings, "robots_retry_seconds", 0.5),
+    ("CRAWL_URGENT_PAUSE_SECONDS", "0.5", config.CrawlSettings, "urgent_pause_seconds", 0.5),
+    ("CRAWL_ECONOMY_PAUSE_SECONDS", "3", config.CrawlSettings, "economy_pause_seconds", 3),
+    ("CRAWL_MAX_DELAY_SECONDS", "20", config.CrawlSettings, "max_delay_seconds", 20),
+    ("CRAWL_PAGE_SECONDS", "90", config.CrawlSettings, "page_seconds", 90),
 ]
 
 
