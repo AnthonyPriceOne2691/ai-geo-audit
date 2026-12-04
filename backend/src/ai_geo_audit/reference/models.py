@@ -64,6 +64,7 @@ class Scope(StrEnum):
     SITE = "site"
     PAGES = "pages"
     SAMPLE = "sample"
+    PRIORITY = "priority"
 
 
 class Unit(StrEnum):
@@ -89,6 +90,7 @@ WORDS: dict[str, str] = {
     Scope.SITE: "сайт",
     Scope.PAGES: "все страницы",
     Scope.SAMPLE: "выборка",
+    Scope.PRIORITY: "приоритетные страницы",
 }
 #: Единица порога в выводе: «3.25 с».
 UNIT_WORDS: dict[str, str] = {
