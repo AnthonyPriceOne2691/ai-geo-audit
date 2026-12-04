@@ -4,7 +4,7 @@
 
 Сверх примеров — без номера: код 400 — «недоступен», как прочие 4xx; ошибка сети без текста —
 именем класса; строка, которую разрезал потолок ответа, не читается; без аргумента предел адреса —
-из настроек."""
+из настроек; 301, 303, 307 и 308 без `Location` — как 302 (приёмка третьей 2026-12-04)."""
 
 from __future__ import annotations
 
@@ -27,7 +27,6 @@ from robots_fakes import (
 from ai_geo_audit import config
 from ai_geo_audit.crawl.robots import LIMIT
 from ai_geo_audit.crawl.robots_read import (
-    CERTIFICATE,
     ChainDeadlineError,
     Outcome,
     fetch_within,
@@ -62,7 +61,7 @@ async def test_a446_200_is_read_with_its_rules(site: RobotsSite) -> None:
     """A446: 200 с файлом — «прочитан», правила действуют; запрос — `/robots.txt` начала аудита."""
     site.serve(ROBOTS, Reply(200, FILE))
     record = await read_robots("https://site.example/shop/?q=1")
-    assert (record.outcome, record.reason, record.status) == (Outcome.READ, "", 200)
+    assert (record.outcome, record.reason, record.status) == ("прочитан", "", 200)
     assert (record.final_url, [str(sent.url) for sent in site.requests]) == (
         ROBOTS_URL,
         [ROBOTS_URL],
@@ -143,12 +142,23 @@ async def test_a446_outcome_by_code_and_error_class(
     отказа защиты до ошибки разбора адреса; у ответа — код и конечный адрес в записи."""
     site.serve(ROBOTS, *replies)
     record = await read_robots(START)
-    open_site = reason.startswith(Outcome.UNAVAILABLE)
-    outcome = Outcome.UNAVAILABLE if open_site else Outcome.NOT_READ
+    open_site = reason.startswith("недоступен")
+    outcome = "недоступен" if open_site else "не прочитан"
     assert (record.outcome, record.reason, len(site.requests)) == (outcome, reason, requests)
     assert (record.status, record.final_url) == (status, status and ROBOTS_URL)
     assert (record.allows("/"), record.starts_crawl()) == (open_site, open_site)
-    assert record.cause == (CERTIFICATE if "сертификат" in reason else None)
+    assert record.cause == ("сертификат" if "сертификат" in reason else None)
+
+
+@pytest.mark.parametrize("code", [301, 303, 307, 308])
+async def test_followed_code_without_location_is_named(site: RobotsSite, code: int) -> None:
+    """Без номера: 301, 303, 307 и 308 без `Location` — как 302 примера: «не прочитан» со словами
+    «без Location», одна попытка, код — в записи."""
+    site.serve(ROBOTS, Reply(code))
+    record = await read_robots(START)
+    told = not_read(f"robots.txt ответил {code} без Location")
+    assert (record.outcome, record.reason, len(site.requests)) == ("не прочитан", told, 1)
+    assert record.status == code
 
 
 async def test_a446_answer_longer_than_the_response_limit_is_not_read(

@@ -5,7 +5,8 @@ ASCII, правила `Allow` и `Disallow`, `*` и `$`, концы строк, 
 Сверх примеров — без номера (разведка 2026-12-04, decisions): пустой `Disallow` рядом с
 `Disallow: /`, U+2028 и U+0085 строку не рвут, `Crawl-delay` с запятой и двумя точками, предел — по
 байтам до раскодирования; и границы и ветки разбора: файл ровно в предел, `Crawl-delay` ровно в
-потолок, sitemap всего файла, текст до предела, адрес, который не разбирает httpx."""
+потолок, sitemap всего файла, текст до предела, адрес, который не разбирает httpx; «-» и «_» в имени
+группы (приёмка третьей 2026-12-04)."""
 
 from __future__ import annotations
 
@@ -226,7 +227,7 @@ A445 = ("User-agent: GPTBot", "Disallow: /", "User-agent: *", "Disallow: /admin"
 def test_a445_named_bot_gets_its_own_group(agent: str) -> None:
     """A445: `GPTBot` и `gptbot` — группа «своя», `/` нельзя."""
     answer = robots(*A445).for_agent(agent)
-    assert (answer.group, answer.allows("/")) == (Applied.OWN, False)
+    assert (answer.group, answer.allows("/")) == ("своя", False)
 
 
 @pytest.mark.parametrize("agent", ["ClaudeBot", "Google-Extended"])
@@ -235,13 +236,27 @@ def test_a445_other_bots_get_the_star_group(agent: str) -> None:
     `crawl_delay` 5."""
     answer = robots(*A445).for_agent(agent)
     seen = (answer.group, answer.allows("/"), answer.allows("/admin"), answer.crawl_delay)
-    assert seen == (Applied.ANY, True, False, 5.0)
+    assert seen == ("группа *", True, False, 5.0)
 
 
 def test_a445_no_star_group_means_no_rules() -> None:
     """A445: файл без `*` — `for_agent("ClaudeBot")`: «правил нет», можно всё."""
     answer = robots("User-agent: GPTBot", "Disallow: /").for_agent("ClaudeBot")
-    assert (answer.group, answer.allows("/")) == (Applied.NONE, True)
+    assert (answer.group, answer.allows("/")) == ("правил нет", True)
+
+
+#: Имя группы с «-» и с «_» и его начало до этого знака.
+JOINED_NAMES = {"hyphen": ("Google-Extended", "Google"), "underscore": ("Other_Bot", "Other")}
+
+
+@pytest.mark.parametrize(("name", "head"), JOINED_NAMES.values(), ids=JOINED_NAMES.keys())
+def test_hyphen_and_underscore_belong_to_the_group_name(name: str, head: str) -> None:
+    """Без номера: «-» и «_» — знаки имени (RFC 9309, §2.2.1): группа `Google-Extended` — «своя» у
+    `Google-Extended`, а у `Google` — «группа *»; так же `Other_Bot` и `Other`."""
+    parsed = robots(f"User-agent: {name}", "Disallow: /", "User-agent: *", "Disallow: /admin")
+    full, cut = parsed.for_agent(name), parsed.for_agent(head)
+    assert (full.group, full.allows("/")) == ("своя", False)
+    assert (cut.group, cut.allows("/"), cut.allows("/admin")) == ("группа *", True, False)
 
 
 @pytest.mark.parametrize(

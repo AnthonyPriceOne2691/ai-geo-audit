@@ -4,7 +4,8 @@
 
 Сверх примеров — без номера: адрес страницы о роботе, который не разбирает httpx, — отказ; обе
 настройки ниже требований RFC разом — обе причины; предел адреса по умолчанию — 60 с, но не меньше
-предела ответа."""
+предела ответа, а заданный ниже умолчания предела ответа — отказ; имя из настроек — в `User-Agent`
+запроса и в выборе своей группы."""
 
 from __future__ import annotations
 
@@ -218,3 +219,31 @@ def test_page_limit_default_is_not_below_the_response_limit(
     assert config.CrawlSettings().page_seconds == 60
     monkeypatch.setenv("CRAWL_DEADLINE_SECONDS", "120")
     assert config.CrawlSettings().page_seconds == 120
+
+
+def test_page_limit_below_the_default_response_limit_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Без номера: `CRAWL_PAGE_SECONDS=20` без `CRAWL_DEADLINE_SECONDS` — отказ по умолчанию предела
+    ответа, 30 с: умолчание приходит в перекрёстный край числом с точкой — его проверяет
+    `BaseSettings` (заметка третьей 2026-12-04)."""
+    monkeypatch.delenv("CRAWL_DEADLINE_SECONDS", raising=False)
+    monkeypatch.setenv("CRAWL_PAGE_SECONDS", "20")
+    with pytest.raises(ValidationError) as caught:
+        config.CrawlSettings()
+    assert invalid_settings("api", caught.value).split("\n")[1:] == [
+        "  CRAWL_PAGE_SECONDS — не меньше CRAWL_DEADLINE_SECONDS (30), а не 20"
+    ]
+
+
+async def test_name_from_settings_is_sent_and_picks_its_group(
+    site: RobotsSite, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Без номера: имя из `CRAWL_BOT_NAME` — в `User-Agent` запроса и в выборе своей группы: при
+    `Other_Bot` действует запрет группы `other_bot`, а запрет группы `*` — нет."""
+    crawl_env(monkeypatch, BOT_NAME="Other_Bot")
+    rules = b"User-agent: other_bot\nDisallow: /own\n\nUser-agent: *\nDisallow: /any\n"
+    site.serve(ROBOTS, Reply(200, rules))
+    record = await read_robots(START)
+    assert site.requests[0].headers["User-Agent"] == "Mozilla/5.0 (compatible; Other_Bot/1.0)"
+    assert (record.allows("/own"), record.allows("/any")) == (False, True)

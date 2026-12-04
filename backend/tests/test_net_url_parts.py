@@ -1,7 +1,8 @@
 """Разбор адреса без исключений (A440): `split_url` и `join_url` — битый адрес `None`, годный — как
 у `urllib.parse`; `clean_url` — края, табуляция и переводы строки, управляющие знаки, порт. Сверх
 примера — без номера: края из управляющих знаков, которые `str.strip()` не берёт, табуляция и
-переводы строки внутри адреса, `request_path` — путь, как его шлёт httpx."""
+переводы строки внутри адреса, `request_path` — путь, как его шлёт httpx; DEL — управляющий знак,
+как C0 (приёмка третьей 2026-12-04)."""
 
 from __future__ import annotations
 
@@ -15,6 +16,8 @@ from ai_geo_audit.net.url_parts import clean_url, join_url, request_path, split_
 FULLWIDTH_SLASH = chr(0xFF0F)
 #: Управляющие знаки C0, которых `str.strip()` без аргумента не срезает.
 SOH, STX = chr(0x01), chr(0x02)
+#: DEL (0x7F) — управляющий знак ASCII вне C0.
+DEL = chr(0x7F)
 GOOD = "https://site.example/a?b=1"
 BROKEN = {
     "unpaired-bracket": "http://[broken",
@@ -54,6 +57,12 @@ def test_clean_url_cuts_control_edges_and_inner_tabs() -> None:
     табуляция и переводы строки внутри адреса выбрасываются."""
     assert clean_url(f"{SOH} https://site.example/x {STX}") == "https://site.example/x"
     assert clean_url("https://site.example/a\tb\nc\rd") == "https://site.example/abcd"
+
+
+def test_clean_url_treats_del_as_a_control_character() -> None:
+    """Без номера: DEL — управляющий знак, как C0: в пути — процентом, в имени хоста — `None`."""
+    assert clean_url(f"https://site.example/a{DEL}b") == "https://site.example/a%7Fb"
+    assert clean_url(f"https://site{DEL}.example/") is None
 
 
 def test_request_path_is_as_httpx_sends_it() -> None:
