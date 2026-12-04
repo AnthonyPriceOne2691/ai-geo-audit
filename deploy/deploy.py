@@ -444,6 +444,19 @@ def free_space(path: Path) -> int:
     return info.f_bavail * info.f_frsize
 
 
+#: Сокет, которым journald принимает записи: драйвер журналов боевого наложения (A543).
+JOURNAL_SOCKET = Path("/run/systemd/journal/socket")
+
+
+def journal_socket(path: Path = JOURNAL_SOCKET) -> bool:
+    """Сокет journald есть — только `stat`: путь не свой, `Files` его не читает; нет пути или
+    он не сокет — нет."""
+    try:
+        return stat.S_ISSOCK(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
 @dataclass
 class Context:
     """С чем работает команда; тесты подставляют корни, исполнителя, пробу, вывод и место."""
@@ -455,6 +468,7 @@ class Context:
     owner: int = 0  # владелец файлов сервера — root; в тестах — пользователь прогона
     key_owner: int = API_UID  # владелец мастер-ключа; в тестах — пользователь прогона
     space: Callable[[Path], int] = free_space
+    journal: Callable[[], bool] = journal_socket
     files: Files = field(init=False)
 
     def __post_init__(self) -> None:
@@ -1171,7 +1185,14 @@ def machine_verdicts(ctx: Context, values: Env) -> list[Line]:
         *port_verdicts(ctx, values.get("WEB_PORT", ""), found, declared),
         *subnet_verdicts(ctx, values, nets, declared),
         resources_verdict(ctx, limits, found),
+        journal_verdict(ctx),
     ]
+
+
+def journal_verdict(ctx: Context) -> Line:
+    """A543 (а): без сокета journald разовый старт на боевом наложении падает «journald is not
+    enabled on this host» (проба В 6в-3) — причина видна в `check` до выката."""
+    return verdict("журнал", [] if ctx.journal() else ["journald не принимает записи: сокета нет"])
 
 
 def preflight(ctx: Context, rep: Report, rehearsal: bool = False) -> EnvFile:
@@ -1864,11 +1885,14 @@ def checked_images(
 #: каноническая запись JSON на исход `up` после первого изменения; читается первым шагом `up`.
 DEPLOYED, REFUSED, BROKEN_OFF = "выкат", "отказ", "обрыв"
 HISTORY_KEYS = {
-    DEPLOYED: frozenset({"time", "outcome", "sha", "backend", "web", "copy"}),
+    DEPLOYED: frozenset({"time", "outcome", "sha", "backend", "web", "copy", "revision"}),
     REFUSED: frozenset({"time", "outcome", "sha", "done", "why"}),
     BROKEN_OFF: frozenset({"time", "outcome", "sha", "done", "why"}),
 }
 STAMP_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
+#: Ревизия базы в строке «выкат» — что прочла сверка 4, вида имён `backend/migrations/versions`
+#: (A541; решение ведущей 2026-12-03).
+REVISION_RE = re.compile(r"\d{4}")
 UNKNOWN_PREVIOUS = "прежний выкат — неизвестен: история не прочитана"
 
 
@@ -1905,7 +1929,9 @@ def fields_fit(row: Mapping[str, Any], rehearsal: bool) -> bool:
     refs = all(
         isinstance(row[k], str) and image_fits(row[k], rehearsal) for k in ("backend", "web")
     )
-    copy = row["copy"]
+    copy, revision = row["copy"], row["revision"]
+    if not (isinstance(revision, str) and REVISION_RE.fullmatch(revision)):
+        return False
     return refs and (copy is None or (isinstance(copy, str) and bool(COPY_RE.fullmatch(copy))))
 
 
@@ -2011,10 +2037,11 @@ def cmd_up(ctx: Context, args: argparse.Namespace) -> int:
     """Выкат по полному SHA и дайджестам (A187): история — первым шагом (A422); вход, дерево и
     адрес `origin` — до первой команды докера; затем `deploy.py check`, образы, правила, разовый
     старт, копия базы (A188), строки образов в файле сервера, db и redis, скрипт ролей, разовый
-    migrate (A190) и подъём стека (A194); сверки в этой версии нет — 6в-3; строка истории «выкат»
-    (A420). Отказ и обрыв говорят, куда вернуть дерево, после изменений — что сделано и пишут
-    строку истории (A421), отказ до изменений — что до изменений, — блок знает, где стоит, а сбой
-    скрипта не знает (L205); след на машине — без «не тронуты»."""
+    migrate (A190), подъём стека (A194), снимок выката соседа (A545) и сверка `verify` (A540);
+    строка истории «выкат» с ревизией (A420, A541). Отказ и обрыв говорят, куда вернуть дерево,
+    после изменений — что сделано и пишут строку истории (A421), отказ до изменений — что до
+    изменений, — блок знает, где стоит, а сбой скрипта не знает (L205); след на машине — без «не
+    тронуты»."""
     with session(ctx, "up") as rep:
         done: list[str] = []
         known: list[dict[str, Any]] | None = None
@@ -2039,9 +2066,14 @@ def cmd_up(ctx: Context, args: argparse.Namespace) -> int:
                 raise RefusedError(line)
             rep.line(line)
             write_neighbor(ctx, now)  # A545: до сверки
-            rep.line("стек поднят; сверки в этой версии нет — 6в-3")
+            server = read_env(ctx.files, ctx.paths.env_file)  # строки образов уже в файле
+            red, revision = verify_lines(ctx, rep, server, rehearsal)  # замок — свой, взят
+            if red:  # A540: после изменений — отказ, стек не снимается
+                raise RefusedError(f"стек поднят, сверка красная: {', '.join(red)}")
+            rep.line("стек поднят, сверка — ок")
             ours = {"backend": refs[0], "web": refs[1], "copy": copied or None}
-            deploy_line(ctx, history_record(args.sha, DEPLOYED, **ours), rehearsal)
+            record = history_record(args.sha, DEPLOYED, revision=revision, **ours)  # A541
+            deploy_line(ctx, record, rehearsal)
         except RefusedError as exc:
             if done and not isinstance(exc, HistoryError):
                 why = {"done": list(done), "why": str(exc)}
@@ -2404,10 +2436,10 @@ def neighbor_check(ctx: Context, urls: str, start: Snapshot) -> tuple[Line, str]
     return ("сосед", text, found.red), text
 
 
-def verify_lines(ctx: Context, rep: Report, env: EnvFile, rehearsal: bool) -> list[str]:
+def verify_lines(ctx: Context, rep: Report, env: EnvFile, rehearsal: bool) -> tuple[list[str], str]:
     """Девять сверок `verify` (6в-3) — строки в ход, без своей сессии: `cmd_verify` оборачивает
     её в `session`, `cmd_up` зовёт внутри своей и замок заново не берёт; только читает.
-    Возвращает темы красных строк."""
+    Возвращает темы красных строк и ревизию базы, что прочла сверка 4 (A541; красная — пусто)."""
     urls = env.values.get("NEIGHBOR_HEALTH_URLS", "")
     start = neighbor_snapshot(ctx, urls)
     images = images_env([env.values.get(name, "") for name in IMAGES])
@@ -2435,7 +2467,8 @@ def verify_lines(ctx: Context, rep: Report, env: EnvFile, rehearsal: bool) -> li
     lines.append(neighbor)
     red = [topic for topic, _text, bad in lines if bad]
     rep.line(f"сверено строк: {len(lines)}, красных: {len(red)}")
-    return red
+    said = next((text for topic, text, bad in lines if topic == "ревизия" and not bad), "")
+    return red, said.removeprefix("ок — ")
 
 
 def cmd_verify(ctx: Context, args: argparse.Namespace) -> int:
@@ -2447,13 +2480,17 @@ def cmd_verify(ctx: Context, args: argparse.Namespace) -> int:
         if args.rehearsal and not rehearsal:
             raise RefusedError("вход: режим репетиции — только на машине джобы CI")
         env = read_env(ctx.files, ctx.paths.env_file)
-        if red := verify_lines(ctx, rep, env, rehearsal):
+        red, _revision = verify_lines(ctx, rep, env, rehearsal)
+        if red:
             raise RefusedError(f"сверка красная: {', '.join(red)} — нужен `up` или разбор")
     return 0
 
 
 COMMANDS: dict[str, tuple[Callable[[Context, argparse.Namespace], int], str]] = {
-    "check": (cmd_check, "предполётная проверка: файл сервера, имена, порт, подсеть, ресурсы"),
+    "check": (
+        cmd_check,
+        "предполётная проверка: файл сервера, имена, порт, подсеть, ресурсы, журнал",
+    ),
     "last": (cmd_last, "последний журнал хода и идёт ли выкат"),
     "verify": (
         cmd_verify,
@@ -2463,8 +2500,8 @@ COMMANDS: dict[str, tuple[Callable[[Context, argparse.Namespace], int], str]] = 
     "put-secret": (cmd_put_secret, "секреты владельца из входящего файла в файл сервера"),
     "up": (
         cmd_up,
-        "выкат по полному SHA и дайджестам: копия базы, строки образов, db и redis, migrate и "
-        "подъём стека; сверки в этой версии нет",
+        "выкат по полному SHA и дайджестам: копия базы, строки образов, db и redis, migrate, "
+        "подъём стека и сверка",
     ),
 }
 #: Аргументы команд: имя (`--…` — флаг, без него — позиционный) и что это.
