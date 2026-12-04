@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 
 import dbtools
 import pytest
@@ -64,6 +65,13 @@ def gone(key: str, within: float = 2.0) -> bool:
             return False
         time.sleep(0.05)
     return True
+
+
+def finished_pid() -> int:
+    """pid процесса, который завершился и собран: метка с ним — метка снятой сессии."""
+    done = subprocess.Popen([sys.executable, "-c", ""])
+    done.wait(timeout=30)
+    return done.pid
 
 
 def test_dev_redis_is_the_stack_image_with_the_stand_password() -> None:
@@ -147,6 +155,70 @@ def test_no_free_database_is_one_reason_with_the_holders(monkeypatch: pytest.Mon
     assert redistools.owner() in text
     assert f"срок метки — {redistools.TTL_MS // 1000} с" in text
     assert redistools.PASSWORD not in text
+
+
+def test_a_dead_session_of_this_copy_is_reclaimed_when_no_database_is_free(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Свободной базы нет, а метка — этой копии с pid процесса, которого нет (порча mutmut, снятая
+    стенным сроком): заявка снимает её под `WATCH` и занимает базу, не дожидаясь срока метки."""
+    dead = f"{ROOT}|{finished_pid()}"
+    db = redistools.claim(dead, ttl_ms=10_000)
+    monkeypatch.setattr(redistools, "DATABASES", range(db, db + 1))
+    try:
+        assert redistools.claim("next-session", ttl_ms=10_000) == db
+        assert redistools.client().get(redistools.label(db)) == b"next-session"
+    finally:
+        redistools.release(db, "next-session")
+        redistools.release(db, dead)
+
+
+def test_a_label_taken_again_meanwhile_is_not_reclaimed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Метку снятой сессии между чтением и снятием заняла новая сессия — заявка её не снимает:
+    снятие под `WATCH` и по значению, как `release`. Гонка — подменой `_dead`, а не временем."""
+    dead = f"{ROOT}|{finished_pid()}"
+    db = redistools.claim(dead, ttl_ms=10_000)
+    key = redistools.label(db)
+    monkeypatch.setattr(redistools, "DATABASES", range(db, db + 1))
+    judged = redistools._dead
+
+    def judged_then_taken(holder: str) -> bool:
+        verdict = judged(holder)
+        redistools.client().set(key, "fresh-session", px=10_000)
+        return verdict
+
+    monkeypatch.setattr(redistools, "_dead", judged_then_taken)
+    try:
+        assert redistools.reclaim() == 0
+        assert redistools.client().get(key) == b"fresh-session"
+    finally:
+        redistools.release(db, "fresh-session")
+
+
+@pytest.mark.parametrize(
+    "holder",
+    [
+        pytest.param(lambda: f"{ROOT}-2|{finished_pid()}", id="other-copy-dead-pid"),
+        pytest.param(lambda: f"{ROOT}|{os.getppid()}", id="this-copy-live-pid"),
+        pytest.param(lambda: f"{ROOT}|1", id="this-copy-pid-1"),
+    ],
+)
+def test_a_label_of_another_copy_or_a_live_process_stays(
+    holder: Callable[[], str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Свободной базы нет: метку другой копии (корень `…-2` — соседняя рабочая копия) с pid
+    процесса, которого нет, и метку этой копии с живым pid заявка не снимает — отказ прежний,
+    метка цела. pid 1 — процесс другого пользователя: сигнал 0 отвечает `PermissionError`, процесс
+    есть; занятый заново pid — тот же случай живого."""
+    who = holder()
+    db = redistools.claim(who, ttl_ms=10_000)
+    monkeypatch.setattr(redistools, "DATABASES", range(db, db + 1))
+    try:
+        with pytest.raises(redistools.NoFreeDatabaseError):
+            redistools.claim("next-session")
+        assert redistools.client().get(redistools.label(db)) == who.encode()
+    finally:
+        assert redistools.release(db, who) is True
 
 
 def test_redis_url_fixture_gives_the_sessions_database_empty(redis_url: str) -> None:
