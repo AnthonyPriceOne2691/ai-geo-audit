@@ -31,12 +31,15 @@ root_packages =
 # Ядро доступа `access` (Ч1.7а1) — третий независимый сосед в том же слое: `storage` и слои ниже
 # от него не зависят, а `User` Ч1.7г ляжет в `access/models.py` на `storage.models.Base` — слой
 # ниже `storage` это запретил бы.
+# Воркер `worker` (Ч3.2) — независимый сосед `api` в верхнем слое: друг друга не импортируют.
+# Договор очереди `queue` (Ч3.2) — под ними, над `sets`: его берут воркер и постановка Ч3.3.
 # --------------------------------------------------------------------
 [importlinter:contract:ai-geo-audit-layered]
 name = ai_geo_audit: api -> settings -> storage -> alerts -> logs -> config -> refusal
 type = layers
 layers =
-    api
+    api | worker
+    queue
     sets
     settings | reference | access
     storage
