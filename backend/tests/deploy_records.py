@@ -128,6 +128,11 @@ def listening(ports: tuple[str, str] = ("9101", "9102")) -> str:
     return "".join(f"{row}\n" for row in rows)
 
 
+def web_listening(port: str, host: str = "127.0.0.1") -> str:
+    """Строка `ss -ltnH` опубликованного порта web — вид строк разведки, блок 8."""
+    return f"LISTEN 0      4096       {host}:{port} 0.0.0.0:*\n"
+
+
 def compose_lines(
     alpha: str = "nb-alpha", beta: str = "nb-beta", ports: tuple[str, str] = ("9101", "9180")
 ) -> str:
@@ -292,6 +297,14 @@ def repo_digests(*refs: str) -> str:
 #: Образа на машине нет — `docker image inspect`: код 1 (проба 2026-11-30, docker 29.9.3).
 NO_IMAGE = "Error response from daemon: No such image: {}\n"
 
+#: `docker container inspect --format …` без Id — код 1, вывод пуст (местная проба
+#: 2026-12-04T11:31:11Z, docker 29.9.3).
+INSPECT_NO_ID = (
+    "docker: 'docker container inspect' requires at least 1 argument\n\n"
+    "Usage:  docker container inspect [OPTIONS] CONTAINER [CONTAINER...]\n\n"
+    "See 'docker container inspect --help' for more information\n"
+)
+
 
 #: Разовый старт (6в-1, срез 2): `compose run --rm -T --no-deps … python -m
 #: ai_geo_audit.ops.config_check <процесс>`. Годный — одна строка stdout (форма `ops.config_check`;
@@ -370,6 +383,11 @@ DUMP_LOCKED = (
 #: Ревизия — `psql -X -At` через сокет db (П2, 14:29:38Z): строка и перевод строки; таблицы
 #: ревизий нет — код 1 и три строки stderr (П2, 14:30:13Z, имя таблицы в пробе выдуманное).
 REVISION = "0003\n"
+#: `alembic heads` образа backend разовым контейнером без сети (проба А 2026-12-03T12:46Z):
+#: строка «<ревизия> (head)», код 0; на двух головах — обе строки, код 0. Номера — как у
+#: `REVISION`, выдуманы.
+HEADS = "0003 (head)\n"
+HEADS_TWO = "0003 (head)\n0004 (head)\n"
 REVISION_MISSING = (
     'ERROR:  relation "alembic_version_probe_missing" does not exist\n'
     "LINE 1: SELECT version_num FROM alembic_version_probe_missing\n"

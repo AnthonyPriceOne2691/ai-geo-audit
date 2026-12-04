@@ -13,6 +13,8 @@ import importlib.util
 import io
 import json
 import os
+import re
+import shutil
 import stat
 import sys
 from pathlib import Path
@@ -230,6 +232,11 @@ def answer_key(argv: tuple[str, ...]) -> str | None:
         return "compose prod" if prod else None if "--env-file" in argv else "docker compose"
     if argv[:2] == ("docker", "run") and "ai_geo_audit.ops.stack_rules" in argv:
         return "rules"
+    if ours and argv[-3:] == ("config", "--format", "json") and "--env-file" not in argv:
+        # Конфиг с подстановками: файл сервера compose читает сам (`verify`, 6в-3).
+        return "compose values"
+    if argv[:2] == ("docker", "run") and argv[-2:] == ("alembic", "heads"):
+        return "heads"
     if argv[:3] == ("docker", "rm", "-f"):
         return "docker rm"
     if argv[:1] == ("docker",) and argv[1:3] in (("network", "ls"), ("network", "inspect")):
@@ -289,13 +296,17 @@ class FakeRunner:
         #: Сети, к которым подключено чужое: `docker network rm` их не снимает.
         self.attached: set[str] = set()
         self.stdins: list[bytes | int | None] = []
-        #: Что меняется на машине при `up -d --wait` всего стека (срез 3) — снимок api после отказа.
+        #: Что меняется на машине при `up -d --wait` всего стека: у `make_ctx` — `stack_up` (6в-3),
+        #: тест ставит своё — снимок api после отказа (6в-2б, срез 3).
         self.on_up: Any = None
         self.timeouts: list[float] = []
         #: `docker pull` по ссылке — (код, stderr) или отказ исполнителя; ссылки нет — удачен.
         #: `docker image inspect` по ссылке — (код, вывод); ссылки нет — образа на машине нет.
         self.pulls: dict[str, tuple[int, str] | Exception] = {}
         self.images: dict[str, tuple[int, str]] = {}
+        #: `docker container inspect` формата наших контейнеров (`.Config.Env`, `verify`) —
+        #: запись по Id; Id без записи — «No such container».
+        self.envs: dict[str, str] = {}
         self.become(lines)
 
     def become(self, lines: list[str]) -> None:
@@ -336,6 +347,12 @@ class FakeRunner:
             listed = [key for key in self.lines if "--all" in flags or key in running]
             out = "".join(f"{key}\n" for key in listed) if self.ps_out is None else self.ps_out
             return tool.Result(self.ps_code, out, self.ps_err)
+        if argv[:4] == ("docker", "container", "inspect", "--format") and len(argv) == 5:
+            return tool.Result(1, "", rec.INSPECT_NO_ID)  # без Id — отказ, как у docker
+        if argv[:4] == ("docker", "container", "inspect", "--format") and (
+            ".Config.Env" in argv[4]
+        ):
+            return self.ours_env(argv[5:])
         if argv[:4] == ("docker", "container", "inspect", "--format"):
             if self.inspect_err:
                 return tool.Result(1, "", self.inspect_err)
@@ -352,6 +369,14 @@ class FakeRunner:
         if answer_key(argv) == "pg_restore":
             return self.read_whole(stdin)
         return self.machine(argv)
+
+    def ours_env(self, ids: tuple[str, ...]) -> Any:
+        """Окружение, Id образа и исход наших контейнеров (`verify`) — по Id из `envs`."""
+        found = [key for key in ids if key in self.envs and key not in self.vanish]
+        lost = [key for key in ids if key not in found]
+        err = "".join(f"Error response from daemon: No such container: {k}\n" for k in lost)
+        out = "".join(self.envs[key] + "\n" for key in found)
+        return tool.Result(int(bool(lost)), out, err)
 
     def stream(self, fd: int | None) -> Any:
         """`pg_dump -Fc` — байты в дескриптор файла: двоичный вывод строкой исполнитель портит."""
@@ -550,6 +575,8 @@ def make_ctx(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     runner = FakeRunner(rec.server_machine() + rec.ours())
     ctx = tool.Context(paths, runner, FakeProbe(), io.StringIO(), os.getuid())
     ctx.space = FakeSpace()
+    ctx.journal = lambda: True  # сокет journald есть (проба Д 6в-3)
+    runner.on_up = lambda: stack_up(ctx)
     return ctx
 
 
@@ -565,3 +592,133 @@ def check_like(ctx, after: list[str] | None = None) -> tool.Comparison:
         result = tool.compare(before, tool.neighbor_snapshot(ctx, urls))
         rep.line(result.line)
     return result
+
+
+#: `verify` (6в-3): web слушает 8080 в контейнере (nginx от uid 101), наружу — `WEB_PORT` на петле.
+WEB_TARGET = "8080/tcp"
+#: Окружение образа, которого нет в конфиге: сверка 6 его не судит (проба Г — имена окружения).
+IMAGE_ENV = ("PATH=/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8")
+#: Значение `DB_PASSWORD` (суперпользователь базы) — выдумано, как прочие значения файла сервера;
+#: имя без слова-ключа, как `migrate`, `app` и `signing` у `server_values` (правило сканера В1а).
+SUPERUSER = "e5" * 24
+#: Ссылки образов прогона по дайджесту — выдуманы по виду строк «пишет выкат».
+VERIFY_IMAGES = {
+    "BACKEND_IMAGE": "ghcr.io/example-owner/ai-geo-audit-backend@sha256:" + "bb" * 32,
+    "WEB_IMAGE": "ghcr.io/example-owner/ai-geo-audit-web@sha256:" + "cc" * 32,
+}
+
+
+def stack_files() -> dict[str, dict[str, Any]]:
+    """Сервисы основного файла и боевого наложения, слитые как у compose: образ, окружение и
+    проверка здоровья; ключи наложения сильнее."""
+    base = compose_file("docker-compose.yml")["services"]
+    prod = compose_file("docker-compose.prod.yml")["services"]
+    merged = {}
+    for name, item in base.items():
+        over = prod.get(name) or {}
+        env = dict(item.get("environment") or {}) | dict(over.get("environment") or {})
+        node = {"healthcheck": item["healthcheck"]} if item.get("healthcheck") else {}
+        merged[name] = node | {"image": over.get("image", item.get("image")), "environment": env}
+    return merged
+
+
+def substituted(text: str, values: dict[str, str]) -> str:
+    """Подстановка compose `${…}` значениями: умолчание `:-` — на пустом и без значения, `-` —
+    только без значения."""
+
+    def one(match: re.Match[str]) -> str:
+        value = values.get(match[1] or match[4])
+        if match[2] and (value is None or (match[2] == ":-" and not value)):
+            return str(match[3])
+        return value or ""
+
+    return str(tool.VARIABLE_RE.sub(one, text))
+
+
+def values_config(values: dict[str, str]) -> str:
+    """Ответ `config --format json` с подстановками: окружение — карта, `$` в значениях удвоен
+    (проба Г 2026-12-04T08:28Z, compose 5.7.1)."""
+    services = {}
+    for name, item in stack_files().items():
+        env = {k: substituted(str(v), values) for k, v in item["environment"].items()}
+        doubled = {k: v.replace("$", "$$") for k, v in env.items()}
+        image = substituted(item["image"], values)
+        services[name] = item | {"image": image, "environment": doubled}
+    return json.dumps({"name": "ai-geo-audit", "services": services}, indent=2) + "\n"
+
+
+def raw_config() -> str:
+    """Ответ конфига без файла сервера и подстановок — запись `prod_config` (`up` берёт из него
+    образы db и redis и том базы) с окружением и проверками здоровья слитых файлов: карта имён
+    сверки 6."""
+    config = json.loads(rec.prod_config(**base_images()))
+    for name, item in stack_files().items():
+        config["services"][name] |= {k: v for k, v in item.items() if k != "image"}
+    return json.dumps(config, indent=2) + "\n"
+
+
+def ours_line(name: str, values: dict[str, str], *, exit_code: int = 0, **env: str) -> str:
+    """Запись `docker container inspect` формата наших контейнеров (`.Config.Env`): окружение —
+    значения конфига как есть (контейнер получает байты, проба Г) и окружение образа; Id образа —
+    по ссылке конфига; `env` — переменные контейнера не как в конфиге."""
+    service = name.removeprefix("ai-geo-audit-").rsplit("-", 1)[0]
+    item = stack_files()[service]
+    have = {k: substituted(str(v), values) for k, v in item["environment"].items()} | env
+    status = "exited" if service == "migrate" else "running"
+    image = "sha256:" + rec.cid(substituted(item["image"], values))
+    rows = [*IMAGE_ENV, *(f"{k}={v}" for k, v in have.items())]
+    node = {"id": rec.cid(name), "env": rows, "image": image, "exit": exit_code}
+    return json.dumps(node | {"status": status}, separators=(",", ":"))
+
+
+def verify_machine(ctx: Any, read: dict[str, str] | None = None, **over: str) -> dict[str, str]:
+    """Машина сразу после удачного `up`: файл сервера с образами прогона и образец клона, сосед
+    разведки, наш стек поднят (`raised`)."""
+    values = server_values(**(VERIFY_IMAGES | {"DB_PASSWORD": SUPERUSER} | over))
+    write_env(ctx, values)
+    shutil.copy(ROOT / ".env.example", ctx.paths.sample)
+    ctx.runner.become(rec.server_machine())
+    raised(ctx, values, read)
+    return values
+
+
+def stack_up(ctx: Any) -> None:
+    """`up -d --wait` всего стека удался (крючок `make_ctx`, 6в-3): стек поднят по файлу сервера,
+    что записал `up`, образец клона — в дереве, и сверка в конце `up` зелёная; отказ подъёма в
+    ответе — машина прежняя."""
+    answer = ctx.runner.answers.get("compose up")
+    if not isinstance(answer, tuple) or answer[0] != 0:
+        return
+    if not ctx.paths.sample.exists():
+        shutil.copy(ROOT / ".env.example", ctx.paths.sample)
+    raised(ctx, tool.read_env(ctx.files, ctx.paths.env_file).values)
+
+
+def raised(ctx: Any, values: dict[str, str], read: dict[str, str] | None = None) -> None:
+    """Наш стек поднят по значениям файла сервера: соседи — как были, наши здоровы, migrate вышел
+    с кодом 0, web — на петле и `WEB_PORT`, голова ревизий одна. `read` — значения, что compose
+    прочёл из файла иначе, чем они записаны (проба Г 2026-12-04T08:40Z: `$`, кавычки, края, ` #`);
+    их получают конфиг и контейнеры."""
+    seen = values | (read or {})
+    port, ours = values["WEB_PORT"], []
+    loop = {WEB_TARGET: [{"HostIp": "127.0.0.1", "HostPort": port}]}
+    for service in ("api", "web", "db", "redis", "migrate"):
+        name = f"ai-geo-audit-{service}-1"
+        ref = substituted(stack_files()[service]["image"], seen)
+        status, health = ("exited", None) if service == "migrate" else ("running", "healthy")
+        ports = loop if service == "web" else None
+        line = rec.inspect_line(
+            name, tool.PROJECT, status=status, health=health, ports=ports, image=ref
+        )
+        ours.append(line)
+        ctx.runner.images[ref] = (0, "sha256:" + rec.cid(ref) + "\n")
+        ctx.runner.envs[rec.cid(name)] = ours_line(name, seen)
+    others = [line for key, line in ctx.runner.lines.items() if key not in ctx.runner.ours]
+    ctx.runner.become(others + ours)
+    ctx.runner.answers |= {
+        "compose values": (0, values_config(seen)),
+        "compose prod": (0, raw_config()),
+        "heads": (0, rec.HEADS),
+        "revision": (0, rec.REVISION),  # после разового migrate база — на голове образа
+        "ss": (0, rec.listening() + rec.web_listening(port)),
+    }

@@ -13,7 +13,7 @@ from typing import Any
 import deploy_records as rec
 import pytest
 import yaml
-from deploy_fakes import IN_DB, ROLES_SH, ROOT, RUN_MIGRATE, UP_BASE, UP_STACK, base_images, tool
+from deploy_fakes import IN_DB, ROLES_SH, ROOT, RUN_MIGRATE, UP_BASE, UP_STACK, stack_up, tool
 from test_deploy_raise import FIRST, IMAGES, calls_of, copies, head, listed, stack_ctx
 from test_deploy_up import END, GOOD, NO_PREVIOUS, RM_FAILED, left, rows, up
 
@@ -45,8 +45,8 @@ def test_a190_a194_migrate_once_then_the_stack_up(ctx: Any, noise: str) -> None:
     """A190, вторая строка; A194, первая: после скрипта ролей — разовый migrate по имени, `--rm`,
     предел 300 с, образы окружением, файл сервера уже с новыми строками; затем `up -d --no-build
     --wait --wait-timeout 300` всего стека, предел команды с запасом; успех — по коду, не по шуму
-    compose (L184); снимок соседа после — за подъёмом; конец — «стек поднят; сверки в этой версии
-    нет — 6в-3»."""
+    compose (L184); снимок соседа после — за подъёмом, за ним сверка; конец — «стек поднят,
+    сверка — ок» (6в-3)."""
     ctx.runner.answers["run migrate"] = (0, "", noise)
     ctx.runner.watch = ctx.paths.env_file
     code, log = up(ctx, *GOOD)
@@ -63,7 +63,7 @@ def test_a190_a194_migrate_once_then_the_stack_up(ctx: Any, noise: str) -> None:
     assert seen[(*head(ctx), *RUN_MIGRATE)] == written == seen[(*head(ctx), *UP_STACK)]
     found = rows(log)
     assert found.index(MIGRATED) < found.index(RAISED) < len(found) - 3
-    assert found[-3].startswith("снимок соседа за up: ")
+    assert found[found.index(RAISED) + 1].startswith("снимок соседа за up: ")
     assert found[-2:] == [END, "итог: ок"]
 
 
@@ -186,9 +186,9 @@ def test_a194_up_recreates_and_removes_nothing(ctx: Any) -> None:
 def test_a194_second_up_of_the_same_sha_runs_the_same_commands(ctx: Any) -> None:
     """A194, первая строка: второй `up` того же SHA — те же команды в том же порядке, файл сервера
     прежний побайтно, копия новая, ревизия прежняя; Id контейнеров и проходы migrate — живьём
-    (6в-2б). Стек уже стоит: db и redis есть — первый `up` ничего не заводит."""
-    redis = rec.inspect_line("ai-geo-audit-redis-1", "ai-geo-audit", image=base_images()["redis"])
-    ctx.runner.become([*ctx.runner.lines.values(), redis])
+    (6в-2б). Стек уже стоит целиком — первый `up` ничего не заводит, сверка обоих `up` видит те
+    же контейнеры (6в-3)."""
+    stack_up(ctx)
     first, _log = up(ctx, *GOOD)
     done = len(ctx.runner.calls)
     written = ctx.paths.env_file.read_bytes()

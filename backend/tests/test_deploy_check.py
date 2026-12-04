@@ -101,13 +101,13 @@ def test_a185_check_before_the_first_deploy_every_line_ok_or_a_named_exception(c
     code, lines = check(ctx)
     assert code == 0, lines
     assert lines["образы"] == FIRST_DEPLOY
-    for topic in ("файл окружения", PAIRS, "имена", "порт", "подсеть"):
+    for topic in ("файл окружения", PAIRS, "имена", "порт", "подсеть", "журнал"):
         assert lines[topic] == ["ок"], topic
     assert lines["ресурсы"] == [
         "ок — памяти после наших пределов 47 ГБ, места: каталог докера 200 ГБ, корень копий 200 ГБ"
     ]
     assert lines["снимок соседа"] == ["общих 35, перезапусков 0, коды прежние; пропало 0, новых 0"]
-    assert (lines["проверено строк"], lines["итог"]) == (["8, отказов: 0"], ["ок"])
+    assert (lines["проверено строк"], lines["итог"]) == (["9, отказов: 0"], ["ок"])
 
 
 @pytest.mark.parametrize(
@@ -656,7 +656,7 @@ def test_a185_check_exit_code_is_not_zero_exactly_when_a_line_is_refused(ctx) ->
     ctx.runner.answers["ss"] = ss_with("127.0.0.1:18100")
     write_env(ctx, server_values(WEB_ADDRESS="198.51.100.20"))
     code, lines = check(ctx)
-    assert (code, lines["проверено строк"]) == (1, ["8, отказов: 2"])
+    assert (code, lines["проверено строк"]) == (1, ["9, отказов: 2"])
     assert lines["итог"] == refused(
         "отказ в строках: порт, подсеть — поправить и снова deploy.py check"
     )
