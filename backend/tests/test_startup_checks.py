@@ -8,6 +8,7 @@ from urllib.parse import quote
 import dbtools
 import masterkeys
 import pytest
+import redistools
 
 from ai_geo_audit import config
 from ai_geo_audit.config import startup_checks as sc
@@ -436,6 +437,33 @@ def test_a175_queue_placeholder_is_one_reason(
     assert prod(monkeypatch, process, **env) == [
         sc.Problem("REDIS_URL", "стоит заглушка из .env.example — подключение")
     ]
+
+
+QUEUE_STAND = sc.Problem("REDIS_URL", "пароль очереди — пароль стенда разработки, он публичный")
+#: Пароль стенда разработки — своя постоянная тестов (`redistools.PASSWORD`; адрес по умолчанию
+#: `config/domains.py` с ним сверяет `test_config.py`): 15 знаков, длину 12 проходит.
+STAND_QUEUES = {
+    "stand-url-as-is": redistools.SERVER + "/0",
+    "stand-password-on-server": queue(redistools.PASSWORD),
+}
+
+
+@pytest.mark.parametrize("url", list(STAND_QUEUES.values()), ids=list(STAND_QUEUES))
+@pytest.mark.parametrize("process", QUEUE_PROCESSES)
+def test_a175_stand_queue_password_is_refused_in_prod(
+    monkeypatch: pytest.MonkeyPatch, master_key: str, process: sc.Process, url: str
+) -> None:
+    """A175: в бою у `api` и `worker` адрес очереди с паролем стенда разработки — адрес по
+    умолчанию как есть или тот же пароль на адресе сервера — отказ ровно «пароль очереди — пароль
+    стенда разработки, он публичный»: длина его не ловит; адреса и пароля в тексте нет."""
+    assert len(redistools.PASSWORD) >= sc.MIN_DB_PASSWORD
+    found = prod(monkeypatch, process, **full_env(master_key) | {"REDIS_URL": url})
+    assert found == [QUEUE_STAND]
+    with pytest.raises(sc.ConfigError) as refusal:
+        sc.check_startup(process, found)
+    assert str(refusal.value).splitlines()[1:] == [f"  REDIS_URL — {QUEUE_STAND.why}"]
+    for piece in (redistools.PASSWORD, "6462", "redis:6379"):
+        assert piece not in str(refusal.value)
 
 
 def test_a175_migrate_does_not_check_the_queue(

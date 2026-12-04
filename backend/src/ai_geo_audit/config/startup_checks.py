@@ -28,6 +28,9 @@ MIN_SECRET_BYTES = 32
 MIN_DB_PASSWORD = 12
 #: Причина, когда драйвер и `urlsplit` читают адрес базы по-разному: без адреса и его кусков.
 DB_URL_UNENCODED_CHARS = "в пароле незакодированные знаки — закодируйте @ / ? # как %40 %2F %3F %23"
+#: Адреса стенда разработки — умолчания полей (`config/domains.py`), без чтения окружения: их
+#: пароли публичны, в бою — отказ (A175). Второго литерала пароля нет — разойтись не с чем.
+_DEV = config.StorageSettings.model_construct()
 
 #: `reference` — команда справочника (A310): сервиса в compose нет, идёт в контейнере api.
 Process = Literal["api", "worker", "migrate", "reference"]
@@ -131,15 +134,19 @@ def _read_by_both(url: str) -> tuple[object, ...] | None:
     return (*by_driver, driver.database)
 
 
-def _address(env_name: str, url: str, what: str) -> tuple[object, ...] | Problem:
+def _address(env_name: str, url: str, what: str, dev: SecretStr) -> tuple[object, ...] | Problem:
     """Адрес с паролем в бою читается одинаково обоими разборщиками, пароль — не короче 12 знаков
-    после раскодирования (A21, A175). → части адреса или причина, без адреса и его кусков."""
+    после раскодирования и не пароль адреса стенда `dev`: тот публичный, а длину проходит (A21,
+    A175). → части адреса или причина, без адреса и его кусков."""
     parts = _read_by_both(url)
     if parts is None:
         return Problem(env_name, DB_URL_UNENCODED_CHARS)
     password = parts[1] if isinstance(parts[1], str) else ""
     if len(password) < MIN_DB_PASSWORD:
         return Problem(env_name, f"пароль {what} короче {MIN_DB_PASSWORD} знаков")
+    stand = _read_by_both(dev.get_secret_value())
+    if stand is not None and password == stand[1]:
+        return Problem(env_name, f"пароль {what} — пароль стенда разработки, он публичный")
     return parts
 
 
@@ -148,7 +155,8 @@ def _database(storage: config.StorageSettings, process: Process) -> Problem | No
     после раскодирования — роль процесса (A174). Одна причина на переменную, роль — последней."""
     if problem := _explicit("DATABASE_URL", storage, "database_url"):
         return problem
-    parts = _address("DATABASE_URL", storage.database_url.get_secret_value(), "базы")
+    url = storage.database_url.get_secret_value()
+    parts = _address("DATABASE_URL", url, "базы", _DEV.database_url)
     if isinstance(parts, Problem):
         return parts
     if parts[0] != DB_ROLES[process]:
@@ -158,10 +166,11 @@ def _database(storage: config.StorageSettings, process: Process) -> Problem | No
 
 def _queue(storage: config.StorageSettings) -> Problem | None:
     """Адрес очереди в бою (A175): задан явно, без заглушки, читается одинаково, пароль не короче
-    12 знаков после раскодирования. Одна причина на переменную, заглушка — первой."""
+    12 знаков после раскодирования и не пароль стенда разработки. Одна причина на переменную,
+    заглушка — первой."""
     if problem := _explicit("REDIS_URL", storage, "redis_url"):
         return problem
-    parts = _address("REDIS_URL", storage.redis_url.get_secret_value(), "очереди")
+    parts = _address("REDIS_URL", storage.redis_url.get_secret_value(), "очереди", _DEV.redis_url)
     return parts if isinstance(parts, Problem) else None
 
 
