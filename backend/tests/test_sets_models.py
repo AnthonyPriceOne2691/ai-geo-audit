@@ -44,7 +44,8 @@ STATE = (
     " FROM check_sets s LEFT JOIN check_set_versions v ON v.set_id = s.id ORDER BY s.id, v.id"
 )
 ONE = [("all_checks", "Все проверки", 1, "active", True, 0)]
-CLEAR = "TRUNCATE check_sets, check_set_versions, check_set_items RESTART IDENTITY"
+#: С Ч3.1 — и `audits`: на версии набора ссылается её ключ, без неё `TRUNCATE` — отказ (A340).
+CLEAR = "TRUNCATE audits, check_sets, check_set_versions, check_set_items RESTART IDENTITY"
 KINDS = (ItemKind.CHECK, ItemKind.METRIC, ItemKind.ANSWER)
 
 
@@ -80,8 +81,8 @@ async def raw(*statements: str) -> None:
 
 
 async def test_a320_tables_trigger_and_builtin_set_come_and_go_with_0004() -> None:
-    """A320, A402: `alembic upgrade head` с пустой схемы — голова цепочки (`dbtools.HEAD`: `0004`
-    у Ч2.2, с Ч2.2б — `0005`), три таблицы, функция и три
+    """A320, A402, A340: `alembic upgrade head` с пустой схемы — голова цепочки (`dbtools.HEAD`:
+    `0004` у Ч2.2, с Ч2.2б — `0005`, с Ч3.1 — `0006`), три таблицы, функция и три
     триггера, набор «Все проверки»: вид `all_checks`, версия 1 `active`, состав пуст; `alembic
     check` — код 0; откат на `0003` убирает таблицы, функцию и триггеры; снова `upgrade head` —
     код 0, всё на месте и набор один."""
