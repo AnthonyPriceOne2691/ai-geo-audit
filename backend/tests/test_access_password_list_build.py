@@ -192,10 +192,11 @@ def refused(args: list[str]) -> str:
 
 
 def entry(args: list[str], **extra: str) -> subprocess.CompletedProcess[str]:
-    """Вход `python -m` подпроцессом: окружение с нуля, исходный `src`; покрытию — `COVERAGE_*`."""
+    """Вход `python -m` подпроцессом: окружение с нуля; `PYTHONPATH` окружения проходит — порчам на
+    копии `src`, без него — исходный `src`; покрытию — `COVERAGE_*`."""
     env = {
         "PATH": os.environ.get("PATH", ""),
-        "PYTHONPATH": str(SRC),
+        "PYTHONPATH": os.environ.get("PYTHONPATH", str(SRC)),
         "PYTHONUTF8": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
     }
@@ -395,6 +396,21 @@ def test_removed_summed_over_batches(
     assert by_4.path.read_bytes() == whole.path.read_bytes()
 
 
+def test_reading_stops_after_batch(
+    r_source: Path,
+    fakes: Fakes,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Пачка в 4, `--target 3`: чтение кончается на пачке, где набралось 3, — из `R` прочитано 11
+    строк, а не 15; данные — первые три годные."""
+    monkeypatch.setattr(build, "BATCH", 4)
+    done = built(capsys, [r_source], tmp_path / "list.txt.gz", [fakes.words(R[13])], target=3)
+    assert "# источник: r.txt — прочитано строк: 11" in done.header
+    assert done.data == DATA5[:3]
+
+
 def test_a142_dotted_i(tmp_path: Path, fakes: Fakes, capsys: pytest.CaptureFixture[str]) -> None:
     """A142: `R` и строка из 256 знаков `İ` (U+0130) — её нет: после нижнего регистра 512 знаков."""
     source = write_source(tmp_path / "r.txt", [DOTTED, *R])
@@ -524,7 +540,10 @@ def test_imports_without_config() -> None:
     )
     done = subprocess.run(
         [sys.executable, "-c", code],
-        env={"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(SRC)},
+        env={
+            "PATH": os.environ.get("PATH", ""),
+            "PYTHONPATH": os.environ.get("PYTHONPATH", str(SRC)),
+        },
         capture_output=True,
         encoding="utf-8",
         timeout=60,
