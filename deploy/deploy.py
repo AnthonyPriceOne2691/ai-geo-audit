@@ -121,6 +121,11 @@ class Paths:
         return self.service / ".deploy"
 
     @property
+    def neighbor(self) -> Path:
+        """Снимок выката соседа (A545) — под игнором, как весь `.deploy/` (A183)."""
+        return self.deploy_dir / "neighbor.json"
+
+    @property
     def history(self) -> Path:
         """История выкатов — в корне копий: переживает новый клон (A420)."""
         return self.backups / "history.jsonl"
@@ -1055,14 +1060,7 @@ def neighbor_files(ctx: Context) -> Declared:
 
 def listening(runner: Runner) -> set[int]:
     """Порты, что слушают на машине (`ss -ltnH`): адрес — четвёртое поле, ширина плавает."""
-    done = runner.run(("ss", "-ltnH"))
-    if done.code:
-        raise RefusedError(f"ss: код {done.code} — запустить руками")
-    rows = [row.split() for row in done.out.splitlines() if row.strip()]
-    ports = [row[3].rpartition(":")[2] if len(row) > 3 else "" for row in rows]
-    if not all(PORT_RE.fullmatch(port) for port in ports):
-        raise RefusedError("ответ ss не разобран — сверить с записями тестов")
-    return {int(port) for port in ports}
+    return {int(port) for _host, port in ss_rows(runner)}
 
 
 def host_routes(runner: Runner) -> list[IPNetwork]:
@@ -2034,11 +2032,13 @@ def cmd_up(ctx: Context, args: argparse.Namespace) -> int:
             copied = predeploy_copy(ctx, rep, args.sha, env, config, done)
             raise_base(ctx, rep, env, done, script)
             raise_stack(ctx, rep, env, done, copied)
-            after = compare(before, neighbor_snapshot(ctx, urls))
+            now = neighbor_snapshot(ctx, urls)
+            after = compare(before, now)
             line = f"снимок соседа за up: {after.line.removeprefix('снимок соседа: ')}"
             if after.red:
                 raise RefusedError(line)
             rep.line(line)
+            write_neighbor(ctx, now)  # A545: до сверки
             rep.line("стек поднят; сверки в этой версии нет — 6в-3")
             ours = {"backend": refs[0], "web": refs[1], "copy": copied or None}
             deploy_line(ctx, history_record(args.sha, DEPLOYED, **ours), rehearsal)
@@ -2059,9 +2059,406 @@ def cmd_up(ctx: Context, args: argparse.Namespace) -> int:
     return 0
 
 
+#: Наши контейнеры — отдельным форматом и только по их Id: окружение, Id образа, исход; снимок
+#: всех контейнеров — по-прежнему без окружения (`INSPECT_FORMAT`, A183).
+OURS_FORMAT = (
+    '{"id":{{json .Id}},"env":{{json .Config.Env}},"image":{{json .Image}},'
+    '"exit":{{json .State.ExitCode}},"status":{{json .State.Status}}}'
+)
+#: Режим боевого выката у api и migrate (A190): литералы файла compose, не значения сервера.
+MODE_ENV, MODE_SERVICES = {"APP_ENV": "prod", "LOG_FORMAT": "json"}, ("api", "migrate")
+#: `alembic heads` образа backend — разовый контейнер без сети, без файла сервера, только для
+#: чтения, образ — только с машины (проба А 2026-12-03T12:46Z): строки «(head)» считает сверка, код
+#: у двух голов — 0.
+HEADS_NAME, HEAD_RE = f"{ONE_OFF}heads", re.compile(r"(\S+) \(head\)")
+#: Значение целиком — одна переменная `${ИМЯ…}`: только у таких сырое значение файла сервера
+#: сравнимо с окружением (решение ведущей 2026-12-04).
+WHOLE_RE = re.compile(r"\$\{(\w+)[^}]*\}")
+#: Петля на хосте для `WEB_PORT` (A193, первая строка).
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "[::1]"})
+#: Разбор файла сервера compose отдал контейнеру не сырое значение (решение ведущей 2026-12-04,
+#: местная проба Г 2026-12-04T08:40Z).
+OTHERWISE = "compose читает иначе — `$`, кавычки, края или ` #`: поправь значение в файле"
+UNEQUAL = "не совпадает с файлом сервера — нужен `up`"
+#: Так docker пишет привязку «на всех адресах» без адреса.
+ALL_HOSTS = "0.0.0.0"
+#: Ключ снимка выката — 16 знаков sha256 имени, как у `neighbor_snapshot`.
+SNAP_KEY_RE = re.compile(r"[0-9a-f]{16}")
+
+
+class Ours(NamedTuple):
+    """Наш контейнер для сверки по Id: окружение — только в памяти, не в журнал и не в вывод."""
+
+    env: dict[str, str]
+    image: str
+    exit: int
+    status: str
+
+
+def ours_inspected(ctx: Context, found: Mapping[str, Container]) -> dict[str, Ours]:
+    """Окружение, Id образа и исход наших контейнеров — по их Id, сервис → запись."""
+    if not found:
+        return {}
+    ids = [item.id for item in found.values()]
+    done = ctx.runner.run(("docker", "container", "inspect", "--format", OURS_FORMAT, *ids))
+    if done.code:
+        raise RefusedError(f"docker container inspect: код {done.code} — запустить руками")
+    try:
+        rows = [json.loads(line) for line in done.out.splitlines() if line.strip()]
+        by_id = {
+            str(row["id"]): Ours(
+                {n: v for n, _, v in (str(item).partition("=") for item in row["env"] or [])},
+                str(row["image"]),
+                int(row["exit"]),
+                str(row["status"]),
+            )
+            for row in rows
+        }
+        return {service: by_id[item.id] for service, item in found.items()}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise RefusedError(
+            "ответ docker container inspect не разобран — сверить версию docker с записями тестов"
+        ) from None
+
+
+def stack_values(ctx: Context, images: Env) -> dict[str, Any]:
+    """Сервисы итогового конфига с подстановками: файл сервера compose читает сам — `.env`
+    каталога проекта, образы — окружением, как у `up`; ответ только в памяти, в ход — имена
+    (A183)."""
+    done = ctx.runner.run((*compose_head(ctx), "config", "--format", "json"), env=images)
+    if done.code:
+        raise RefusedError(f"docker compose config: код {done.code} — запустить руками")
+    config = parsed(done.out)
+    if not isinstance(config, dict) or not isinstance(config.get("services"), dict):
+        raise RefusedError("ответ docker compose config не разобран — сверить с записями тестов")
+    return dict(config["services"])
+
+
+def environment(item: Mapping[str, Any]) -> dict[str, str]:
+    """`environment` сервиса конфига — карта; форма списка «ИМЯ=значение» — тоже (L52)."""
+    env = item.get("environment") or {}
+    if isinstance(env, list):
+        return {n: v for n, _, v in (str(row).partition("=") for row in env)}
+    return {str(name): "" if value is None else str(value) for name, value in env.items()}
+
+
+def unescaped(value: str) -> str:
+    """Значение итогового конфига: ответ `config --format json` удваивает `$` (проба Г)."""
+    return value.replace("$$", "$")
+
+
+def file_names(raw: Mapping[str, Any]) -> dict[str, dict[str, tuple[tuple[str, ...], bool]]]:
+    """Карта сверки 6 из конфига без подстановок (`stack_config`): сервис → переменная
+    контейнера → имена файла сервера по `VARIABLE_RE` и «значение целиком — одно `${ИМЯ…}`»;
+    литерал — имён нет (решение ведущей 2026-12-03)."""
+    return {
+        service: {
+            var: (
+                tuple(dict.fromkeys(m[0] or m[3] for m in VARIABLE_RE.findall(value))),
+                bool(WHOLE_RE.fullmatch(value)),
+            )
+            for var, value in environment(item or {}).items()
+        }
+        for service, item in raw.items()
+    }
+
+
+def digest(value: str) -> str:
+    """Отпечаток значения — только в процессе: не печатается и не пишется (A183)."""
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def health_check(services: Mapping[str, Any], found: Mapping[str, Container]) -> Line:
+    """Сверка 1 (A190): сервисы с проверкой здоровья без `disable` — из итогового конфига, не
+    списком в коде; каждый запущен и `healthy`."""
+    want = [
+        name
+        for name, item in sorted(services.items())
+        if (check := (item or {}).get("healthcheck")) and not check.get("disable")
+    ]
+    reasons = [
+        f"{name} — {found[name].health}" if name in found else f"{name} — нет контейнера"
+        for name in want
+        if name not in found or found[name].health != "healthy"
+    ]
+    return verdict("здоровье", reasons, f"ок — здоровы {len(want)} из {len(want)}")
+
+
+def migrate_check(live: Mapping[str, Ours]) -> Line:
+    """Сверка 2 (A190): контейнер migrate стека вышел с кодом 0."""
+    if "migrate" not in live:
+        return verdict("migrate", ["контейнера migrate нет"])
+    item = live["migrate"]
+    if item.status != "exited":
+        return verdict("migrate", [f"не вышел — {item.status}"])
+    return verdict("migrate", [f"вышел с кодом {item.exit}"] if item.exit else [])
+
+
+def image_check(
+    ctx: Context,
+    services: Mapping[str, Any],
+    live: Mapping[str, Ours],
+    rehearsal: bool,
+) -> Line:
+    """Сверка 3 (A190; A544): Id образа каждого нашего контейнера — Id образа по ссылке
+    итогового конфига; ссылка — по дайджесту, метка — только в репетиции."""
+    reasons = []
+    for service, item in sorted(live.items()):
+        ref = str((services.get(service) or {}).get("image", ""))
+        if not image_fits(ref, rehearsal):
+            reasons.append(f"у {service} ссылка образа не по дайджесту")
+            continue
+        done = ctx.runner.run(("docker", "image", "inspect", "--format", "{{.Id}}", ref))
+        if done.code or done.out.strip() != item.image:
+            reasons.append(f"у {service} Id образа — не образ по ссылке конфига")
+    return verdict("образы", reasons)
+
+
+def revision_check(ctx: Context, services: Mapping[str, Any], images: Env) -> Line:
+    """Сверка 4 (A190): `alembic_version` через сокет db против `alembic heads` образа backend —
+    голова ровно одна; не прочитано, голов не одна или ответ пуст — красная."""
+    text, said = revision(ctx, images)
+    ref = str((services.get("migrate") or {}).get("image", ""))
+    flags = ("--rm", "--pull", "never", "--network", "none", "--read-only", "--name", HEADS_NAME)
+    done = one_off(ctx, HEADS_NAME, ("docker", "run", *flags, ref, "alembic", "heads"))
+    heads = [] if done.code else HEAD_RE.findall(done.out)
+    read = text != "не прочитана\n"
+    reasons = [] if read else [said]
+    if done.code:
+        reasons.append(f"alembic heads: код {done.code}")
+    elif len(heads) != 1:
+        reasons.append(f"голов в образе {len(heads)} — нужна одна")
+    elif read and text.split() != heads:
+        reasons.append("ревизия базы не равна heads образа")
+    return verdict("ревизия", reasons, f"ок — {heads[0]}" if not reasons else "ок")
+
+
+def mode_check(live: Mapping[str, Ours]) -> Line:
+    """Сверка 5 (A190): у api и migrate `APP_ENV=prod` и `LOG_FORMAT=json`."""
+    reasons = [
+        f"у {service} нет {name}={value}"
+        for service in MODE_SERVICES
+        for name, value in MODE_ENV.items()
+        if (live[service].env.get(name) if service in live else None) != value
+    ]
+    return verdict("режим", reasons)
+
+
+def env_check(
+    services: Mapping[str, Any],
+    names: Mapping[str, Mapping[str, tuple[tuple[str, ...], bool]]],
+    live: Mapping[str, Ours],
+    values: Env,
+    owners: Sequence[str],
+) -> tuple[Line, list[str]]:
+    """Сверка 6 (A191): отпечаток значения итогового конфига против окружения контейнера, имя —
+    файла сервера. У имён «задаёт владелец», что доходят до api целым `${ИМЯ…}`, — ещё сырое
+    значение файла против окружения api: равно — строка «<ИМЯ> дошёл до api», нет — compose читает
+    файл иначе (три исхода — решение ведущей 2026-12-04)."""
+    reasons: list[str] = []
+    reached: set[str] = set()
+    for service, item in sorted(live.items()):
+        mapped = names.get(service, {})
+        for var, value in sorted(environment(services.get(service) or {}).items()):
+            own, whole = mapped.get(var, ((), False))
+            have = item.env.get(var)
+            if have is None or digest(unescaped(value)) != digest(have):
+                why = f"{', '.join(own)} {UNEQUAL}" if own else f"{var} не совпадает с конфигом"
+                reasons.append(f"у {service} значение {why}")
+            elif service == "api" and whole and own[0] in owners and own[0] in values:
+                if digest(values[own[0]]) == digest(have):
+                    reached.add(own[0])
+                else:
+                    reasons.append(f"у api значение {own[0]} в файле сервера {OTHERWISE}")
+    lines = [f"{name} дошёл до api" for name in owners if name in reached]
+    return verdict("окружение", reasons), lines
+
+
+def ss_rows(runner: Runner) -> list[tuple[str, str]]:
+    """Слушающие адреса машины (`ss -ltnH`): адрес и порт — четвёртое поле, ширина плавает."""
+    done = runner.run(("ss", "-ltnH"))
+    if done.code:
+        raise RefusedError(f"ss: код {done.code} — запустить руками")
+    rows = [row.split() for row in done.out.splitlines() if row.strip()]
+    parts = (row[3].rpartition(":") if len(row) > 3 else ("", "", "") for row in rows)
+    pairs = [(host, port) for host, _sep, port in parts]
+    if not all(PORT_RE.fullmatch(port) for _host, port in pairs):
+        raise RefusedError("ответ ss не разобран — сверить с записями тестов")
+    return pairs
+
+
+def port_check(ctx: Context, found: Mapping[str, Container], web_port: str) -> Line:
+    """Сверка 7 (A193, первая строка): порт опубликован только у web — на `127.0.0.1` и
+    `WEB_PORT`; на хосте `WEB_PORT` слушает только петля; не слушает никто — красная."""
+    reasons = []
+    for service, item in sorted(found.items()):
+        binds = [
+            bind
+            for rows in item.ports.values()
+            if isinstance(rows, list)
+            for bind in rows
+            if isinstance(bind, dict)
+        ]
+        if service != "web":
+            reasons += [f"у {service} опубликован порт"] if binds else []
+            continue
+        reasons += [] if binds else ["у web порт не опубликован"]
+        for bind in binds:
+            host = str(bind.get("HostIp") or ALL_HOSTS)
+            reasons += [] if host == "127.0.0.1" else [f"web опубликован на {host}"]
+            reasons += [] if str(bind.get("HostPort")) == web_port else ["web — не на WEB_PORT"]
+    hosts = [host for host, port in ss_rows(ctx.runner) if port == web_port]
+    reasons += [] if hosts else ["WEB_PORT никто не слушает"]
+    reasons += [f"WEB_PORT слушает {host}" for host in hosts if host not in LOOPBACK_HOSTS]
+    return verdict("порты", reasons)
+
+
+def tree_check(ctx: Context) -> Line:
+    """Сверка 8 (A183, вторая строка): `git status --porcelain` в каталоге сервера — пусто."""
+    changed = [row[3:] for row in git(ctx, "status", "--porcelain").splitlines()]
+    reasons = [f"правки: {', '.join(changed)}"] if changed else []
+    return verdict("дерево", reasons, "ок — правок нет")
+
+
+class SnapshotError(RefusedError):
+    """Снимок выката соседа не прочитан."""
+
+
+def neighbor_record(snap: Snapshot) -> dict[str, Any]:
+    """Запись снимка выката (A545): по sha256 имени — Id, `StartedAt`, `RestartCount`, здоровье;
+    коды — по номеру адреса; имён, адресов и отпечатков значений нет."""
+    return {"codes": list(snap.codes), "seen": {key: list(row) for key, row in snap.seen.items()}}
+
+
+def write_neighbor(ctx: Context, snap: Snapshot) -> None:
+    """Снимок выката — временным файлом 600 и `os.replace` (`Files.write`)."""
+    ctx.files.write(ctx.paths.neighbor, canonical(neighbor_record(snap)).encode())
+
+
+def snapshot_fits(raw: Any) -> bool:
+    """Поля снимка выката — свои и своего вида."""
+    if not isinstance(raw, dict) or set(raw) != {"codes", "seen"}:
+        return False
+    codes, seen = raw["codes"], raw["seen"]
+    if not isinstance(codes, list) or not all(type(c) is int for c in codes):
+        return False
+    return isinstance(seen, dict) and all(
+        SNAP_KEY_RE.fullmatch(key)
+        and isinstance(row, list)
+        and len(row) == len(SNAPSHOT_FIELDS)
+        and isinstance(row[0], str)
+        and isinstance(row[1], str)
+        and type(row[2]) is int
+        and isinstance(row[3], str)
+        for key, row in seen.items()
+    )
+
+
+def read_neighbor(ctx: Context) -> Snapshot | None:
+    """Снимок выката — строго, как история (A422): свой обычный файл, владелец — тот же, 600,
+    UTF-8, каноническая запись своих полей; файла нет — `None`."""
+    try:
+        text, info = ctx.files.read(ctx.paths.neighbor)
+    except FileNotFoundError:
+        return None
+    except UnicodeDecodeError:
+        raise SnapshotError("не UTF-8") from None
+    except RefusedError as exc:  # не обычный файл или ссылка
+        raise SnapshotError(str(exc)) from None
+    except OSError as exc:
+        raise SnapshotError(type(exc).__name__) from None
+    if stat.S_IMODE(info.st_mode) & 0o077:
+        raise SnapshotError("права шире 600 — chmod 600")
+    if info.st_uid != ctx.owner:
+        raise SnapshotError("владелец не root — chown root")
+    try:
+        raw = json.loads(text)
+    except ValueError:
+        raise SnapshotError("не JSON") from None
+    if not snapshot_fits(raw):
+        raise SnapshotError("поля не того вида")
+    if canonical(raw) != text:
+        raise SnapshotError("не каноническая запись")
+    seen = {key: (row[0], row[1], row[2], row[3]) for key, row in raw["seen"].items()}
+    return Snapshot(seen, tuple(raw["codes"]))
+
+
+def neighbor_check(ctx: Context, urls: str, start: Snapshot) -> tuple[Line, str]:
+    """Сверка 9 (A186, первая строка; A545): сосед конца сверки против снимка выката; строка
+    хода — подписанным текстом."""
+    end = neighbor_snapshot(ctx, urls)
+    try:
+        saved = read_neighbor(ctx)
+    except SnapshotError as exc:
+        text = f"снимок выката не прочитан — {exc}"
+        return ("сосед", text, True), text
+    if saved is None:
+        found = compare(start, end)
+        text = f"снимка выката нет — сосед сверен за время verify; {found.line}"
+    elif len(saved.codes) != len(end.codes):
+        found = compare(Snapshot(saved.seen, start.codes), end)
+        text = f"адресов соседа другое число — коды сверены за время verify; {found.line}"
+    else:
+        found = compare(saved, end)
+        text = found.line.replace("снимок соседа:", "снимок соседа с выката:", 1)
+    return ("сосед", text, found.red), text
+
+
+def verify_lines(ctx: Context, rep: Report, env: EnvFile, rehearsal: bool) -> list[str]:
+    """Девять сверок `verify` (6в-3) — строки в ход, без своей сессии: `cmd_verify` оборачивает
+    её в `session`, `cmd_up` зовёт внутри своей и замок заново не берёт; только читает.
+    Возвращает темы красных строк."""
+    urls = env.values.get("NEIGHBOR_HEALTH_URLS", "")
+    start = neighbor_snapshot(ctx, urls)
+    images = images_env([env.values.get(name, "") for name in IMAGES])
+    services, raw = stack_values(ctx, images), stack_config(ctx)[1]["services"]
+    found = our_containers(ctx)
+    live = ours_inspected(ctx, found)
+    owners = marked(server_block(ctx.files, ctx.paths), BY_OWNER)
+    environ, reached = env_check(services, file_names(raw), live, env.values, owners)
+    lines = [
+        health_check(services, found),
+        migrate_check(live),
+        image_check(ctx, services, live, rehearsal),
+        revision_check(ctx, services, images),
+        mode_check(live),
+        environ,
+        port_check(ctx, found, env.values.get("WEB_PORT", "")),
+        tree_check(ctx),
+    ]
+    for topic, text, _bad in lines:
+        rep.line(f"{topic}: {text}")
+        for line in reached if topic == "окружение" else ():
+            rep.line(line)
+    neighbor, shown = neighbor_check(ctx, urls, start)
+    rep.line(shown)
+    lines.append(neighbor)
+    red = [topic for topic, _text, bad in lines if bad]
+    rep.line(f"сверено строк: {len(lines)}, красных: {len(red)}")
+    return red
+
+
+def cmd_verify(ctx: Context, args: argparse.Namespace) -> int:
+    """`verify` (6в-3): девять сверок стека после выката; только читает; замок — тот же, что у
+    `up`: во время чужого выката — отказ сразу. Репетиция — только на машине джобы CI, иначе
+    отказ до первой команды (A544)."""
+    with session(ctx, "verify") as rep:
+        rehearsal = rehearsal_on(args)
+        if args.rehearsal and not rehearsal:
+            raise RefusedError("вход: режим репетиции — только на машине джобы CI")
+        env = read_env(ctx.files, ctx.paths.env_file)
+        if red := verify_lines(ctx, rep, env, rehearsal):
+            raise RefusedError(f"сверка красная: {', '.join(red)} — нужен `up` или разбор")
+    return 0
+
+
 COMMANDS: dict[str, tuple[Callable[[Context, argparse.Namespace], int], str]] = {
     "check": (cmd_check, "предполётная проверка: файл сервера, имена, порт, подсеть, ресурсы"),
     "last": (cmd_last, "последний журнал хода и идёт ли выкат"),
+    "verify": (
+        cmd_verify,
+        "сверка выката: здоровье, migrate, образы, ревизия, режим, окружение, порты, дерево, сосед",
+    ),
     "env-init": (cmd_env_init, "файл окружения сервера, мастер-ключ и каталог входящих"),
     "put-secret": (cmd_put_secret, "секреты владельца из входящего файла в файл сервера"),
     "up": (
@@ -2073,6 +2470,7 @@ COMMANDS: dict[str, tuple[Callable[[Context, argparse.Namespace], int], str]] = 
 #: Аргументы команд: имя (`--…` — флаг, без него — позиционный) и что это.
 ARGUMENTS: dict[str, tuple[tuple[str, str], ...]] = {
     "put-secret": (("file", "входящий файл из каталога входящих"),),
+    "verify": (("--rehearsal", "репетиция на машине джобы CI: метка образа прогона"),),
     "up": (
         ("sha", "полный SHA выката — 40 знаков hex"),
         ("--backend-digest", "дайджест образа backend из итога публикации"),
