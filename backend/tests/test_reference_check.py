@@ -224,7 +224,7 @@ def test_a404_a_file_with_priority_pages_is_good(seed: Seed, check: Run) -> None
 
 
 def test_check_of_priority_pages_without_revisions_answers_whole(seed: Seed, check: Run) -> None:
-    """Сверх строки A404, источник — ответ `check` по A304 Ч2.1 (`spec.md:249` архива
+    """Без номера примера, источник — ответ `check` по A304 Ч2.1 (`spec.md:249` архива
     `2026-11-26-ch2-01-thresholds`) и готовая команда `load` по A311 Ч2.1б (`spec.md:180` архива
     `2026-11-27-ch2-01b-reference-write`): редакций нет, `check` Ф2 Ч2.1в — весь вывод: «файл годен
     …», «новых строк 6», готовая команда и знак Т(0); поток ошибок пуст."""
@@ -250,10 +250,11 @@ def test_a405_a_move_to_priority_pages_is_named_in_words(seed: Seed, check: Run)
 
 
 def test_check_names_only_the_move_and_signs_revision_1(seed: Seed, check: Run) -> None:
-    """Сверх строки A405, источник — ответ `check` по A304 Ч2.1 (`spec.md:250` архива
+    """Без номера примера, источник — ответ `check` по A304 Ч2.1 (`spec.md:250` архива
     `2026-11-26-ch2-01-thresholds`) и готовая команда `load` по A311 Ч2.1б (`spec.md:180` архива
-    `2026-11-27-ch2-01b-reference-write`): при той же редакции `check` Ф2 — весь вывод: «файл годен
-    …», две смены области, других перемен нет, готовая команда и знак Т(1); поток ошибок пуст."""
+    `2026-11-27-ch2-01b-reference-write`): активна редакция из Ф2 Ч2.1в, где у `93` и `94`
+    область — выборка; `check` Ф2 — весь вывод: «файл годен …», две смены области, других перемен
+    нет, готовая команда и знак Т(1); поток ошибок пуст."""
     seed({"rows": AS_SAMPLE, "number": 1})
     assert check(FV2) == (0, NL.join([GOOD.format(6), *MOVED, *tail(FV2, 1)]), "")
 

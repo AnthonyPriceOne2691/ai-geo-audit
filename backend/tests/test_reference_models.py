@@ -364,7 +364,7 @@ async def test_a407_priority_pages_come_with_0007_and_again_after_a_downgrade(
 
 
 async def test_the_downgrade_of_0007_brings_back_three_scopes() -> None:
-    """Сверх строки A407, источник — In scope п. 3 спеки Ч2.1в: откат ревизии `0007` — снова три
+    """Без номера примера, источник — In scope п. 3 спеки Ч2.1в: откат ревизии `0007` — снова три
     значения. С пустой схемы `upgrade head`, затем откат на `0006` — голова `0006`, проверка
     области — три прежних значения в прежнем порядке."""
     await dbtools.empty_schema(dbtools.own_url())
