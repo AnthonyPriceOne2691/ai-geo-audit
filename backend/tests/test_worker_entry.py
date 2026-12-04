@@ -29,6 +29,7 @@ from rq.worker import base as rq_base
 from ai_geo_audit import config
 from ai_geo_audit.queue.contract import JOB_TIMEOUT_SECONDS, AuditQueue, audit_queue
 from ai_geo_audit.worker import service
+from ai_geo_audit.worker.jobs import AuditJob
 
 LISTENING = "воркер: слушаю очередь audits"
 #: Годный боевой адрес базы для процесса `worker` (роль `audit_app`, пароль длиннее 12 знаков).
@@ -117,13 +118,17 @@ def test_a500_rq_client_socket_outlasts_the_blocking_wait() -> None:
 
 
 def test_a500_worker_takes_the_contract_queue_in_json() -> None:
-    """A500: воркер очереди `audits` — на объекте договора: класс `AuditQueue`, сериализатор JSON у
-    очереди и у воркера, признак жизни — по `worker_ttl` 60 с."""
+    """A500: воркер очереди `audits` — на объекте договора: класс `AuditQueue` с классом задачи из
+    списка `AuditJob` (их же берёт уборка реестров, A507 (5)) и у очереди, и у воркера (срок задачи
+    без срока, A508 (3)); сериализатор JSON у очереди и у воркера; признак жизни — по `worker_ttl`
+    60 с и раз в 30 с под задачей."""
     client = redistools.client(redistools.session_db())
     worker = service.build(client)
-    queues = [(type(q), q.name, q.serializer) for q in worker.queues]
-    assert queues == [(AuditQueue, "audits", JSONSerializer)]
+    queues = [(type(q), q.name, q.serializer, q.job_class) for q in worker.queues]
+    assert queues == [(AuditQueue, "audits", JSONSerializer, AuditJob)]
+    assert (worker.queue_class, worker.job_class) == (AuditQueue, AuditJob)
     assert (worker.serializer, worker.worker_ttl) == (JSONSerializer, 60)
+    assert worker.job_monitoring_interval == 30
 
 
 def test_a508_job_through_the_contract_carries_the_contract_term() -> None:

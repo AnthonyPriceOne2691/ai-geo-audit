@@ -24,8 +24,9 @@ FORKS = (
     "open(sys.argv[1], 'w').write(str(child))\n"
     "time.sleep(60)\n"
 )
-#: Спящий процесс, которого `pgrep -f ai_geo_audit.worker` видит по командной строке.
+#: Спящие процессы, которых уборка видит по командной строке: как вход и как обвязка.
 SLEEPS = ("-c", "import time; time.sleep(60)", "ai_geo_audit.worker")
+SLEEPS_AS_HARNESS = ("-c", "import time; time.sleep(60)", "tests/worker_jobs.py")
 #: Адрес очереди без пароля: окружение его только переносит (A122 — пароль в адресе не нужен).
 QUEUE_URL = "redis://127.0.0.1:1/0"
 
@@ -53,9 +54,9 @@ def written(note: Path, limit: float = 10) -> int:
     raise AssertionError("потомок не записал номер")
 
 
-def sleeper(owner: str) -> subprocess.Popen[bytes]:
+def sleeper(owner: str, argv: tuple[str, ...] = SLEEPS) -> subprocess.Popen[bytes]:
     env = {"PATH": os.environ.get("PATH", ""), workertools.OWNER: owner}
-    return subprocess.Popen([sys.executable, *SLEEPS], env=env, start_new_session=True)
+    return subprocess.Popen([sys.executable, *argv], env=env, start_new_session=True)
 
 
 def test_stop_takes_the_worker_and_its_task_process_in_its_own_group(tmp_path: Path) -> None:
@@ -74,19 +75,21 @@ def test_stop_takes_the_worker_and_its_task_process_in_its_own_group(tmp_path: P
 
 
 def test_sweep_takes_only_the_workers_of_this_owner() -> None:
-    """Уборка снимает процессы `ai_geo_audit.worker` с меткой этого процесса тестов, чужие — нет."""
+    """Уборка снимает воркеры тестов — вход и обвязку — с меткой этого процесса тестов, чужие —
+    нет."""
     mine = sleeper(workertools.label())
+    harness = sleeper(workertools.label(), SLEEPS_AS_HARNESS)
     foreign = sleeper(workertools.label("чужая копия|1"))
     try:
         time.sleep(0.3)
         taken = workertools.sweep()
-        assert mine.wait(timeout=5) == -signal.SIGKILL
+        assert mine.wait(timeout=5) == harness.wait(timeout=5) == -signal.SIGKILL
         assert foreign.poll() is None
     finally:
-        for process in (mine, foreign):
+        for process in (mine, harness, foreign):
             process.kill()
             process.wait(timeout=5)
-    assert taken == [mine.pid]
+    assert sorted(taken) == sorted([mine.pid, harness.pid])
 
 
 def test_worker_env_is_whole_and_marked(monkeypatch: pytest.MonkeyPatch) -> None:

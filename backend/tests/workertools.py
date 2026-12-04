@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import json
 import os
 import signal
 import subprocess
@@ -28,6 +29,10 @@ OWNER = "AGA_TEST_WORKER_OWNER"
 #: Р53: rq форкает процесс задачи — на macOS переменная форк-безопасности, в Linux её нет.
 FORK_SAFETY = {"OBJC_DISABLE_INITIALIZE_FORK_SAFETY": "YES"} if sys.platform == "darwin" else {}
 COMMAND = (sys.executable, "-B", "-m", "ai_geo_audit.worker")
+#: Обвязка тестов (A502–A508): пробные задачи в списке воркера и тот же `main()` входа.
+HARNESS = (sys.executable, "-B", str(Path(__file__).with_name("worker_jobs.py")))
+#: Воркеры тестов по командной строке — вход и обвязка (`pgrep -f`, расширенное выражение).
+WORKER_COMMANDS = "ai_geo_audit[.]worker|worker_jobs[.]py"
 #: Реестр воркеров очереди договора: rq держит в нём ключи регистраций (`rq:workers:<очередь>`).
 WORKERS_KEY = "rq:workers:audits"
 #: `ps` и `pgrep` — с `LC_ALL=C` (L116).
@@ -59,13 +64,31 @@ def worker_env(redis_url: str, master_key: str) -> dict[str, str]:
     return env | {k: v for k, v in os.environ.items() if k == "PYTHONPATH" or "COVERAGE_" in k}
 
 
-def start(env: dict[str, str], logs: Path) -> subprocess.Popen[bytes]:
+def start(
+    env: dict[str, str], logs: Path, command: tuple[str, ...] = COMMAND
+) -> subprocess.Popen[bytes]:
     """Воркер в своём сеансе: сигнал — главному процессу, снятие — группе (L85). Вывод — в файлы
     `<logs>.out` и `<logs>.err`: трубу, которую никто не читает, процесс переполнил бы."""
     with logs.with_suffix(".out").open("wb") as out, logs.with_suffix(".err").open("wb") as err:
         return subprocess.Popen(
-            COMMAND, cwd=dbtools.BACKEND, env=env, stdout=out, stderr=err, start_new_session=True
+            command, cwd=dbtools.BACKEND, env=env, stdout=out, stderr=err, start_new_session=True
         )
+
+
+def output(logs: Path) -> str:
+    """Весь вывод воркера: stdout, затем stderr."""
+    return logs.with_suffix(".out").read_text("utf-8") + logs.with_suffix(".err").read_text("utf-8")
+
+
+def messages(logs: Path) -> list[str]:
+    """Тексты записей журнала воркера — поле `message` строк JSON; строка не JSON — как есть."""
+    found: list[str] = []
+    for line in output(logs).splitlines():
+        try:
+            found.append(str(json.loads(line)["message"]))
+        except (ValueError, KeyError, TypeError):
+            found.append(line)
+    return found
 
 
 def registrations(client: redis.Redis) -> list[dict[bytes, bytes]]:
@@ -132,11 +155,11 @@ def environ(pid: int) -> str:
 
 
 def sweep(owner: str | None = None) -> list[int]:
-    """Уборка: SIGKILL каждому процессу `ai_geo_audit.worker` с меткой владельца `owner` (по
-    умолчанию — этот процесс тестов). → номера снятых."""
+    """Уборка: SIGKILL каждому воркеру тестов (вход и обвязка, с процессами задачи) с меткой
+    владельца `owner` (по умолчанию — этот процесс тестов). → номера снятых."""
     mark = f"{OWNER}={label(owner)}"
     found = subprocess.run(
-        ["pgrep", "-f", "ai_geo_audit.worker"],
+        ["pgrep", "-f", WORKER_COMMANDS],
         capture_output=True,
         text=True,
         check=False,
