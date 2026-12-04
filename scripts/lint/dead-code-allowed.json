@@ -3,5 +3,6 @@
   "backend/src/ai_geo_audit/reference/models.py::RULES_MODEL": "член перечисления способа проверки: значение приходит строкой из файла справочника и базы (`enum_column`, A16), по имени код способы не различает",
   "backend/src/ai_geo_audit/reference/models.py::MODEL": "член перечисления способа проверки: значение приходит строкой из файла справочника и базы (`enum_column`, A16), по имени код способы не различает",
   "backend/src/ai_geo_audit/reference/models.py::PLATFORMS": "член перечисления способа проверки: значение приходит строкой из файла справочника и базы (`enum_column`, A16), по имени код способы не различает",
-  "backend/src/ai_geo_audit/reference/models.py::EXTERNAL": "член перечисления способа проверки: значение приходит строкой из файла справочника и базы (`enum_column`, A16), по имени код способы не различает"
+  "backend/src/ai_geo_audit/reference/models.py::EXTERNAL": "член перечисления способа проверки: значение приходит строкой из файла справочника и базы (`enum_column`, A16), по имени код способы не различает",
+  "backend/src/ai_geo_audit/queue/contract.py::LONGEST_STEP_SECONDS": "предел шага договора (спека Ч3.2а, «Предел шага», В4): его берут правило `stop-grace` Ч3.2б и шаги поставок Ч4.x; в Ч3.2а кода, что его зовёт, нет"
 }
