@@ -1,5 +1,5 @@
-"""Выдуманный справочник тестов — Ф и Ф2 спеки Ч2.1: файл, манифест к нему и помощник сырых
-вставок редакции.
+"""Выдуманный справочник тестов — Ф и Ф2 спеки Ч2.1, Ф2 спеки Ч2.1в: файл, манифест к нему и
+помощник сырых вставок редакции.
 
 Коды — 90–99: в настоящем справочнике таких нет (A303). Тексты — слова-заглушки. Редакции до
 записи под тестом ставит помощник сырыми вставками, мимо кода сервиса.
@@ -75,6 +75,10 @@ CHANGED: dict[str, dict[str, Any]] = {
     "93": {"norm": "другая норма 93"},
 }
 SAMPLE2 = [item | CHANGED.get(item["code"], {}) for item in SAMPLE] + [row("95")]
+#: Ф2 Ч2.1в (A404–A413) — образец формата 2: строки Ф, у `93` и `94` — приоритетные страницы с
+#: долей 30. Имя `SAMPLE2` занято вторым файлом Ч2.1.
+PRIORITY = {"scope": "priority", "share_percent": Decimal("30")}
+SAMPLE_V2 = [item | (PRIORITY if item["code"] in ("93", "94") else {}) for item in SAMPLE]
 
 _REVISION = (
     "INSERT INTO reference_revisions (number, status, source, based_on_id, file_sha256,"
@@ -162,8 +166,8 @@ def empty() -> None:
 
 
 def document(rows: Sequence[Mapping[str, Any]] = SAMPLE, **top: Any) -> dict[str, Any]:
-    """Документ формата 1: строки (по умолчанию Ф), снимок Ф; правки верхнего уровня — `top`."""
-    return {"format": 1, "source_date": SNAPSHOT.isoformat(), "rows": list(rows)} | top
+    """Документ формата 2: строки (по умолчанию Ф), снимок Ф; правки верхнего уровня — `top`."""
+    return {"format": 2, "source_date": SNAPSHOT.isoformat(), "rows": list(rows)} | top
 
 
 def _number(value: object) -> int | float:
@@ -179,9 +183,9 @@ def dump(doc: object) -> bytes:
 
 
 def manifest_of(data: bytes, rows: int, **changes: Any) -> dict[str, Any]:
-    """Манифест байтов файла: формат 1, число строк, sha256, дата снимка; правки — `changes`."""
+    """Манифест байтов файла: формат 2, число строк, sha256, дата снимка; правки — `changes`."""
     sha = hashlib.sha256(data).hexdigest()
-    return {"format": 1, "rows": rows, "sha256": sha, "source_date": SNAPSHOT.isoformat()} | changes
+    return {"format": 2, "rows": rows, "sha256": sha, "source_date": SNAPSHOT.isoformat()} | changes
 
 
 def files(tmp_path: Path, data: bytes, manifest: Mapping[str, Any]) -> tuple[str, str]:

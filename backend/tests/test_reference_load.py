@@ -1,7 +1,7 @@
-"""Запись справочника файлом (A309, A311, A313, A314): `load` и `status` — в процессе теста через
-`main` и подпроцессом, как в бою; гонки — записи на своих соединениях, замок держит соединение
-теста, ожидание видно в `pg_locks`. Редакции до записи ставит помощник сырых вставок; после теста
-таблицы справочника пусты. Знаки вне ASCII — через `chr` (L128)."""
+"""Запись справочника файлом (A309, A311, A313, A314, A411, A412): `load` и `status` — в процессе
+теста через `main` и подпроцессом, как в бою; гонки — записи на своих соединениях, замок держит
+соединение теста, ожидание видно в `pg_locks`. Редакции до записи ставит помощник сырых вставок;
+после теста таблицы справочника пусты. Знаки вне ASCII — через `chr` (L128)."""
 
 from __future__ import annotations
 
@@ -32,17 +32,30 @@ from reference_sample import (
     manifest_of,
     revisions,
 )
+from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from test_alerts_commands import process_env
-from test_reference_check import COMMAND, DEFAULT, EDITED, F2, GONE, NL, STARTUP, F, sign, with92
+from test_reference_check import (
+    COMMAND,
+    DEFAULT,
+    EDITED,
+    F2,
+    FV2,
+    GONE,
+    NL,
+    STARTUP,
+    F,
+    sign,
+    with92,
+)
 from test_reference_file import MP, Cap, in_prod, quiet
 
 from ai_geo_audit import config
 from ai_geo_audit.reference import __main__ as command
 from ai_geo_audit.reference import file, store
 from ai_geo_audit.reference.file import UNITS
-from ai_geo_audit.storage import locks
+from ai_geo_audit.storage import build_engine, locks
 
 Cli = Callable[..., tuple[int, str, str]]
 #: Отказ `load` без знака или со знаком не того вида (A309).
@@ -264,6 +277,35 @@ def test_a311_status_names_an_edit_and_refuses_an_empty_reference(capsys: Cap) -
     revisions(*EDIT_OVER_1)
     line = f"правка на основе 1, строк 6, порогов 1, записана {state(when=2)[2]}"
     assert status(capsys) == (0, f"редакция 2 активна: {line}" + NL, "")
+
+
+PRIORITY_ROWS = (
+    "SELECT code, scope, share_percent FROM reference_checks WHERE scope = 'priority'"
+    " ORDER BY position"
+)
+
+
+async def _priority_rows() -> list[tuple[Any, ...]]:
+    conn = await asyncpg.connect(dbtools._raw(dbtools.own_url()))
+    try:
+        return [tuple(row) for row in await conn.fetch(PRIORITY_ROWS)]
+    finally:
+        await conn.close()
+
+
+def test_a411_load_writes_priority_pages_with_their_share(cli: Cli, capsys: Cap) -> None:
+    """A411: пустая база; `load Ф2 --expect Т(0) --reason проба` Ч2.1в — код 0, «редакция 1
+    активна: строк 6, порогов 1» (как A311); `status` — она; в базе у `93` и `94` — приоритетные
+    страницы с долей 30."""
+    assert cli("load", FV2, *signed(FV2, 0)) == (0, WROTE.format(1, 6, 1), "")
+    code, out, err = status(capsys)
+    assert (code, out.startswith("редакция 1 активна: файл, строк 6, порогов 1,"), err) == (
+        0,
+        True,
+        "",
+    )
+    share = Decimal("30")
+    assert asyncio.run(_priority_rows()) == [("93", "priority", share), ("94", "priority", share)]
 
 
 @pytest.mark.parametrize(
@@ -511,3 +553,30 @@ async def test_a314_a_load_gives_up_on_a_held_lock_after_the_limit(
         assert (refused.value.reasons, await numbers()) == (busy, [])
     written = await store.load(committed, found, expect=(found.sha256, 0), reason="проба")
     assert (written.number, await numbers()) == (1, [(1, "active")])
+
+
+BACKEND_AND_LIMIT = "SELECT pg_backend_pid(), current_setting('lock_timeout')"
+
+
+async def backend_and_limit(engine: AsyncEngine) -> tuple[Any, ...]:
+    """Процесс соединения, что отдаёт пул, и предел ожидания замка на нём."""
+    async with engine.connect() as conn:
+        return tuple((await conn.execute(text(BACKEND_AND_LIMIT))).one())
+
+
+async def test_a412_the_lock_wait_limit_stays_inside_the_load_transaction(
+    committed: AsyncEngine,
+) -> None:
+    """A412, сверх ТЗ — долг по путям `reference/store.py:259`: пул в одно соединение; `load Ф2`
+    Ч2.1в; до и после — `pg_backend_pid()` и `current_setting('lock_timeout')`: тот же процесс,
+    предел после — как до (`0`). `_lock` ставит предел на транзакцию записи (`set_config(…,
+    true)`); на соединении пула он пережил бы фиксацию и достался бы следующей сессии."""
+    pooled = build_engine("test", url=dbtools.own_url(), pool_size=1)
+    found = file.parse(FV2)
+    try:
+        before = await backend_and_limit(pooled)
+        written = await store.load(pooled, found, expect=(found.sha256, 0), reason="проба")
+        after = await backend_and_limit(pooled)
+    finally:
+        await pooled.dispose()
+    assert (written.number, after, before[1]) == (1, before, "0")

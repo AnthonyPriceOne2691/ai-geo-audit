@@ -1,7 +1,7 @@
-"""Файл справочника, манифест и `check` до базы (A303, A305–A308): все причины за прогон своими
-словами, без значений и текстов файла (A307). Журналы и крючки — заглушкой, их держит подпроцесс
-A310; порядок шагов входа — тест ниже (L55). Знаки вне ASCII — через `chr` и `bytes` (L128);
-ожидание — целая строка «строка, код: причина» (L124)."""
+"""Файл справочника, манифест и `check` до базы (A303, A305–A308, A406): все причины за прогон
+своими словами, без значений и текстов файла (A307). Журналы и крючки — заглушкой, их держит
+подпроцесс A310; порядок шагов входа — тест ниже (L55). Знаки вне ASCII — через `chr` и `bytes`
+(L128); ожидание — целая строка «строка, код: причина» (L124)."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from typing import Any
 import dbtools
 import pytest
 from pydantic import ValidationError
-from reference_sample import SAMPLE, SAMPLE2, document, dump, files, manifest_of, row
+from reference_sample import SAMPLE, SAMPLE2, SAMPLE_V2, document, dump, files, manifest_of, row
 
 from ai_geo_audit import config
 from ai_geo_audit.reference import __main__ as command
@@ -43,10 +43,10 @@ IMPORTANCE = "важность — critical, important или low"
 COVERAGE = "охват — full, partial или no_data"
 INFINITE = "в файле NaN или Infinity — числа только конечные"
 DATE = "дата снимка — вида 2026-11-18"
-FORMAT = "формат не поддерживается — нужен 1"
+FORMAT = "формат не поддерживается — нужен 2"
 UNREADABLE = "манифест не читается или не того вида: format, rows, sha256, source_date"
 REPEATED = "повторяется поле: format"
-SCOPES = "site, pages или sample"
+SCOPES = "site, pages, sample или priority"
 P95 = R2 + "p95_ms вне пределов единицы s: 0.1–60"
 
 
@@ -116,9 +116,9 @@ FILE_CASES: list[tuple[str, bytes, str]] = [
     ("minus-infinity", SAMPLE_BYTES.replace(b"3.25", b"-Infinity"), INFINITE),
     ("extra-field", dump(document(extra=1)), "лишнее поле верхнего уровня: extra"),
     ("extra-not-latin", dump(document() | {"поле": 1}), NOT_LATIN_KEY),
-    ("no-rows", dump({"format": 1, "source_date": "2026-11-18"}), "нет поля rows"),
+    ("no-rows", dump({"format": 2, "source_date": "2026-11-18"}), "нет поля rows"),
     ("no-format-no-date", dump({"rows": SAMPLE}), "нет поля format" + NL + "нет поля source_date"),
-    ("format-2", dump(document(format=2)), "формат 2 не поддерживается — нужен 1"),
+    ("format-1", dump(document(format=1)), "формат 1 не поддерживается — нужен 2"),
     ("format-true", dump(document(format=True)), FORMAT),
     ("format-text", dump(document(format=MARK)), FORMAT),
     ("rows-empty", dump(document([])), "в файле нет строк"),
@@ -129,7 +129,7 @@ FILE_CASES: list[tuple[str, bytes, str]] = [
     ("date-number", dump(document(source_date=20261118)), DATE),
     ("date-digits-only", dump(document(source_date="20261118")), DATE),
     ("format-1000", dump(document(format=1000)), FORMAT),
-    ("repeated-top", SAMPLE_BYTES.replace(b'"format": 1,', b'"format": 1, "format": 1,'), REPEATED),
+    ("repeated-top", SAMPLE_BYTES.replace(b'"format": 2,', b'"format": 2, "format": 2,'), REPEATED),
 ]
 
 
@@ -138,14 +138,14 @@ def test_a305_a_spoilt_file_is_refused_with_its_reasons(
     check: Run, data: bytes, reasons: str
 ) -> None:
     """A305: порча файла, каждая отдельно — не UTF-8, BOM, не JSON с местом, `NaN`, лишнее поле, нет
-    `rows`, формат 2, пустые `rows` — и соседи (L53): код 1, причины целиком, вывод пуст."""
+    `rows`, формат 1, пустые `rows` — и соседи (L53): код 1, причины целиком, вывод пуст."""
     assert check(data) == (1, "", reasons + NL)
 
 
 NOT_LATIN_ROW = dump(document([*SAMPLE[:1], SAMPLE[1] | {"поле": 1}, *SAMPLE[2:]]))
 NUL = R2 + "норма — в тексте нулевой знак: база такой текст не примет"
 METHODS = R2 + "способ — rules, rules_model, model, platforms или external"
-AT_SITE = R1 + "доля — только у проверок по страницам и выборке"
+AT_SITE = R1 + "у проверки по сайту доли нет"
 NO_UNIT = {"name": "max_seconds", "value": Decimal("3.25")}
 ALMOST_LATIN = dump(document([*SAMPLE[:1], SAMPLE[1] | {"aполе": 1}, *SAMPLE[2:]]))
 BLOCK_92 = '"block": "блок 92"'
@@ -178,7 +178,7 @@ ROW_CASES: list[tuple[str, bytes, str]] = [
     ("importance-urgent", r2(importance="urgent"), R2 + IMPORTANCE),
     ("method-magic", r2(method="magic"), METHODS),
     ("coverage-maybe", r2(coverage="maybe"), R2 + COVERAGE),
-    ("scope-everywhere", r2(scope="everywhere"), R2 + "область — site, pages или sample"),
+    ("scope-everywhere", r2(scope="everywhere"), R2 + "область — " + SCOPES),
     ("share-at-site", with_row(1, share_percent=Decimal(10)), AT_SITE),
     ("sample-without-share", with_row(3, share_percent=None), R3 + "у выборки нужна доля"),
     ("pages-without-share", r2(share_percent=None), R2 + "у проверки по всем страницам нужна доля"),
@@ -250,6 +250,81 @@ def test_a305_three_spoilt_rows_give_three_reasons_in_order(check: Run) -> None:
     rows[2] |= {"coverage": "maybe"}
     reasons = [R1 + IMPORTANCE, R2 + "норма пустая", R3 + COVERAGE, ""]
     assert check(dump(document(rows))) == (1, "", NL.join(reasons))
+
+
+#: Сверх строк — входы, на которых жили порчи доли 1/4 на `aedf3fd` (verify Ч2.1в, decisions):
+#: имя, байты, поток ошибок без последнего перевода строки.
+FAR = param(value=Decimal(61))
+GAP_CASES: list[tuple[str, bytes, str]] = [
+    ("far-then-good", r2(params=[FAR, param(name="p95_ms", value=500, unit="ms")]), BOUNDS),
+    ("not-object-then-far", r2(params=[5, FAR]), R2 + "порог 1 — нужен объект" + NL + BOUNDS),
+    (
+        "name-number-then-far",
+        r2(params=[param(name=Decimal(5)), FAR]),
+        R2 + "порог 1: имя — нужен текст" + NL + BOUNDS,
+    ),
+    ("bad-name-then-far", r2(params=[param(name="Max"), FAR]), PARAM_NAME + NL + BOUNDS),
+    ("params-null", r2(params=None), R2 + "пороги — нужен список"),
+    ("no-params", without(2, "params"), R2 + "пороги — нужен список"),
+    (
+        "true-at-bad-name",
+        r2(params=[param(name="Max", value=True)]),
+        R2 + "порог 1 " + NOT_NUMBER + NL + PARAM_NAME,
+    ),
+    (
+        "repeated-at-bad-name",
+        r2(params=[param(name="Max")]).replace(b'"unit": "s"', b'"unit": "s", "unit": "s"'),
+        R2 + "порог 1: повторяется поле: unit" + NL + PARAM_NAME,
+    ),
+    ("format-0", dump(document(format=0)), "формат 0 не поддерживается — нужен 2"),
+]
+
+
+@pytest.mark.parametrize(("data", "reasons"), [pytest.param(d, r, id=i) for i, d, r in GAP_CASES])
+def test_threshold_and_format_reasons_are_complete_and_placed(
+    check: Run, data: bytes, reasons: str
+) -> None:
+    """Сверх строк, источник — A305 Ч2.1 (`spec.md:253–255` архива
+    `2026-11-26-ch2-01-thresholds`): все причины за прогон своими словами. Два порога, где у
+    первого беда, — причины обоих; `params` null и строка без `params` — отказ словами, а не
+    падение; порог с негодным именем назван по месту; `format` 0 — с номером (`file._number`)."""
+    assert check(data) == (1, "", reasons + NL)
+
+
+def v2_row(n: int, **fields: Any) -> bytes:
+    """Ф2 Ч2.1в, где у строки `n` (с 1) поля `fields`; строки 4 и 5 — приоритетные страницы."""
+    rows = [dict(item) for item in SAMPLE_V2]
+    rows[n - 1] |= fields
+    return dump(document(rows))
+
+
+R4 = "строка 4, код 93: "
+LIMIT = "доля — больше 0 и не больше 100"
+#: Порча Ф2 Ч2.1в: имя, байты, поток ошибок без последнего перевода строки.
+V2_CASES: list[tuple[str, bytes, str]] = [
+    ("format-1", dump(document(SAMPLE_V2, format=1)), "формат 1 не поддерживается — нужен 2"),
+    ("format-3", dump(document(SAMPLE_V2, format=3)), "формат 3 не поддерживается — нужен 2"),
+    ("scope-everywhere", v2_row(4, scope="everywhere"), R4 + "область — " + SCOPES),
+    (
+        "priority-without-share",
+        v2_row(4, share_percent=None),
+        R4 + "у проверки по приоритетным страницам нужна доля",
+    ),
+    ("priority-share-0", v2_row(4, share_percent=Decimal(0)), R4 + LIMIT),
+    ("priority-share-100.5", v2_row(4, share_percent=Decimal("100.5")), R4 + LIMIT),
+    ("sample-share-0", v2_row(3, share_percent=Decimal(0)), R3 + LIMIT),
+]
+
+
+@pytest.mark.parametrize(("data", "reasons"), [pytest.param(d, r, id=i) for i, d, r in V2_CASES])
+def test_a406_a_spoilt_file_with_priority_pages_is_refused_with_its_reasons(
+    check: Run, data: bytes, reasons: str
+) -> None:
+    """A406: порча Ф2 Ч2.1в, каждая отдельно — формат 1 и 3, область `everywhere`, приоритетные
+    страницы без доли, с долей 0 и 100.5; сосед — выборка с долей 0: предел доли у приоритетных
+    страниц — той же причиной, что у выборки. Код 1, причины целиком, вывод пуст; значений и
+    текстов файла нет."""
+    assert check(data) == (1, "", reasons + NL)
 
 
 GOOD_CASES = {
@@ -455,7 +530,7 @@ def test_a308_an_empty_manifest_of_the_image_is_refused_in_prod(
     tmp_path: Path, monkeypatch: MP, capsys: Cap
 ) -> None:
     """A308: в бою манифест из образа с пустым хешем (подмена) — «манифест не заполнен…»."""
-    empty = {"format": 1, "rows": 58, "sha256": "", "source_date": ""}
+    empty = {"format": 2, "rows": 58, "sha256": "", "source_date": ""}
     assert image_check(tmp_path, monkeypatch, empty) == 1
     assert capsys.readouterr() == ("", "манифест не заполнен — файла ведущей в нём ещё нет" + NL)
 
@@ -481,7 +556,7 @@ MANIFEST_CASES: dict[str, dict[str, Any]] = {
     "rows-text": {"rows": "58"},
     "extra": {"extra": 1},
 }
-GOOD_MANIFEST = {"format": 1, "rows": 58, "sha256": "a" * 64, "source_date": "2026-11-18"}
+GOOD_MANIFEST = {"format": 2, "rows": 58, "sha256": "a" * 64, "source_date": "2026-11-18"}
 
 
 @pytest.mark.parametrize("changes", list(MANIFEST_CASES.values()), ids=list(MANIFEST_CASES))
@@ -514,10 +589,10 @@ def test_a308_a_manifest_that_is_not_json_or_is_missing_is_refused(
 
 
 def test_a303_the_manifest_of_the_package_has_its_form_and_is_not_the_fixture() -> None:
-    """A303: манифест пакета — формат 1, строк 58, хеш и дата — по форме или пустые вместе (ветвь
+    """A303: манифест пакета — формат 2, строк 58, хеш и дата — по форме или пустые вместе (ветвь
     печатается, как A15); sha256 Ф — не хеш манифеста, коды Ф и Ф2 — 90–99: фикстура не та."""
     found = manifest.MANIFEST
-    assert (found.format, found.rows) == (1, 58)
+    assert (found.format, found.rows) == (2, 58)
     if found.sha256:
         print("ветвь: манифест файла ведущей")
         assert re.fullmatch("[0-9a-f]{64}", found.sha256)

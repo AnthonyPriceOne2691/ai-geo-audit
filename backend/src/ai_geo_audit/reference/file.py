@@ -1,4 +1,4 @@
-"""Файл справочника, формат 1 (A305–A307): чтение с пределом, разбор, схема и причины отказа.
+"""Файл справочника, формат 2 (A305–A307, A406): чтение с пределом, разбор, схема и причины отказа.
 
 JSON в UTF-8 без BOM: `format`, `source_date`, `rows`. Числа — точные десятичные из текста JSON:
 `NaN` и `Infinity` — отказ разбора, булево на месте числа — своя причина до схемы, равенство —
@@ -26,7 +26,7 @@ from ai_geo_audit.reference.models import Coverage, Importance, Method, Scope, U
 
 MAX_BYTES: Final = 1_048_576
 MAX_ROWS: Final = 200
-FORMAT: Final = 1
+FORMAT: Final = 2
 TEXT_MAX: Final = 4000
 NAME_MAX: Final = 200
 #: Пределы порога по единице — ответ проверяющего 2026-11-20T11:27Z.
@@ -63,6 +63,7 @@ _UNITS: Final = frozenset(Unit)
 _NEEDS_SHARE: Final = {
     Scope.PAGES: "у проверки по всем страницам нужна доля",
     Scope.SAMPLE: "у выборки нужна доля",
+    Scope.PRIORITY: "у проверки по приоритетным страницам нужна доля",
 }
 
 Text = Annotated[str, StringConstraints(min_length=1, max_length=TEXT_MAX)]
@@ -328,13 +329,13 @@ def _rules(raw: dict[str, Any]) -> list[str]:
 
 
 def _share_rules(scope: object, share: object) -> list[str]:
-    """У «сайта» доли нет, у страниц и выборки она есть — больше 0 и не больше 100."""
+    """У «сайта» доли нет, у остальных областей она есть — больше 0 и не больше 100."""
     if not (share is None or isinstance(share, Decimal)):
         return []  # не число: причину назвали схема или проверка булевых
     why = []
     if isinstance(scope, str) and scope in _SCOPES:
         if scope == Scope.SITE and share is not None:
-            why.append("доля — только у проверок по страницам и выборке")
+            why.append("у проверки по сайту доли нет")
         if scope != Scope.SITE and share is None:
             why.append(_NEEDS_SHARE[Scope(scope)])
     if isinstance(share, Decimal) and not Decimal(0) < share <= 100:
