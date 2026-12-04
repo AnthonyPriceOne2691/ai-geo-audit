@@ -197,11 +197,12 @@ _HANDLERS: Final[dict[str, Callable[[_Reader, str], None]]] = {
 }
 
 
-def parse(body: bytes, *, crawler: str, ceiling: float) -> Robots:
+def parse(body: bytes, *, crawler: str, ceiling: float, cut: bool = False) -> Robots:
     """Разбор тела robots.txt: BOM снят, начало до 512 КиБ по байтам, разрезанная пределом
-    строка не читается, битые байты — заменой."""
+    строка не читается, битые байты — заменой. `cut` — тело уже обрезал потолок ответа
+    (`guard_truncated`, [П]2): последняя строка разрезана и при длине не больше предела."""
     body = body.removeprefix(codecs.BOM_UTF8)
-    truncated = len(body) > LIMIT
+    truncated = cut or len(body) > LIMIT
     text = body[:LIMIT].decode(errors="replace")
     lines = text.replace("\r", "\n").split("\n")
     if truncated:
