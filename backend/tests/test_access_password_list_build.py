@@ -57,11 +57,12 @@ DATE = "2026-11-19"
 CR = chr(0x0D)
 #: Строки на краях правил: адрес — «Обозначения» спеки, NFC и нижний регистр — In scope. Годны 1, 2,
 #: 4, 5, 6: `www.` не в начале; зона из одной буквы; имя и домен через пробел; лигатура fi
-#: (U+FB01) — NFC, а не NFKC; `ß` (U+00DF) — нижний регистр, а не casefold. Строка 3 — адрес.
+#: (U+FB01) — NFC, а не NFKC; `ß` (U+00DF) — нижний регистр, а не casefold. Строка 3 — адрес с
+#: зоной из двух букв: `zz` — код ISO 3166 для частного употребления, в корне DNS такой зоны нет.
 EDGES = (
     "my-www.example-pass",
     "pass-name@host.x-yz",
-    "pass-name@host.co",
+    "pass-name@example.zz",
     "my pass@word with.dots",
     f"con{chr(0xFB01)}dential-pass-15",
     f"stra{chr(0xDF)}e-passwort-15c",
