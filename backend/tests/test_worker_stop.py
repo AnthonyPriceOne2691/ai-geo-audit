@@ -159,6 +159,21 @@ def ready(client: Redis, process: subprocess.Popen[bytes], logs: Path) -> None:
     assert workertools.wait_registered(client, process, 10), workertools.output(logs)[-1500:]
 
 
+def listening(
+    client: Redis, process: subprocess.Popen[bytes], logs: Path, limit: float = 10
+) -> None:
+    """Воркер ждёт задачу не позже `limit` с — `state=idle` в регистрации, иначе отказ теста с его
+    выводом. rq ставит `idle` в `dequeue_job_and_maintain_ttl` (`rq/worker/base.py:1103`), после
+    своих обработчиков сигналов (`:613`). Одной регистрации мало: её rq пишет в `bootstrap()`
+    (`:958`), до обработчиков, и SIGTERM в этом окне — действие по умолчанию, код -15."""
+    end = time.monotonic() + limit
+    while time.monotonic() < end and process.poll() is None:
+        if [r.get(b"state") for r in workertools.registrations(client)] == [b"idle"]:
+            return
+        time.sleep(0.05)
+    raise AssertionError(workertools.output(logs)[-1500:])
+
+
 def horse_of(client: Redis, label: str, job: str, limit: float = 10) -> int:
     """Номер процесса задачи `job` — как только задача его записала (её начало)."""
     end = time.monotonic() + limit
@@ -203,13 +218,14 @@ def stopped(
 def test_a502_idle_worker_leaves_on_sigterm(
     tmp_path: Path, master_file: masterkeys.MasterFile, client: Redis
 ) -> None:
-    """A502: воркер ждёт пустую очередь; SIGTERM главному — код 0 не позже 3 с, записи «задачи нет
-    — выхожу» и «воркер: остановлен», регистрации в Redis нет."""
+    """A502: воркер ждёт пустую очередь (`state=idle`, не одна регистрация — `listening`);
+    SIGTERM главному — код 0 не позже 3 с, записи «задачи нет — выхожу» и «воркер: остановлен»,
+    регистрации в Redis нет."""
     logs = tmp_path / "idle"
     env = workertools.worker_env(redistools.current_url(), str(master_file.path))
     process = workertools.start(env, logs)
     try:
-        ready(client, process, logs)
+        listening(client, process, logs)
         code, took = stopped(process, signal.SIGTERM, 10)
     finally:
         workertools.stop(process)
