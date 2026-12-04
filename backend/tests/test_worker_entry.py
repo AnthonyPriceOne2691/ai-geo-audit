@@ -131,6 +131,18 @@ def test_a500_worker_takes_the_contract_queue_in_json() -> None:
     assert worker.job_monitoring_interval == 30
 
 
+def test_a500_worker_numbers_come_from_the_service_at_build(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A500: `worker_ttl` и интервал признака жизни под задачей воркер берёт из констант сервиса
+    при сборке — так до него доходят подстановки обвязки (A508 (3), A506 (6)); без аргумента он
+    взял бы умолчание rq, а 30 с интервала с ним совпадают."""
+    monkeypatch.setattr(service, "WORKER_TTL_SECONDS", 5)
+    monkeypatch.setattr(service, "JOB_MONITORING_INTERVAL_SECONDS", 2)
+    worker = service.build(redistools.client(redistools.session_db()))
+    assert (worker.worker_ttl, worker.job_monitoring_interval) == (5, 2)
+
+
 def test_a508_job_through_the_contract_carries_the_contract_term() -> None:
     """A508 (2): задача, поставленная через договор без `job_timeout`, несёт в Redis срок
     договора, а не умолчание rq `Queue.DEFAULT_TIMEOUT` (180 с): срок ставит объект очереди при
@@ -194,6 +206,16 @@ def test_a501_queue_check_cuts_a_silent_queue_by_its_limit() -> None:
         found, took = in_thread(lambda: service.check_queue(fake.url), 10)
     assert found == "TimeoutError"
     assert service.QUEUE_CHECK_SECONDS - 0.5 <= took <= 7
+
+
+def test_a501_queue_check_limit_is_the_code_constant(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A501 (4): предел проверки очереди — константа в коде, а не умолчание redis-py (тоже 5 с):
+    подставленный предел 1 с обрывает молчащий «Redis» за 1 с."""
+    monkeypatch.setattr(service, "QUEUE_CHECK_SECONDS", 1)
+    with redis_fakes.running(silent=True) as fake:
+        found, took = in_thread(lambda: service.check_queue(fake.url), 10)
+    assert found == "TimeoutError"
+    assert 0.5 <= took <= 2, f"{took:.1f} с"
 
 
 @pytest.fixture

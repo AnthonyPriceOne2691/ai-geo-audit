@@ -5,8 +5,9 @@
 штатно. Номер своего процесса задача пишет в Redis — тесты шлют ему сигнал (A504).
 
 Обвязка: `python -B tests/worker_jobs.py` — пробные задачи в списке воркера, затем тот же `main()`
-входа. Переменные `AGA_TEST_RQ_DEFAULT_TIMEOUT` и `AGA_TEST_MONITORING_SECONDS` подставляют
-умолчание срока rq и интервал признака жизни под задачей (A508 (3)).
+входа. Переменные `AGA_TEST_RQ_DEFAULT_TIMEOUT`, `AGA_TEST_MONITORING_SECONDS` и
+`AGA_TEST_WORKER_TTL_SECONDS` подставляют умолчание срока rq, интервал признака жизни под задачей и
+`worker_ttl` воркера (A508 (3), A506 (6)).
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from ai_geo_audit.worker import jobs, service, stop
 NAMES = frozenset({"worker_jobs.steps", "worker_jobs.ok"})
 RQ_DEFAULT_TIMEOUT = "AGA_TEST_RQ_DEFAULT_TIMEOUT"
 MONITORING = "AGA_TEST_MONITORING_SECONDS"
+WORKER_TTL = "AGA_TEST_WORKER_TTL_SECONDS"
 
 
 def step_key(label: str, step: int) -> str:
@@ -60,12 +62,14 @@ def steps(label: str, count: int, seconds: float, start: int = 1) -> int:
 
 
 def harness() -> None:
-    """Пробные задачи — в список воркера, подстановки срока — из окружения, затем `main()`."""
+    """Пробные задачи — в список воркера, подстановки чисел — из окружения, затем `main()`."""
     jobs.AuditJob.allowed = jobs.AuditJob.allowed | NAMES
     if seconds := os.environ.get(RQ_DEFAULT_TIMEOUT):
         rq.Queue.DEFAULT_TIMEOUT = int(seconds)
     if seconds := os.environ.get(MONITORING):
         service.JOB_MONITORING_INTERVAL_SECONDS = int(seconds)
+    if seconds := os.environ.get(WORKER_TTL):
+        service.WORKER_TTL_SECONDS = int(seconds)
     entry.main()
 
 

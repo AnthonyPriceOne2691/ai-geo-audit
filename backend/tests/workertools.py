@@ -31,6 +31,8 @@ FORK_SAFETY = {"OBJC_DISABLE_INITIALIZE_FORK_SAFETY": "YES"} if sys.platform == 
 COMMAND = (sys.executable, "-B", "-m", "ai_geo_audit.worker")
 #: Обвязка тестов (A502–A508): пробные задачи в списке воркера и тот же `main()` входа.
 HARNESS = (sys.executable, "-B", str(Path(__file__).with_name("worker_jobs.py")))
+#: Команда здоровья воркера (A506).
+HEALTH = (sys.executable, "-B", "-m", "ai_geo_audit.worker.health")
 #: Воркеры тестов по командной строке — вход и обвязка (`pgrep -f`, расширенное выражение).
 WORKER_COMMANDS = "ai_geo_audit[.]worker|worker_jobs[.]py"
 #: Реестр воркеров очереди договора: rq держит в нём ключи регистраций (`rq:workers:<очередь>`).
