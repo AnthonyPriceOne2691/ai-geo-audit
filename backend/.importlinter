@@ -28,6 +28,9 @@ root_packages =
 # Справочник `reference` (Ч2.1) — независимый сосед `settings` в одном слое: оба стоят на
 # `storage` и ниже, друг друга не импортируют (проба 4 шага 0: `|` import-linter 2.15 судит).
 # Наборы `sets` (Ч2.2) — над ними: читают редакцию справочника, справочник наборов не знает.
+# Ядро доступа `access` (Ч1.7а1) — третий независимый сосед в том же слое: `storage` и слои ниже
+# от него не зависят, а `User` Ч1.7г ляжет в `access/models.py` на `storage.models.Base` — слой
+# ниже `storage` это запретил бы.
 # --------------------------------------------------------------------
 [importlinter:contract:ai-geo-audit-layered]
 name = ai_geo_audit: api -> settings -> storage -> alerts -> logs -> config -> refusal
@@ -35,7 +38,7 @@ type = layers
 layers =
     api
     sets
-    settings | reference
+    settings | reference | access
     storage
     alerts
     logs

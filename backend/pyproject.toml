@@ -5,6 +5,7 @@ description = "Сервис комплексного аудита сайта"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "alembic>=1.20,<1.21",
+    "argon2-cffi==25.1.0",
     "asyncpg>=0.31,<0.32",
     "cryptography==50.0.2",
     "fastapi==0.141.1",
